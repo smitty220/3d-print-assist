@@ -1141,18 +1141,19 @@ def _seat_flexi_on_bed(
             continue
         z_lat_min = float(verts[ml, 2].min())
         z_bel = float(z_belly_smooth[i])
-        # Case A: Deeply drooping fin dipping below belly -> lift gracefully above cut blade
-        if z_lat_min < z_bel + 1.00:
-            lat_shift_x[i] = min(h_all * 0.18, (z_bel + 1.35) - z_lat_min)
+        # Case A: Deeply drooping fin dipping below belly -> bring flush to Z=0 bed plane (z_bel + 0.55 before 1.25mm cut)
+        #         rather than lifting above the cut blade (which would leave a downward fin tip hovering ~0.5 mm in mid-air!)
+        if z_lat_min < z_bel + 0.35:
+            lat_shift_x[i] = min(h_all * 0.18, (z_bel + 0.55) - z_lat_min)
         else:
-            # Case B: Long downward-sloping pectoral fin tip hovering 1.4..5.5 mm in mid-air -> touch down on Z=0!
+            # Case B: Long downward-sloping pectoral fin tip hovering above the cut blade -> touch down cleanly onto Z=0!
             mo = mx & outer_tip_v
             mm = mx & mid_fin_v
             if np.sum(mo) >= 4 and np.sum(mm) >= 4:
                 z_tip = float(verts[mo, 2].min())
                 z_root = float(verts[mm, 2].min())
-                if z_tip < z_root - 0.8 and (z_bel + 1.40) < z_tip < (z_bel + 5.8):
-                    lat_shift_x[i] = max(-4.8, (z_bel + 0.65) - z_tip)
+                if z_tip < z_root - 0.8 and (z_bel + 1.05) < z_tip < (z_bel + 5.8):
+                    lat_shift_x[i] = max(-4.8, (z_bel + 0.40) - z_tip)
     has_fin_shift = float(np.abs(lat_shift_x).max()) >= 0.40
     if has_fin_shift:
         for _ in range(2):

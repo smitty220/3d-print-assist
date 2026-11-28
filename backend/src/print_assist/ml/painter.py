@@ -960,7 +960,7 @@ def render_flexi_concept_preview(
         d2.rounded_rectangle([cx_i - 6, mid_pin - 4, cx_i + 6, mid_pin + 4], radius=3, outline=(56, 189, 248), width=1)
         d2.line([(cx_i - 3, z_top_pin), (cx_i - 3, z_bot_pin)], fill=(250, 204, 21), width=2)
     d2.line([(20, int(bed_y2) + 1), (pw - 20, int(bed_y2) + 1)], fill=(16, 185, 129), width=3)
-    d2.text((26, int(bed_y2) + 10), f"Z = 0 BUILD PLATE  |  {len(cuts_pct) + 1}/{len(cuts_pct) + 1} SEGMENTS SEATED  |  CAPTIVE Z-PIN HINGES", fill=(110, 231, 183))
+    d2.text((26, int(bed_y2) + 10), f"Z = 0 BUILD PLATE  |  {len(cuts_pct) + 1}/{len(cuts_pct) + 1} SEGMENTS SEATED  |  HORIZONTAL CHAIN-LINK HINGES", fill=(110, 231, 183))
     sheet.paste(p2_im, (pw, 0))
 
     # ---------- Panel 3 (Bottom-Left) & Panel 4 (Bottom-Right): 3D-Shaded Top & Bottom Views ----------

@@ -1135,6 +1135,59 @@ def test_horizontal_chain_link_flexi_and_character_checks_zero_stale_fail(tmp_pa
         assert float(d.min()) >= 0.38, f"Links {i}<->{i+1} too close ({d.min():.3f} mm)"
 
 
+def test_sculpt_color_mode_auto_respects_character_multicolor_setting(tmp_path: Path, monkeypatch):
+    """Verify `sculpt_character` with default `color_mode='auto'` produces single-color when
+    `settings.character_multicolor` is False (even on a multi-extruder printer like MK4S + MMU3),
+    and activates multicolor when `color_mode='multicolor'` is explicitly passed."""
+    from PIL import Image
+    import io
+
+    app_module.reset(tmp_path)
+    c = TestClient(app_module.app)
+    c.post("/api/projects", json={"name": "Auto Color Test", "creation_mode": "character"})
+    c.put("/api/settings", json={"printer": "prusa_mk4s_mmu3", "character_multicolor": False})
+
+    # Create an approved flexi concept
+    img = Image.new("RGB", (256, 160), (240, 240, 240))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    raw_png = buf.getvalue()
+    w = app_module.ws()
+    k = w.propose_concept(
+        "claude", title="Flexi Shark", summary="test", mode="character",
+        image_bytes=raw_png, clean_image_bytes=raw_png, style="flexi", flexi_segments=5,
+        views=["3/4 flexi (Z=0)", "side (Z=0 & hinges)", "top (fin-safe)", "bottom (Z=0 pads)"],
+    )
+    w.answer_concept(k.id, "approve", "go")
+
+    body = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
+    body.apply_scale([60.0, 14.0, 14.0])
+    glb = body.export(file_type="glb")
+
+    paint_calls = []
+    monkeypatch.setattr("print_assist.ml.sculptor.sculpt_mesh_from_image", lambda *a, **kw: glb)
+    monkeypatch.setattr("print_assist.ml.installer.tex_painter_ready", lambda *a, **kw: True)
+    monkeypatch.setattr("print_assist.ml.tex_painter.paint_mesh_from_image", lambda *a, **kw: (paint_calls.append(1) or glb))
+
+    # Default auto with character_multicolor=False -> single color, zero 3D paint calls
+    r1 = c.post("/api/character/sculpt", json={"concept_id": k.id, "target_height_mm": 40.0, "flexi_segments": 4})
+    assert r1.status_code == 200, r1.text
+    assert r1.json()["sculpt"]["prep"]["color_mode"] == "single"
+    assert r1.json()["sculpt"]["prep"]["max_colors"] == 1
+    assert len(paint_calls) == 0
+
+    # Explicit color_mode='multicolor' -> triggers multicolor + 3D paint
+    r2 = c.post(
+        "/api/character/sculpt",
+        json={"concept_id": k.id, "replace_sculpt_id": "M1", "target_height_mm": 40.0, "flexi_segments": 4, "color_mode": "multicolor"},
+    )
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["sculpt"]["prep"]["color_mode"] == "multicolor"
+    assert r2.json()["sculpt"]["prep"]["max_colors"] >= 2
+    assert len(paint_calls) == 1
+
+
+
 
 
 

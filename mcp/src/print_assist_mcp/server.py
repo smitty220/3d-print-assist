@@ -272,10 +272,11 @@ def propose_character_design(
     - For `"flexi"` (or `flexi_segments > 0`): automatically builds a 1280x900 4-View Bed-Seated Flexi Print-Engineering
       Sheet (`1: 3/4 Articulated Seated on Z=0`, `2: Side Orthographic on Z=0 Build Plate + X-Ray Internal Hinges`,
       `3: Top Orthographic Fin-Safe Cuts`, `4: Bottom Z=0 First-Layer Bed Contact Pads`), proving zero floating segments!
-    CONVERTING AN EXISTING PIXAR CONCEPT TO FLEXI ("make it a flexi-shark" / "now make it flexi"):
-    - Pass `from_concept_id="K#"` (e.g. `"K1"`), `style="flexi"`, `flexi_segments=6`, `repaint=False` to convert that
-      character into a 4-view Z=0 bed-seated flexi engineering design in < 1 second! Set `repaint=True` only when
-      also redrawing/elongating the character's shape/face.
+    CONVERTING AN EXISTING FIGURINE CONCEPT TO FLEXI ("make it a flexi-shark" / "make it printable flexi"):
+    - Pass `from_concept_id="K#"`, `style="flexi"`, `flexi_segments=5`, `repaint=True` so FLUX preserves the character's
+      likeness while elongating it into a sleek 2.5–3:1 flat-bellied flexi with a closed/low-relief grin and horizontal
+      floor-seated fins! Only pass `repaint=False` when `K#` is ALREADY an elongated `style="flexi"` concept and you just
+      want to adjust the 4-view flexi cut sheet.
     If this returns `status: "running"`, call `wait_for_character_job(wait_s=40)` until `status == "done"`."""
     out = _call(
         "POST",
@@ -337,11 +338,12 @@ def sculpt_character(
     e.g. "K2" or "K8") while AUTOMATICALLY combining ALL THREE:
     1. Authentic Pixar 3D character sculpting (`Hunyuan3D-2mv`, smooth skin, zero voxels) matching the approved concept's
        real cheeks, brow, smile, eyes, teeth, and silhouette.
-    2. Geometry-locked 3D surface painting (`Hunyuan3D-Paint`, `color_mode="auto"|"multicolor"`, `max_colors=0` auto 5-color
-       or `max_colors=2` clean sweeping Body + Belly): paints all 6 views conditioned on the mesh's exact 3D normals/positions
-       and exports crisp native PrusaSlicer/Bambu `slic3rpe:mmu_segmentation` per-triangle MMU3 painting (ZERO boolean tooth damage!).
+    2. Optional geometry-locked 3D surface painting (`Hunyuan3D-Paint`): pass `color_mode="single"` (DEFAULT for fast,
+       clean single-color prints) or `color_mode="multicolor"` (`max_colors=0` auto 5-color or `max_colors=2` clean
+       Body + Belly) when multi-color MMU3/AMS painting is requested, exporting watertight smooth `slic3rpe:mmu_segmentation`!
     3. Fin-Safe Print-in-Place Flexi-Factory Articulation (`flexi_segments=5` or `6`): detects pectoral/dorsal/tail
-       fins, cuts wide ±24° swimming V-gaps with bed-seated captive 45° flared Z-pins, and seats 100% of segments flat on Z=0!
+       fins, cuts wide ±24° swimming V-gaps with beefy horizontal chain-link bridge hinges (printing along strong XY
+       layer lines), seats 100% of segments flat on Z=0, and grounds downward pectoral fin tips onto Z=0!
     Pass `replace_sculpt_id="M1"` when rebuilding an existing sculpt in place. Supports hybrid OpenCascade CAD booleans
     (`cut_bodies`, `union_bodies`), `magnet_hole`, `hollow_cavity`, `base_style`, and `keychain_loop`.
     If this returns `status: "running"`, call `wait_for_character_job(wait_s=40)` until `status == "done"`."""

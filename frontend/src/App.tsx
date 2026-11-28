@@ -267,7 +267,7 @@ export default function App() {
     const extra = note.trim() ? ` Additional instructions: ${note.trim()}` : ''
     const isChar = c.mode === 'character' || Boolean(c.image_file)
     const msg = isChar
-      ? `Approve and build concept ${c.id} ("${c.title}"). Call sculpt_character(concept_id="${c.id}", ...) applying every requirement we discussed (size, flexi_segments & flatten_bottom_mm if flexi/articulated, magnet_hole, hollow_cavity, base_style, keychain_loop, multicolor as requested), wait via wait_for_character_job until done, then inspect render_preview("sheet") and run_checks (verifying bed_contact == "ok" with 0 floating segments!) to confirm the 3D result is 100% printable before replying.${extra}`
+      ? `Approve and build concept ${c.id} ("${c.title}"). Call sculpt_character(concept_id="${c.id}", ...) applying every requirement we discussed (replace_sculpt_id="M1" if updating an existing sculpt, size, flexi_segments & flatten_bottom_mm if flexi/articulated, magnet_hole, hollow_cavity, base_style, keychain_loop, color_mode="single" unless multicolor was requested), wait via wait_for_character_job until done, then inspect render_preview("sheet") and run_checks (verifying bed_contact == "ok" with 0 floating segments!) to confirm the 3D result is 100% printable before replying.${extra}`
       : `Build concept ${c.id} ("${c.title}"). Call look_at_concept(id="${c.id}") to inspect its 4-view drawing and build it now in 3D Print Assist, then inspect render_preview("sheet") and run_checks.${extra}`
     run(async () => {
       if (c.status === 'pending') {
@@ -294,7 +294,7 @@ export default function App() {
       if (note.trim() && (ai?.mode === 'api' || !ai?.chat.running)) {
         if (ai?.mode !== 'api') await api.settings({ ai_mode: 'api' })
         const toolHint = (c.mode === 'character' || Boolean(c.image_file))
-          ? `propose_character_design (pass from_concept_id="${c.id}", style="flexi" and flexi_segments=6 if flexi/articulated, and repaint=false when converting to flexi or adjusting cuts while keeping the character shape, or repaint=true if redrawing the character's shape/face)`
+          ? `propose_character_design (pass from_concept_id="${c.id}", style="flexi" and flexi_segments=5 if flexi/articulated, with repaint=true when converting a figurine to a flat-bellied elongated flexi or changing the character's shape/face, and repaint=false only when keeping an already-flexi shape and just updating cuts)`
           : 'propose_concept'
         await api.chat(`Revise concept ${c.id} ("${c.title}"): ${note.trim()}. Call look_at_concept(id="${c.id}") first, then call ${toolHint} with the revised design.`)
       }

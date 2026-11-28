@@ -1533,6 +1533,15 @@ def create_character_sculpt(body: CharacterSculptIn, x_actor: str = Header(defau
         img_path = ref_paths[0]
         sculpt_name = sculpt_name or body.reference_photos[0]
 
+    eff_color_mode = (
+        "multicolor"
+        if (body.multicolor or int(body.max_colors) >= 2)
+        else (
+            ("multicolor" if w.project.data.settings.character_multicolor else "single")
+            if body.color_mode == "auto"
+            else body.color_mode
+        )
+    )
     prep = SculptPrep(
         target_height_mm=body.target_height_mm,
         flatten_bottom_mm=eff_flatten_bottom_mm,
@@ -1560,11 +1569,11 @@ def create_character_sculpt(body: CharacterSculptIn, x_actor: str = Header(defau
             if int(body.max_colors) > 0
             else (
                 max(2, min(5, w.project.printer.slots if w.project.printer.slots > 1 else 5))
-                if (body.multicolor or body.color_mode == "multicolor")
+                if eff_color_mode == "multicolor"
                 else 1
             )
         ),
-        color_mode="multicolor" if body.multicolor else body.color_mode,
+        color_mode=eff_color_mode,
     )
 
     def _work() -> dict:
