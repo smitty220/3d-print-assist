@@ -1119,27 +1119,41 @@ def _seat_flexi_on_bed(
     t_norm = (x_centers - x0) / length
     kernel = np.array([0.08, 0.24, 0.36, 0.24, 0.08], dtype=np.float64)
 
-    # 1. Gently level ONLY deeply drooping lateral pectoral fins that hang below the central belly floor
-    #    (keep tips cleanly ABOVE the bottom-flatten cut so pectoral fins NEVER get amputated flat!).
+    # 1. Keep lateral pectoral fins printable WITHOUT amputating them:
+    #    - If a fin droops deeply BELOW the belly (`z_lat_min < z_belly + 1.35`), gently lift it just above the
+    #      bottom trim so it never gets chopped stumpy.
+    #    - If a long swept fin slopes DOWNWARD into a floating mid-air tip (`z_tip` lower than inner fin root AND
+    #      hovering `1.35..4.8 mm` above belly), gently settle the outer tip down onto `Z=0` (`target = z_belly + 0.60`
+    #      before the `1.25 mm` bottom flat -> sleek `~0.65 mm` touch pad at the tip, ZERO mid-air fin spaghetti!).
     z_belly_smooth = z_min_central.copy()
     for _ in range(2):
         z_belly_smooth = np.convolve(np.pad(z_belly_smooth, 2, mode="edge"), kernel, mode="valid")
     lat_shift_x = np.zeros(nx, dtype=np.float64)
     lat_v = np.abs(verts[:, 1] - yc) > 0.27 * width
+    outer_tip_v = np.abs(verts[:, 1] - yc) > 0.36 * width
+    mid_fin_v = (np.abs(verts[:, 1] - yc) > 0.22 * width) & (np.abs(verts[:, 1] - yc) <= 0.34 * width)
     for i in range(nx):
         if not (0.12 <= t_norm[i] <= 0.68):
             continue
-        ml = (verts[:, 0] >= x_edges[i]) & (verts[:, 0] <= x_edges[i + 1]) & lat_v
+        mx = (verts[:, 0] >= x_edges[i]) & (verts[:, 0] <= x_edges[i + 1])
+        ml = mx & lat_v
         if np.sum(ml) < 6:
             continue
         z_lat_min = float(verts[ml, 2].min())
-        # Target just above the subtle bottom-flatten trim (`z_belly + 1.3 mm`) so fins sweep gracefully
-        # parallel to the bed without dipping into the bottom saw blade!
-        target_z = float(z_belly_smooth[i]) + 1.35
-        diff = target_z - z_lat_min
-        if diff > 0.35:
-            lat_shift_x[i] = min(h_all * 0.18, diff)
-    has_fin_shift = float(lat_shift_x.max()) >= 0.40
+        z_bel = float(z_belly_smooth[i])
+        # Case A: Deeply drooping fin dipping below belly -> lift gracefully above cut blade
+        if z_lat_min < z_bel + 1.00:
+            lat_shift_x[i] = min(h_all * 0.18, (z_bel + 1.35) - z_lat_min)
+        else:
+            # Case B: Long downward-sloping pectoral fin tip hovering 1.4..5.5 mm in mid-air -> touch down on Z=0!
+            mo = mx & outer_tip_v
+            mm = mx & mid_fin_v
+            if np.sum(mo) >= 4 and np.sum(mm) >= 4:
+                z_tip = float(verts[mo, 2].min())
+                z_root = float(verts[mm, 2].min())
+                if z_tip < z_root - 0.8 and (z_bel + 1.40) < z_tip < (z_bel + 5.8):
+                    lat_shift_x[i] = max(-4.8, (z_bel + 0.65) - z_tip)
+    has_fin_shift = float(np.abs(lat_shift_x).max()) >= 0.40
     if has_fin_shift:
         for _ in range(2):
             lat_shift_x = np.convolve(np.pad(lat_shift_x, 2, mode="edge"), kernel, mode="valid")
@@ -1676,7 +1690,8 @@ def _apply_flexi_articulation(
 
         vault_h = _clamp(min(slot_w * 0.55, h_loc - cav_z1 - roof_t), 0.35, 3.2)
         curve = 0.0 if force_flat[i] else min(w_loc * 0.12, seg_pitch * 0.20, 3.4)
-        max_half_gap = min(2.45, max(gap / 2.0 + 0.55, seg_pitch * 0.21))
+        # Keep wide front neck cuts sleek (`<= 1.65 mm` half-gap -> ~3.3 mm max outer V-gap) while still allowing ±22° swim!
+        max_half_gap = min(1.65, max(gap / 2.0 + 0.45, seg_pitch * 0.18))
         flare_tan = math.tan(math.radians(min(22.0, eff_deg * 0.85)))
         active_cuts.append(u)
         joint_specs.append({
@@ -1799,9 +1814,10 @@ def _apply_flexi_articulation(
             z_top_0=z_top_0,
             z_top_1=z_top_1,
         )
-        # Anchor cleanly into Segment i+1 without redundant coplanar `S + (L ^ S)` slivers (`S + (L ^ F)`),
-        # then trim flush at Z=0 so every loop bottom is 100% coplanar-sliver-free!
-        front_clip = m3d.Manifold.cube(((u + gap / 2.0 + 1.1) - (loop_front_x - 1.5), pad_y, pad_z), center=False).translate(
+        # Anchor cleanly into Segment i+1 without redundant coplanar `S + (L ^ S)` slivers (`S + (L ^ F)`):
+        # Stop `front_clip` cleanly right inside Segment i+1's cut wall (`+0.35 mm`) so a rising tail stalk
+        # NEVER shows a hanging rectangular loop heel underneath it, then trim flush at Z=0!
+        front_clip = m3d.Manifold.cube(((u + gap / 2.0 + 0.35) - (loop_front_x - 1.5), pad_y, pad_z), center=False).translate(
             (loop_front_x - 1.5, y0 - 20.0, -5.0)
         )
         z_ge_0 = m3d.Manifold.cube((length + 40.0, pad_y, pad_z + 20.0), center=False).translate(
