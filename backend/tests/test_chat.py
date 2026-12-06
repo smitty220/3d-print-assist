@@ -585,3 +585,59 @@ def test_tool_output_ok_ignores_null_error_fields():
     assert _tool_output_ok('{"error":"bad input","status":422}') is False
     assert _tool_output_ok('{"status":409,"detail":"refused"}') is False
     assert _tool_output_ok("Refused: locked") is False
+
+
+def test_list_agy_and_anthropic_models_and_startup_refresh(monkeypatch):
+    import subprocess
+    from print_assist.ai import client as ai_client
+
+    monkeypatch.setattr(ai_client, "_AGY_MODELS_CACHE", None)
+    monkeypatch.setattr(ai_client, "_ANTHROPIC_MODELS_CACHE", None)
+    monkeypatch.setattr(ai_client, "find_agy_bin", lambda: "/fake/agy")
+
+    fake_stdout = (
+        "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+        "gemini-5-future-xhigh\tGemini 5 Future (XHigh)\n"
+        "claude-opus-5-5-high\tClaude Opus 5.5 (High)\n"
+    )
+    monkeypatch.setattr(
+        ai_client.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout=fake_stdout, stderr=""),
+    )
+
+    agy_models = ai_client.list_agy_models(force_refresh=True)
+    agy_ids = [m["id"] for m in agy_models]
+    assert agy_ids[0] == ""
+    assert "gemini-4-neon-high" in agy_ids
+    assert "gemini-5-future-xhigh" in agy_ids
+    # Legacy display-name settings map cleanly to their canonical slug, and brand-new model IDs work directly
+    assert ai_client.model_name("Gemini 4 Neon (High)", provider_override="agy") == "gemini-4-neon-high"
+    assert ai_client.model_name("gemini-5-future-xhigh", provider_override="agy") == "gemini-5-future-xhigh"
+
+    # Anthropic dynamic model discovery
+    import anthropic
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-ant-key")
+
+    class FakeAnthropic:
+        def __init__(self, **kw):
+            pass
+
+        class models:
+            @staticmethod
+            def list(**kw):
+                return NS(data=[
+                    NS(id="claude-opus-6-0", display_name="Claude Opus 6.0"),
+                    NS(id="claude-sonnet-5-5", display_name="Claude Sonnet 5.5"),
+                ])
+
+    monkeypatch.setattr(anthropic, "Anthropic", FakeAnthropic)
+    ant_models = ai_client.list_anthropic_models(force_refresh=True)
+    assert [m["id"] for m in ant_models] == ["claude-opus-6-0", "claude-sonnet-5-5"]
+
+    all_m = ai_client.refresh_all_models(force_refresh=True)
+    assert "gemini-5-future-xhigh" in [m["id"] for m in all_m["agy"]]
+    assert "claude-opus-6-0" in [m["id"] for m in all_m["anthropic"]]
+    st = ai_client.models_refresh_state()
+    assert st["refreshing"] is False and st["refreshed_at"] is not None

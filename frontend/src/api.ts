@@ -379,6 +379,8 @@ export interface AiStatus {
   settings_provider?: string
   settings_model?: string
   available_models?: Record<string, ModelOption[]>
+  models_refreshing?: boolean
+  models_refreshed_at?: number | null
   ml_job?: MlJob
   chat: {
     running: boolean
@@ -595,7 +597,7 @@ export const api = {
   },
   revertAi: () => send<{ reverted: string; tree: Tree }>('POST', '/revert-ai'),
 
-  aiStatus: () => get<AiStatus>('/ai/status'),
+  aiStatus: (refresh?: boolean) => get<AiStatus>(refresh ? '/ai/status?refresh=true' : '/ai/status'),
   chat: (message: string) => send<AiStatus['chat']>('POST', '/ai/chat', { message }),
   chatCancel: () => send<AiStatus['chat']>('POST', '/ai/chat/cancel'),
   chatReset: () => send<AiStatus['chat']>('POST', '/ai/chat/reset'),

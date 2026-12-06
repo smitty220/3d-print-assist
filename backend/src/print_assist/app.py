@@ -38,10 +38,13 @@ async def _lifespan(_: FastAPI):
     from print_assist_mcp.server import mcp as _mcp
     from .ml.installer import installer
 
-    if not os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("PRINT_ASSIST_DISABLE_ML_AUTO_INSTALL") != "1":
-        st = installer.status()
-        if not st["ready"] and not st["installing"]:
-            installer.start_install()
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        # Check Antigravity CLI, Gemini API, and Anthropic API in the background for newly released models on every launch
+        ai.refresh_all_models_async()
+        if os.environ.get("PRINT_ASSIST_DISABLE_ML_AUTO_INSTALL") != "1":
+            st = installer.status()
+            if not st["ready"] and not st["installing"]:
+                installer.start_install()
 
     try:
         async with _mcp.session_manager.run():
@@ -2123,13 +2126,19 @@ def ai_status(refresh: bool = False) -> dict:
     s = project().data.settings
     chosen_provider = s.ai_provider if s.ai_provider != "auto" else None
     active_provider = ai.provider(chosen_provider)
+    if refresh:
+        available = ai.refresh_all_models(force_refresh=True)
+    else:
+        state = ai.models_refresh_state()
+        nb = bool(state["refreshing"])
+        available = {
+            "agy": ai.list_agy_models(force_refresh=False, non_blocking=nb),
+            "gemini": ai.list_gemini_models(force_refresh=False, non_blocking=nb),
+            "anthropic": ai.list_anthropic_models(force_refresh=False, non_blocking=nb),
+        }
     model = ai.model_name(s.ai_model or None, provider_override=active_provider)
     has_key = ai.has_api_key(active_provider)
-    available = {
-        "agy": ai.DEFAULT_AGY_MODELS,
-        "gemini": ai.list_gemini_models(force_refresh=refresh),
-        "anthropic": AVAILABLE_MODELS["anthropic"],
-    }
+    m_state = ai.models_refresh_state()
     return {
         "model": model,
         "provider": active_provider,
@@ -2141,6 +2150,8 @@ def ai_status(refresh: bool = False) -> dict:
         "settings_provider": s.ai_provider,
         "settings_model": s.ai_model,
         "available_models": available,
+        "models_refreshing": m_state["refreshing"],
+        "models_refreshed_at": m_state["refreshed_at"],
         "ml_job": ml_job_status(),
         "chat": chat().to_dict(),
     }

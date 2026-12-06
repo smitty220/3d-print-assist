@@ -204,6 +204,15 @@ export default function App() {
     return () => clearInterval(t)
   }, [ai?.chat.running])
 
+  // Sync updated model list automatically as soon as the startup background model check finishes
+  useEffect(() => {
+    if (!ai?.models_refreshing) return
+    const t = setInterval(() => {
+      api.aiStatus().then(setAi).catch(() => {})
+    }, 800)
+    return () => clearInterval(t)
+  }, [ai?.models_refreshing])
+
   const refreshFile = () => api.file().then(setFile).catch(() => {})
   const changed = (r?: { tree: Tree }) => { if (r) { setTree(r.tree); refreshFile() } }
   // Colour, palette and variant changes: no rebuild, but the checks read the palette.
@@ -882,6 +891,12 @@ export default function App() {
               const nextUploads = next.filter((x) => x.model === 'upload')
               if (photoOpen === id) setPhotoOpen(nextUploads[0]?.id ?? null)
             }
+          }}
+          onRefreshModels={() => {
+            setAi((prev) => (prev ? { ...prev, models_refreshing: true } : prev))
+            api.aiStatus(true).then(setAi).catch(() => {
+              api.aiStatus().then(setAi).catch(() => {})
+            })
           }}
           onSettings={(patch) => {
             run(() => api.settings(patch)).then(() => Promise.all([

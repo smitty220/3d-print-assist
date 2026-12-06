@@ -7,8 +7,11 @@ key here.
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Protocol
@@ -18,10 +21,17 @@ DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
 DEFAULT_GEMINI_MODEL = "gemini-3-flash-preview"
 DEFAULT_MODEL = DEFAULT_ANTHROPIC_MODEL
 
+DEFAULT_ANTHROPIC_MODELS: list[dict[str, str]] = [
+    {"id": "claude-opus-5-5", "label": "Claude Opus 5.5"},
+    {"id": "claude-sonnet-5-5", "label": "Claude Sonnet 5.5"},
+    {"id": "claude-haiku-5-5", "label": "Claude Haiku 5.5"},
+]
+
 DEFAULT_GEMINI_MODELS: list[dict[str, str]] = [
     {"id": "gemini-3-flash-preview", "label": "Gemini 3 Flash Preview (Recommended, Free Tier)"},
-    {"id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen"},
+    {"id": "gemini-4-neon", "label": "Gemini 4 Neon"},
     {"id": "gemini-4-carbon", "label": "Gemini 4 Carbon"},
+    {"id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen"},
     {"id": "gemini-4-argon", "label": "Gemini 4 Argon"},
     {"id": "gemini-3.8-flash", "label": "Gemini 3.8 Flash"},
     {"id": "gemini-3.5-flash", "label": "Gemini 3.5 Flash"},
@@ -30,34 +40,43 @@ DEFAULT_GEMINI_MODELS: list[dict[str, str]] = [
 
 DEFAULT_AGY_MODELS: list[dict[str, str]] = [
     {"id": "", "label": "Antigravity Default (Subscription)"},
-    {"id": "Gemini 4 Argon (High)", "label": "Gemini 4 Argon (High)"},
-    {"id": "Gemini 4 Argon (Medium)", "label": "Gemini 4 Argon (Medium)"},
-    {"id": "Gemini 4 Argon (Low)", "label": "Gemini 4 Argon (Low)"},
-    {"id": "Gemini 4 Hydrogen (XHigh)", "label": "Gemini 4 Hydrogen (XHigh)"},
-    {"id": "Gemini 4 Hydrogen (High)", "label": "Gemini 4 Hydrogen (High)"},
-    {"id": "Gemini 4 Hydrogen (Medium)", "label": "Gemini 4 Hydrogen (Medium)"},
-    {"id": "Gemini 4 Hydrogen (Low)", "label": "Gemini 4 Hydrogen (Low)"},
-    {"id": "Orchestrator (Argon)", "label": "Orchestrator (Argon)"},
-    {"id": "Gemini 3.8 Flash (High)", "label": "Gemini 3.8 Flash (High)"},
-    {"id": "Gemini 3.8 Flash (Medium)", "label": "Gemini 3.8 Flash (Medium)"},
-    {"id": "Gemini 3.8 Flash (Low)", "label": "Gemini 3.8 Flash (Low)"},
-    {"id": "Claude Opus 5.5 (High)", "label": "Claude Opus 5.5 (High)"},
-    {"id": "Claude Opus 5.5 (Medium)", "label": "Claude Opus 5.5 (Medium)"},
-    {"id": "Claude Opus 5.5 (Low)", "label": "Claude Opus 5.5 (Low)"},
-    {"id": "Claude Sonnet 5.5 (High)", "label": "Claude Sonnet 5.5 (High)"},
-    {"id": "Claude Sonnet 5.5 (Medium)", "label": "Claude Sonnet 5.5 (Medium)"},
-    {"id": "Claude Sonnet 5.5 (Low)", "label": "Claude Sonnet 5.5 (Low)"},
-    {"id": "GPT-OSS 120B (Medium)", "label": "GPT-OSS 120B (Medium)"},
+    {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"},
+    {"id": "gemini-4-neon-xhigh", "label": "Gemini 4 Neon (XHigh)"},
+    {"id": "gemini-4-neon-medium", "label": "Gemini 4 Neon (Medium)"},
+    {"id": "gemini-4-neon-low", "label": "Gemini 4 Neon (Low)"},
+    {"id": "gemini-4-carbon-high", "label": "Gemini 4 Carbon (High)"},
+    {"id": "gemini-4-carbon-medium", "label": "Gemini 4 Carbon (Medium)"},
+    {"id": "gemini-4-carbon-low", "label": "Gemini 4 Carbon (Low)"},
+    {"id": "gemini-4-hydrogen-xhigh", "label": "Gemini 4 Hydrogen (XHigh)"},
+    {"id": "gemini-4-hydrogen-high", "label": "Gemini 4 Hydrogen (High)"},
+    {"id": "gemini-4-hydrogen-medium", "label": "Gemini 4 Hydrogen (Medium)"},
+    {"id": "gemini-4-hydrogen-low", "label": "Gemini 4 Hydrogen (Low)"},
+    {"id": "gemini-pro-orchestrator-neon", "label": "Orchestrator (Neon)"},
+    {"id": "gemini-pro-orchestrator", "label": "Orchestrator (Carbon)"},
+    {"id": "gemini-pro-orchestrator-argon", "label": "Orchestrator (Argon)"},
+    {"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)"},
+    {"id": "claude-opus-5-5-medium", "label": "Claude Opus 5.5 (Medium)"},
+    {"id": "claude-opus-5-5-low", "label": "Claude Opus 5.5 (Low)"},
+    {"id": "claude-sonnet-5-5-high", "label": "Claude Sonnet 5.5 (High)"},
+    {"id": "claude-sonnet-5-5-medium", "label": "Claude Sonnet 5.5 (Medium)"},
+    {"id": "claude-sonnet-5-5-low", "label": "Claude Sonnet 5.5 (Low)"},
 ]
 AGY_MODEL_IDS = {m["id"] for m in DEFAULT_AGY_MODELS if m["id"]}
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _GEMINI_SKIP_SUBSTRINGS = (
     "-tts", "-image", "nano-banana", "omni", "transcribe",
     "robotics", "computer-use", "embedding", "-live", "decision",
     "customtools", "-latest", "flash-lite",
 )
+_MODELS_LOCK = threading.Lock()
+_AGY_MODELS_CACHE: tuple[float, list[dict[str, str]]] | None = None
 _GEMINI_MODELS_CACHE: tuple[float, list[dict[str, str]]] | None = None
-_GEMINI_MODELS_TTL = 60.0  # seconds
+_ANTHROPIC_MODELS_CACHE: tuple[float, list[dict[str, str]]] | None = None
+_MODELS_TTL = 300.0  # seconds (also refreshed proactively at startup)
+_GEMINI_MODELS_TTL = _MODELS_TTL
+_MODELS_REFRESHING = False
+_MODELS_REFRESHED_AT: float | None = None
 
 GEMINI_MODEL_ALIASES = {
     "gemini-4": "gemini-4-argon",
@@ -178,7 +197,19 @@ def model_name(model_override: str | None = None, provider_override: str | None 
     p = provider_override or provider()
     if p == "agy":
         m = (model_override or "").strip()
-        return m if m in AGY_MODEL_IDS else ""
+        if not m:
+            return ""
+        known = list_agy_models(force_refresh=False, non_blocking=True)
+        for item in known:
+            if item["id"] == m:
+                return item["id"]
+        # Map legacy display names saved in older projects (e.g. "Gemini 4 Hydrogen (High)") to their canonical slug
+        low = m.lower()
+        for item in known:
+            if item["id"] and item["label"].lower() == low:
+                return item["id"]
+        # Accept any explicitly selected non-empty Antigravity model ID (so brand-new CLI models always work)
+        return m
     custom = (model_override or os.environ.get("PRINT_ASSIST_MODEL") or "").strip()
     if custom:
         if p == "gemini":
@@ -245,7 +276,75 @@ def make_client(provider_override: str | None = None) -> Any:
     return make_anthropic_client()
 
 
-def list_gemini_models(force_refresh: bool = False) -> list[dict[str, str]]:
+def _parse_agy_models_output(raw: str) -> list[dict[str, str]]:
+    """Parse `agy models` stdout (`<slug>\\t<Display Name>` or 2+-space columns) into dropdown entries."""
+    cleaned = _ANSI_RE.sub("", raw or "")
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for line in cleaned.splitlines():
+        s = line.strip()
+        if not s or "fetching available models" in s.lower():
+            continue
+        if "\t" in s:
+            mid, _, label = s.partition("\t")
+            mid, label = mid.strip(), label.strip()
+        else:
+            parts = re.split(r"\s{2,}", s, maxsplit=1)
+            mid = parts[0].strip()
+            label = parts[1].strip() if len(parts) > 1 else mid
+        if not mid or mid in seen or " " in mid:
+            continue
+        seen.add(mid)
+        out.append({"id": mid, "label": label or mid})
+    return out
+
+
+def list_agy_models(force_refresh: bool = False, *, non_blocking: bool = False) -> list[dict[str, str]]:
+    """Fetch available Antigravity CLI models via `agy models`, caching briefly for fast UI status polls."""
+    global _AGY_MODELS_CACHE
+    now = time.time()
+    with _MODELS_LOCK:
+        if not force_refresh and _AGY_MODELS_CACHE is not None:
+            cached_at, cached_models = _AGY_MODELS_CACHE
+            if non_blocking or (now - cached_at < _MODELS_TTL):
+                return list(cached_models)
+        if non_blocking:
+            return list(DEFAULT_AGY_MODELS)
+
+    binary = find_agy_bin()
+    if not binary:
+        return list(DEFAULT_AGY_MODELS)
+
+    try:
+        run_kw: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 12,
+        }
+        if sys.platform == "win32":
+            run_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run([binary, "models"], **run_kw)
+        if res.returncode == 0 and res.stdout:
+            parsed = _parse_agy_models_output(res.stdout)
+            if parsed:
+                result = [{"id": "", "label": "Antigravity Default (Subscription)"}, *parsed]
+                with _MODELS_LOCK:
+                    _AGY_MODELS_CACHE = (now, result)
+                    AGY_MODEL_IDS.update(m["id"] for m in parsed if m["id"])
+                return list(result)
+    except Exception:
+        pass
+
+    with _MODELS_LOCK:
+        if _AGY_MODELS_CACHE is not None:
+            return list(_AGY_MODELS_CACHE[1])
+    return list(DEFAULT_AGY_MODELS)
+
+
+def list_gemini_models(force_refresh: bool = False, *, non_blocking: bool = False) -> list[dict[str, str]]:
     """Fetch available Gemini chat models from the API, caching briefly for fast UI status polls."""
     global _GEMINI_MODELS_CACHE
     load_env_key()
@@ -253,10 +352,13 @@ def list_gemini_models(force_refresh: bool = False) -> list[dict[str, str]]:
         return list(DEFAULT_GEMINI_MODELS)
 
     now = time.time()
-    if not force_refresh and _GEMINI_MODELS_CACHE is not None:
-        cached_at, cached_models = _GEMINI_MODELS_CACHE
-        if now - cached_at < _GEMINI_MODELS_TTL:
-            return list(cached_models)
+    with _MODELS_LOCK:
+        if not force_refresh and _GEMINI_MODELS_CACHE is not None:
+            cached_at, cached_models = _GEMINI_MODELS_CACHE
+            if non_blocking or (now - cached_at < _GEMINI_MODELS_TTL):
+                return list(cached_models)
+        if non_blocking:
+            return list(DEFAULT_GEMINI_MODELS)
 
     try:
         client = make_gemini_client()
@@ -277,14 +379,115 @@ def list_gemini_models(force_refresh: bool = False) -> list[dict[str, str]]:
         if fetched:
             # Put recommended model first, then newest models first
             fetched.sort(key=lambda x: (x["id"] != "gemini-3-flash-preview", x["id"]), reverse=False)
-            # Re-order non-recommended items in reverse (newest versions at the top)
             rec = [x for x in fetched if x["id"] == "gemini-3-flash-preview"]
             others = list(reversed([x for x in fetched if x["id"] != "gemini-3-flash-preview"]))
             result = rec + others
-            _GEMINI_MODELS_CACHE = (now, result)
+            with _MODELS_LOCK:
+                _GEMINI_MODELS_CACHE = (now, result)
             return list(result)
     except Exception:
         pass
 
+    with _MODELS_LOCK:
+        if _GEMINI_MODELS_CACHE is not None:
+            return list(_GEMINI_MODELS_CACHE[1])
     return list(DEFAULT_GEMINI_MODELS)
+
+
+def list_anthropic_models(force_refresh: bool = False, *, non_blocking: bool = False) -> list[dict[str, str]]:
+    """Fetch available Claude chat models from the Anthropic API, caching briefly for fast UI polls."""
+    global _ANTHROPIC_MODELS_CACHE
+    load_env_key()
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        return list(DEFAULT_ANTHROPIC_MODELS)
+
+    now = time.time()
+    with _MODELS_LOCK:
+        if not force_refresh and _ANTHROPIC_MODELS_CACHE is not None:
+            cached_at, cached_models = _ANTHROPIC_MODELS_CACHE
+            if non_blocking or (now - cached_at < _MODELS_TTL):
+                return list(cached_models)
+        if non_blocking:
+            return list(DEFAULT_ANTHROPIC_MODELS)
+
+    try:
+        import anthropic
+
+        ws = os.environ.get("ANTHROPIC_WORKSPACE_ID")
+        client = anthropic.Anthropic(default_headers={"anthropic-workspace-id": ws} if ws else None)
+        page = client.models.list(limit=50, timeout=10.0)
+        items = getattr(page, "data", page) or []
+        fetched: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for m in items:
+            mid = (getattr(m, "id", "") or "").strip()
+            if not mid or mid in seen or not mid.startswith("claude-"):
+                continue
+            seen.add(mid)
+            label = (getattr(m, "display_name", None) or mid).strip()
+            fetched.append({"id": mid, "label": label})
+        if fetched:
+            with _MODELS_LOCK:
+                _ANTHROPIC_MODELS_CACHE = (now, fetched)
+            return list(fetched)
+    except Exception:
+        pass
+
+    with _MODELS_LOCK:
+        if _ANTHROPIC_MODELS_CACHE is not None:
+            return list(_ANTHROPIC_MODELS_CACHE[1])
+    return list(DEFAULT_ANTHROPIC_MODELS)
+
+
+def models_refresh_state() -> dict[str, Any]:
+    with _MODELS_LOCK:
+        return {"refreshing": _MODELS_REFRESHING, "refreshed_at": _MODELS_REFRESHED_AT}
+
+
+def refresh_all_models(force_refresh: bool = True) -> dict[str, list[dict[str, str]]]:
+    """Query Antigravity CLI, Gemini API, and Anthropic API concurrently for any newly released models."""
+    global _MODELS_REFRESHING, _MODELS_REFRESHED_AT
+    with _MODELS_LOCK:
+        _MODELS_REFRESHING = True
+    results: dict[str, list[dict[str, str]]] = {}
+    try:
+        workers = [
+            threading.Thread(
+                target=lambda: results.__setitem__("agy", list_agy_models(force_refresh=force_refresh)),
+                name="refresh-agy-models",
+                daemon=True,
+            ),
+            threading.Thread(
+                target=lambda: results.__setitem__("gemini", list_gemini_models(force_refresh=force_refresh)),
+                name="refresh-gemini-models",
+                daemon=True,
+            ),
+            threading.Thread(
+                target=lambda: results.__setitem__("anthropic", list_anthropic_models(force_refresh=force_refresh)),
+                name="refresh-anthropic-models",
+                daemon=True,
+            ),
+        ]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(timeout=14.0)
+        return {
+            "agy": results.get("agy") or list_agy_models(non_blocking=True),
+            "gemini": results.get("gemini") or list_gemini_models(non_blocking=True),
+            "anthropic": results.get("anthropic") or list_anthropic_models(non_blocking=True),
+        }
+    finally:
+        with _MODELS_LOCK:
+            _MODELS_REFRESHING = False
+            _MODELS_REFRESHED_AT = time.time()
+
+
+def refresh_all_models_async() -> None:
+    """Kick off non-blocking model discovery in the background (called at app startup)."""
+    with _MODELS_LOCK:
+        if _MODELS_REFRESHING:
+            return
+    t = threading.Thread(target=refresh_all_models, kwargs={"force_refresh": True}, name="startup-models-check", daemon=True)
+    t.start()
 

@@ -5,6 +5,7 @@ import DOMPurify from 'dompurify'
 import { marked } from 'marked'
 import { api, type Activity, type AiStatus, type Concept, type CreationMode, type ImageInfo, type MlStatus } from '../api'
 import { Icon } from '../ui/icons'
+import { CopyButton, copyTextToClipboard } from '../ui/CopyButton'
 import { Spinner } from '../ui/Spinner'
 import type { usePanelLayout } from '../ui/usePanelLayout'
 
@@ -30,6 +31,7 @@ interface Props {
   onUploadImage: (file: File) => Promise<ImageInfo | undefined>
   onDeleteImage: (id: string) => Promise<void>
   onSetupMl?: () => void
+  onRefreshModels?: () => void
   onSettings?: (patch: { ai_mode?: 'mcp' | 'api'; ai_provider?: 'auto' | 'agy' | 'gemini' | 'anthropic'; ai_model?: string; creation_mode?: CreationMode; direct_build?: boolean; character_multicolor?: boolean }) => void
   onSend: (text: string) => void
   onCancel: () => void
@@ -79,7 +81,7 @@ const TOOL_LABELS: Record<string, string> = {
   fetch_url: 'reading webpage',
 }
 
-export function AiPanel({ status, activity, images, mlStatus, creationMode = 'engineer', directBuild = false, context, concept, conceptOpen, onAnswerConcept, onBuildConcept, layout, zIndex, onFocusPanel, onOpenConcept, onOpenPhoto, onUploadImage, onDeleteImage, onSetupMl, onSettings, onSend, onCancel, onReset, onRevert }: Props) {
+export function AiPanel({ status, activity, images, mlStatus, creationMode = 'engineer', directBuild = false, context, concept, conceptOpen, onAnswerConcept, onBuildConcept, layout, zIndex, onFocusPanel, onOpenConcept, onOpenPhoto, onUploadImage, onDeleteImage, onSetupMl, onRefreshModels, onSettings, onSend, onCancel, onReset, onRevert }: Props) {
   const mode = status?.mode ?? 'mcp'
   const pendingConcept = concept?.status === 'pending' && mode !== 'mcp' && Boolean(onAnswerConcept) ? concept : null
   const [text, setText] = useState('')
@@ -269,7 +271,23 @@ export function AiPanel({ status, activity, images, mlStatus, creationMode = 'en
         </div>
         {mode !== 'mcp' && (
           <div style={{ display: 'flex', flexDirection: 'column', flex: '1.25 1 0', minWidth: 0, gap: 3 }}>
-            <label htmlFor="ai-model-select" style={{ fontSize: 10, textTransform: 'uppercase', opacity: 0.65, letterSpacing: '0.04em' }}>Model</label>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
+              <label htmlFor="ai-model-select" style={{ fontSize: 10, textTransform: 'uppercase', opacity: 0.65, letterSpacing: '0.04em' }}>
+                Model{status?.models_refreshing ? ' (checking…)' : ''}
+              </label>
+              {onRefreshModels && (
+                <button
+                  type="button"
+                  className="icon-refresh-btn"
+                  onClick={onRefreshModels}
+                  disabled={Boolean(status?.models_refreshing)}
+                  title="Check for newly available models"
+                  aria-label="Check for new models"
+                >
+                  <Icon name="refresh" size={11} width={2} />
+                </button>
+              )}
+            </div>
             {(() => {
               const models = status?.available_models?.[status?.provider || 'gemini'] || []
               const picked = status?.settings_model && models.some((m) => m.id === status.settings_model)
@@ -422,10 +440,11 @@ export function AiPanel({ status, activity, images, mlStatus, creationMode = 'en
                       type="button"
                       className="btn sm"
                       onClick={() => {
-                        navigator.clipboard?.writeText(mcpJson).then(() => {
+                        copyTextToClipboard(mcpJson).then((ok) => {
+                          if (!ok) return
                           setCopied(true)
                           setTimeout(() => setCopied(false), 2000)
-                        }).catch(() => {})
+                        })
                       }}
                     >
                       {copied ? 'Copied!' : 'Copy .mcp.json'}
@@ -467,12 +486,22 @@ export function AiPanel({ status, activity, images, mlStatus, creationMode = 'en
               </div>
             )}
             {(chat?.log ?? []).filter((e) => rawTools || e.role !== 'tool' || !e.ok).map((e, i) => (
-              <div key={i} className={`entry ${e.role}${e.ok ? '' : ' error'}`}>
+              <div key={i} className={`entry ${e.role}${e.ok ? '' : ' error'}${e.role === 'user' || e.role === 'assistant' ? ' copyable' : ''}`}>
                 {e.role === 'tool'
                   ? <><span className="who">{e.tool}</span><div className="toolout">{e.text}</div></>
                   : e.role === 'assistant'
-                    ? <div className="md" dangerouslySetInnerHTML={{ __html: renderMarkdown(e.text) }} />
-                    : <div>{e.text}</div>}
+                    ? (
+                      <>
+                        <div className="md" dangerouslySetInnerHTML={{ __html: renderMarkdown(e.text) }} />
+                        <CopyButton text={e.text} label="Copy assistant message" />
+                      </>
+                    )
+                    : (
+                      <>
+                        <div className="user-text">{e.text}</div>
+                        <CopyButton text={e.text} label="Copy your message" />
+                      </>
+                    )}
               </div>
             ))}
             {concept && (

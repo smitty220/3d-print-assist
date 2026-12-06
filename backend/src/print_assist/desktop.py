@@ -95,6 +95,7 @@ def main() -> None:
             width=1440,
             height=900,
             min_size=(1024, 680),
+            text_select=True,
         )
         webview.start(_configure_macos_window, window)
     finally:

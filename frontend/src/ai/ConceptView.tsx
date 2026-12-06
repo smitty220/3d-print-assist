@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { api, type Concept } from '../api'
+import { CopyButton } from '../ui/CopyButton'
 
 const svgUrl = (svg: string) => `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
 const STATUS = { pending: 'Waiting for you', approved: 'Approved', revise: 'Changes asked' } as const
@@ -165,7 +166,12 @@ export function ConceptView({ concept: c, concepts, onSelectConcept, hideAnswerI
                 </div>
               ) : (
                 <>
-                  {c.note ? <p className="cnote"><b>Your answer:</b> {c.note}</p> : null}
+                  {c.note ? (
+                    <div className="cnote copyable">
+                      <span className="cnote-body"><b>Your answer:</b> {c.note}</span>
+                      <CopyButton text={c.note} label="Copy your answer" />
+                    </div>
+                  ) : null}
                   {onBuild && (
                     <div className="canswer">
                       <label htmlFor="c-build-note" className="nm">Additional instructions (optional)</label>

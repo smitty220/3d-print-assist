@@ -25,6 +25,8 @@ export const ICONS: Record<string, string> = {
   chevL: 'M15 6l-6 6 6 6', chevR: 'M9 6l6 6-6 6',
   grip: 'M9 5h.01M9 12h.01M9 19h.01M15 5h.01M15 12h.01M15 19h.01',
   dock: 'M4 4h16v16H4zM9 4v16',
+  copy: 'M9 9h10v10H9zM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1',
+  refresh: 'M20 12a8 8 0 1 1-2.34-5.66M20 4v6h-6',
 }
 
 export function Icon({ name, size = 18, color = 'currentColor', fill = 'none', width = 1.7, label }:
