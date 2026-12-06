@@ -410,10 +410,10 @@ def build_blender_character(
     color_mode: str = "auto",
 ) -> str:
     """Headless Blender 4.5 LTS SubSurf & Flexi-Factory Character Engine (~2-4 seconds, 100% local & free!).
-    Use for procedural/geometric SubSurf toys, custom props/accessories, or when the user explicitly requests
-    modeling directly in Blender.
-    (For approved Pixar/cartoon Character Concepts `K#` or expressive faces/characters, prefer `sculpt_character`
-    which automatically combines authentic Pixar 3D sculpting + up-to-5-color Concept-to-3D MMU3 inlays + Flexi!)
+    REQUIRED for multi-limb articulated print-in-place flexis (scorpions, spiders, crabs, lobsters, octopuses,
+    insects, articulated-leg dragons — anything where walking legs, pincer claws, wings, or curling tails need
+    individual moving print-in-place joints!), as well as procedural SubSurf toys, props, or explicit Blender requests.
+    (For single-spine organic characters like sharks/whales/figurines from an approved Concept `K#`, use `sculpt_character`.)
 
     Write a clean Python `script` (1 Blender unit = 1 mm, Z-up, print bed at Z=0, face character toward -X for flexis).
     `bpy` and all `pa_blender_lib` helpers are pre-imported automatically:
@@ -421,18 +421,22 @@ def build_blender_character(
         is `{"x", "ry", "z_bot", "z_top", "belly_flat": 0..0.9}` (`z_bot=0.0, belly_flat=0.75` seats flush on Z=0!).
       - `pa_sculpt_fin_strip(name, stations, ring_verts=16, subsurf=2, mirror_y=False)`: airfoil fins, tails, wings,
         ears, limbs; each station is `{"center": (x,y,z), "chord_vec": (dx,dy,dz), "thick_vec": (tx,ty,tz)}`.
-      - `pa_quad_sphere(name, center, radius_xyz, rot_deg=(0,0,0), subsurf=2, mirror_y=False)`: smooth eyes, brows, cheeks, tongue.
-      - `pa_cone(name, base_center, tip_point, radius_base, radius_tip=0.3, subsurf=1, mirror_y=False)`: teeth, horns, spikes.
+      - `pa_quad_sphere(name, center, radius_xyz, rot_deg=(0,0,0), subsurf=2, mirror_y=False)`: smooth eyes, brows, cheeks, armor plates.
+      - `pa_cone(name, base_center, tip_point, radius_base, radius_tip=0.3, subsurf=1, mirror_y=False)`: teeth, stingers, pincers, horns.
       - `pa_box(name, center, size_xyz)`, `pa_cylinder(name, center, radius, height)`, `pa_extrude_polygon_z(name, pts_xy, z0, z1)`.
       - `pa_bool(target, tool, op="UNION"|"DIFFERENCE"|"INTERSECT", delete_tool=True)`: Blender 4.5 fast MANIFOLD boolean.
       - `pa_join(objs, name)`: merge multiple meshes of the same filament color into one object.
       - `pa_assign_color(obj, part_name, hex_color, filament=1..5)`: exact sRGB filament hex color & MMU3/AMS extruder slot!
+      - `pa_pip_chain_joint(parent, child, pivot_xy, dir_xy, width_mm=10.0, height_mm=8.0, clearance_mm=0.45, curl_up_deg=26.0, swing_deg=18.0)`:
+        installs a rugged horizontal chain-link bridge hinge between ANY two Z=0-seated solids at ANY `(px, py)` and direction
+        `(dx, dy)` (ideal for head-to-body, segmented armored body plates, and flat-printed upward-curling scorpion/dragon tails!).
+      - `pa_pip_limb_joint(parent, child, pivot_xy, dir_xy, height_mm=5.5, pin_r=1.20, clearance_mm=0.45, swing_deg=28.0)`:
+        installs a compact bed-seated captive 45°-flared pin-in-ring joint at ANY `(px, py)` and angle `(dx, dy)` on Z=0
+        (ideal for articulated walking leg hips & knees, scorpion/crab pincer shoulders, elbows & claws, wings, and tentacles!).
       - `pa_flexi_articulate(primary_body, detail_parts=[mouth, eyes, teeth], color_zones=[belly], cuts_x=[...], clearance_mm=0.45, angle_deg=26.0, bevel_mm=1.4, flatten_bottom_mm=0.7)`:
-        slices `primary_body` into smooth beveled flexi links with wide ±26° V-flank swing gaps + captive vertical Z-axis
-        pins & chain-link tongues! Pass additive 3D features (Eyes, Teeth, Mouth) in `detail_parts` and volumetric paint
-        masks (Belly, Stripes, Spots — wider than body so they paint the outer skin!) in `color_zones`.
+        slices a single linear `primary_body` into smooth beveled flexi links.
       - `pa_partition_colors(primary_body, detail_parts=[...], color_zones=[...], flatten_bottom_mm=0.4)`: for non-flexi multi-color characters.
-      - `pa_export_glb(OUT_GLB, baked_flexi=True|False)`: exports Z-up mm `.glb` preserving all colors & manifold solids.
+      - `pa_export_glb(OUT_GLB, baked_flexi=True|False)`: exports Z-up mm `.glb` preserving all colors & manifold solids (pass `baked_flexi=True` when you built print-in-place joints with `pa_pip_chain_joint`/`pa_pip_limb_joint`!).
 
     Pass `replace_sculpt_id="M1"` when revising an existing character so the viewport updates cleanly in place!
     Leave `target_height_mm=0.0` to keep your exact mm script coordinates (or set e.g. `80.0` to rescale uniformly).

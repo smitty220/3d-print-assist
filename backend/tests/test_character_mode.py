@@ -1187,6 +1187,65 @@ def test_sculpt_color_mode_auto_respects_character_multicolor_setting(tmp_path: 
     assert len(paint_calls) == 1
 
 
+def test_flexi_prompt_subject_first_and_zero_shark_leakage_for_scorpion():
+    """Verify `build_turnaround_prompt` places the subject FIRST (inside CLIP-L's 77-token window) and NEVER
+    injects shark/fin/grin anatomy words into non-aquatic flexi creatures like scorpions or spiders."""
+    from print_assist.ml.painter import build_turnaround_prompt
+
+    scorp = build_turnaround_prompt(
+        "Realistic Flexi-Factory Emperor Scorpion with 8 jointed legs, pincers, and curled tail",
+        style="flexi",
+    )
+    assert scorp.startswith("Realistic Flexi-Factory Emperor Scorpion")
+    for shark_word in ("fins", "grin", "lower jaw", "pectoral", "dorsal"):
+        assert shark_word not in scorp.lower(), f"Hardcoded shark term {shark_word!r} leaked into scorpion prompt: {scorp}"
+
+
+def test_blender_multilimb_pip_joints_watertight_and_exact_clearance(tmp_path: Path):
+    """Verify `pa_pip_chain_joint` and `pa_pip_limb_joint` produce watertight, bed-seated (Z=0), non-fused
+    multi-limb print-in-place joints with >= 0.40 mm clearance across both spine/tail and lateral limbs."""
+    import numpy as np
+    from scipy.spatial import cKDTree
+    from print_assist.ml.blender import find_blender_executable, run_blender_character_script
+    from print_assist.geometry.mesh_prep import analyze_sculpt_printability
+
+    if find_blender_executable() is None:
+        pytest.skip("Blender not installed in this environment")
+
+    script = """
+body = pa_box("Body", (0.0, 0.0, 5.5), (26.0, 18.0, 11.0))
+tail1 = pa_box("Tail1", (24.0, 0.0, 4.5), (20.0, 11.0, 9.0))
+leg_l = pa_box("LegL", (0.0, 19.0, 3.0), (7.0, 20.0, 6.0))
+leg_r = pa_box("LegR", (0.0, -19.0, 3.0), (7.0, 20.0, 6.0))
+pa_pip_chain_joint(body, tail1, (13.0, 0.0), (1.0, 0.0), width_mm=11.0, height_mm=9.0, clearance_mm=0.45, curl_up_deg=26.0)
+pa_pip_limb_joint(body, leg_l, (0.0, 9.0), (0.0, 1.0), height_mm=6.0, pin_r=1.15, clearance_mm=0.45)
+pa_pip_limb_joint(body, leg_r, (0.0, -9.0), (0.0, -1.0), height_mm=6.0, pin_r=1.15, clearance_mm=0.45)
+all_parts = pa_join([body, tail1, leg_l, leg_r], name="FlexiMultiLimb")
+pa_assign_color(all_parts, "Body", "#4b5563", filament=1)
+pa_export_glb(OUT_GLB, baked_flexi=True)
+"""
+    glb_bytes, _ = run_blender_character_script(script)
+    glb_p = tmp_path / "multilimb.glb"
+    glb_p.write_bytes(glb_bytes)
+    res = prepare_print_mesh(glb_p, SculptPrep(target_height_mm=0.0, flexi_segments=0, color_mode="single", max_colors=1))
+    assert res.watertight is True
+    p = res.parts[0]
+    pr = analyze_sculpt_printability([p])
+    assert pr["component_count"] == 4
+    assert pr["floating_count"] == 0
+    tm = trimesh.Trimesh(vertices=np.asarray(p.points), faces=np.asarray(p.tris), process=False)
+    comps = tm.split(only_watertight=False)
+    assert len(comps) == 4 and all(c.is_watertight for c in comps)
+    for i in range(len(comps)):
+        for j in range(i + 1, len(comps)):
+            s1, _ = trimesh.sample.sample_surface(comps[i], 3000)
+            s2, _ = trimesh.sample.sample_surface(comps[j], 3000)
+            d, _ = cKDTree(s1).query(s2, k=1)
+            if float(d.min()) < 3.0:
+                assert float(d.min()) >= 0.40, f"Multi-limb joint {i}<->{j} clearance too tight ({d.min():.3f} mm)"
+
+
+
 
 
 

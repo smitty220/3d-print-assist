@@ -924,6 +924,280 @@ def _make_flexi_slab_prism(
     return pa_extrude_polygon_z(name, [*right_pts, *left_pts], z_min, z_max)
 
 
+def _pa_extrude_xz_y(
+    name: str,
+    pts_xz: Sequence[tuple[float, float]],
+    y0: float,
+    y1: float,
+) -> bpy.types.Object:
+    """Extrude a closed 2D XZ polygon cleanly from `y0` to `y1` into a watertight manifold solid."""
+    bm = bmesh.new()
+    front = [bm.verts.new((float(x), float(y0), float(z))) for x, z in pts_xz]
+    back = [bm.verts.new((float(x), float(y1), float(z))) for x, z in pts_xz]
+    n = len(front)
+    bm.faces.new(front)
+    bm.faces.new(list(reversed(back)))
+    for i in range(n):
+        j = (i + 1) % n
+        bm.faces.new((front[i], back[i], back[j], front[j]))
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    _ensure_outward_winding(bm)
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    return _link_object(name, mesh)
+
+
+def _pa_transform_obj(obj: bpy.types.Object, xform: Matrix) -> bpy.types.Object:
+    pa_apply_all_modifiers(obj)
+    obj.data.transform(xform)
+    obj.data.update()
+    return obj
+
+
+def pa_pip_chain_joint(
+    parent: bpy.types.Object,
+    child: bpy.types.Object,
+    pivot_xy: Sequence[float],
+    dir_xy: Sequence[float],
+    *,
+    width_mm: float = 10.0,
+    height_mm: float = 8.0,
+    clearance_mm: float = 0.45,
+    curl_up_deg: float = 26.0,
+    swing_deg: float = 18.0,
+    anchor_mm: float = 2.6,
+) -> tuple[bpy.types.Object, bpy.types.Object]:
+    """Install a rugged Flexi-Factory **horizontal chain-link bridge joint** between ANY two Z=0-seated solids
+    `parent` and `child` meeting at `pivot_xy=(px, py)` pointing along `dir_xy=(dx, dy)` (parent -> child).
+
+    - Prints 100% flat on Z=0 with ZERO supports (strong XY layer lines across the horizontal bridge pin!).
+    - `parent` receives an open-bottom 45°-vaulted pocket + solid octagonal horizontal bridge pin spanning across Y.
+    - `child` receives an upward-curling V-relief (`curl_up_deg`, allowing flat-printed scorpion/dragon tails to curl
+      dramatically upward!) + a closed 360° solid bed-seated chain-link loop wrapping `parent`'s pin with exact
+      `clearance_mm` radial gap all around.
+    """
+    px, py = float(pivot_xy[0]), float(pivot_xy[1])
+    dx, dy = float(dir_xy[0]), float(dir_xy[1])
+    norm = math.hypot(dx, dy)
+    if norm < 1e-6:
+        dx, dy = 1.0, 0.0
+    else:
+        dx, dy = dx / norm, dy / norm
+    yaw = math.atan2(dy, dx)
+    xf = Matrix.Translation((px, py, 0.0)) @ Matrix.Rotation(yaw, 4, "Z")
+
+    c = max(0.32, min(0.75, float(clearance_mm)))
+    w = max(5.2, float(width_mm))
+    h = max(5.2, float(height_mm))
+    gap = max(0.90, 2.0 * c)
+
+    # Size horizontal bridge pin & 360° bed-seated loop safely within local cross-section (w, h)
+    pin_r = max(1.00, min(1.75, h * 0.19))
+    bar_bot = max(1.00, min(1.65, h * 0.17))
+    bar_top = max(1.00, min(1.65, h * 0.17))
+    roof_min = max(1.05, min(2.0, h * 0.16))
+    avail_loop = h - roof_min - c
+    if bar_bot + 2.0 * (c + pin_r) + bar_top > avail_loop:
+        sc = max(0.55, avail_loop / (bar_bot + 2.0 * (c + pin_r) + bar_top))
+        pin_r = max(0.85, pin_r * sc)
+        bar_bot = max(0.85, bar_bot * sc)
+        bar_top = max(0.85, bar_top * sc)
+    pin_zc = bar_bot + c + pin_r
+    loop_top = pin_zc + pin_r + c + bar_top
+    loop_front = max(1.15, min(2.1, pin_r * 1.15))
+
+    loop_w = max(2.0, min(3.6, w * 0.36))
+    slot_w = loop_w + 2.0 * c
+    if slot_w > w - 2.0:
+        slot_w = max(2.6, w - 2.0)
+        loop_w = max(1.7, slot_w - 2.0 * c)
+    half_slot = slot_w * 0.5
+    pin_x = -(gap * 0.5 + pin_r + c + 0.35)
+    cav_front = pin_x - (pin_r + c + loop_front + c)
+    cav_back = gap * 0.5 + 2.5
+    cav_z1 = loop_top + c
+    vault_h = max(0.0, min(half_slot * 0.85, h - cav_z1 - roof_min))
+
+    # 1. Carve open-bottom 45°-vaulted hourglass pocket in `parent`
+    flare = math.tan(math.radians(max(8.0, min(30.0, float(swing_deg))))) * max(1.0, cav_back - pin_x) * 0.5
+    top_hw = max(0.45, half_slot - vault_h)
+    bm = bmesh.new()
+    pts_bot = [
+        (cav_front, -half_slot), (pin_x, -half_slot), (cav_back, -(half_slot + flare)),
+        (cav_back, +(half_slot + flare)), (pin_x, +half_slot), (cav_front, +half_slot),
+    ]
+    r0 = [bm.verts.new((x, y, -0.4)) for x, y in pts_bot]
+    r1 = [bm.verts.new((x, y, cav_z1)) for x, y in pts_bot]
+    rings = [r0, r1]
+    if vault_h > 0.25 and top_hw < half_slot - 0.15:
+        pts_top = [
+            (cav_front + 0.2, -top_hw), (pin_x, -top_hw), (cav_back, -(top_hw + flare * 0.5)),
+            (cav_back, +(top_hw + flare * 0.5)), (pin_x, +top_hw), (cav_front + 0.2, +top_hw),
+        ]
+        rings.append([bm.verts.new((x, y, cav_z1 + vault_h)) for x, y in pts_top])
+    bm.faces.new(list(reversed(rings[0])))
+    bm.faces.new(rings[-1])
+    for ri in range(len(rings) - 1):
+        ra, rb = rings[ri], rings[ri + 1]
+        for k in range(len(ra)):
+            kn = (k + 1) % len(ra)
+            bm.faces.new((ra[k], ra[kn], rb[kn], rb[k]))
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    _ensure_outward_winding(bm)
+    cav_mesh = bpy.data.meshes.new("_pip_cav")
+    bm.to_mesh(cav_mesh)
+    bm.free()
+    cav_obj = _pa_transform_obj(_link_object("_pip_cav", cav_mesh), xf)
+    pa_bool(parent, cav_obj, "DIFFERENCE", delete_tool=True)
+
+    # Trim `parent` past gap/2 so parent & child never touch across the split plane
+    trim_p = _pa_transform_obj(pa_box("_pip_trimp", (gap * 0.5 + 12.0, 0.0, h * 0.5), (24.0, w + 24.0, h + 24.0)), xf)
+    pa_bool(parent, trim_p, "DIFFERENCE", delete_tool=True)
+
+    # 2. Union horizontal octagonal bridge pin into `parent` (circumradius == pin_r so all 8 corners keep exact clearance c!)
+    oct_pts = []
+    for k in range(8):
+        ang = math.radians(22.5 + 45.0 * k)
+        oct_pts.append((pin_x + pin_r * math.cos(ang), pin_zc + pin_r * math.sin(ang)))
+    pin_span = half_slot + min(2.0, max(1.0, (w - slot_w) * 0.42))
+    pin_obj = _pa_transform_obj(_pa_extrude_xz_y("_pip_hpin", oct_pts, -pin_span, +pin_span), xf)
+    pa_bool(parent, pin_obj, "UNION", delete_tool=True)
+
+    # 3. Trim `child` ahead of gap/2 (with upward-curling top V-relief when curl_up_deg > 0)
+    tan_curl = math.tan(math.radians(max(0.0, min(42.0, float(curl_up_deg))) * 0.5))
+    top_relief = max(0.0, (h - pin_zc + 4.0) * tan_curl)
+    trim_c_xz = [
+        (-24.0, -2.0),
+        (gap * 0.5, -2.0),
+        (gap * 0.5, pin_zc),
+        (gap * 0.5 + top_relief, h + 6.0),
+        (-24.0, h + 6.0),
+    ]
+    trim_c = _pa_transform_obj(_pa_extrude_xz_y("_pip_trimc", trim_c_xz, -(w + 20.0), +(w + 20.0)), xf)
+    pa_bool(child, trim_c, "DIFFERENCE", delete_tool=True)
+
+    # 4. Build closed 360° solid bed-seated chain-link loop & union into `child`
+    x_loop_f = pin_x - (pin_r + c + loop_front)
+    x_loop_b = gap * 0.5 + max(1.6, float(anchor_mm))
+    loop_outer = _pa_extrude_xz_y(
+        "_pip_loop",
+        [(x_loop_f, 0.0), (x_loop_b, 0.0), (x_loop_b, loop_top), (x_loop_f, loop_top)],
+        -loop_w * 0.5,
+        +loop_w * 0.5,
+    )
+    bore_r = pin_r + c
+    bore_pts = []
+    for k in range(16):
+        ang = 2.0 * math.pi * k / 16
+        bore_pts.append((pin_x + bore_r * math.cos(ang), pin_zc + bore_r * math.sin(ang)))
+    bore_obj = _pa_extrude_xz_y("_pip_bore", bore_pts, -(loop_w * 0.5 + 2.0), +(loop_w * 0.5 + 2.0))
+    pa_bool(loop_outer, bore_obj, "DIFFERENCE", delete_tool=True)
+    _pa_transform_obj(loop_outer, xf)
+    pa_bool(child, loop_outer, "UNION", delete_tool=True)
+
+    # Guarantee both solids stay cleanly at Z >= 0
+    for obj, tag in ((parent, "p"), (child, "c")):
+        bmin_o, bmax_o = pa_bounds(obj)
+        if bmin_o.z < -0.02:
+            keep = pa_box(
+                f"_pip_bed_{tag}",
+                ((bmin_o.x + bmax_o.x) * 0.5, (bmin_o.y + bmax_o.y) * 0.5, (bmax_o.z + 4.0) * 0.5),
+                (bmax_o.x - bmin_o.x + 20.0, bmax_o.y - bmin_o.y + 20.0, bmax_o.z + 4.0),
+            )
+            pa_bool(obj, keep, "INTERSECT", delete_tool=True)
+        pa_repair_mesh(obj, merge_dist=0.0)
+    return parent, child
+
+
+def pa_pip_limb_joint(
+    parent: bpy.types.Object,
+    child: bpy.types.Object,
+    pivot_xy: Sequence[float],
+    dir_xy: Sequence[float],
+    *,
+    height_mm: float = 5.5,
+    pin_r: float = 1.20,
+    clearance_mm: float = 0.45,
+    swing_deg: float = 28.0,
+    anchor_mm: float = 2.4,
+) -> tuple[bpy.types.Object, bpy.types.Object]:
+    """Install a compact, rugged **print-in-place captive Z-pin limb joint** at `pivot_xy=(px, py)` pointing along
+    `dir_xy=(dx, dy)` (parent -> child) resting 100% flat on Z=0.
+
+    Ideal for articulated walking leg hips & knees, scorpion/crab pincer shoulders & elbows, wings, and tentacles:
+      - `parent` gets an open-bottom circular pocket + bed-seated captive 45°-flared vertical pin (zero overhangs!).
+      - `child` gets a matching flat-bottomed 360° eye-ring wrapping `parent`'s pin with exact `clearance_mm` radial
+        gap all around, swinging freely `±swing_deg` in the horizontal plane right off the print bed!
+    """
+    px, py = float(pivot_xy[0]), float(pivot_xy[1])
+    dx, dy = float(dir_xy[0]), float(dir_xy[1])
+    norm = math.hypot(dx, dy)
+    if norm < 1e-6:
+        dx, dy = 1.0, 0.0
+    else:
+        dx, dy = dx / norm, dy / norm
+    yaw = math.atan2(dy, dx)
+    xf = Matrix.Translation((px, py, 0.0)) @ Matrix.Rotation(yaw, 4, "Z")
+
+    c = max(0.32, min(0.75, float(clearance_mm)))
+    h = max(3.8, float(height_mm))
+    r_neck = max(0.85, min(1.55, float(pin_r)))
+    flare = max(0.55, min(0.85, c + 0.30))
+    z_foot = 0.40
+    roof_min = max(1.00, min(1.80, h * 0.24))
+    avail_h = h - roof_min - c
+    if avail_h < z_foot + c + flare + 0.65:
+        flare = max(0.45, avail_h - z_foot - c - 0.65)
+    loop_h = max(z_foot + c + flare + 0.55, min(h * 0.62, avail_h))
+    r_base = r_neck + flare
+    ring_wall = max(1.15, r_neck * 0.92)
+    r_ring = r_base + c + ring_wall
+    r_cav = r_ring + c
+
+    # 1. Carve open-bottom pocket in `parent` (centered at local origin, opening toward +X child with ±swing_deg)
+    cav_cyl = _pa_vaulted_stadium_xy(
+        "_limb_cav",
+        0.0, 0.0, r_cav, r_cav + 3.0, -0.4, loop_h + c,
+        vault_h=min(1.4, max(0.0, h - (loop_h + c) - roof_min)),
+        top_radius=max(r_neck + 0.35, r_cav - 1.2),
+    )
+    # Mirror stadium so open mouth points toward +X (`pa_stadium_xy` opens toward x_back > x_center!)
+    _pa_transform_obj(cav_cyl, xf)
+    pa_bool(parent, cav_cyl, "DIFFERENCE", delete_tool=True)
+
+    # Union captive 45°-flared vertical pin + solid top clevis cap anchored back into `parent` (so pin top NEVER floats!)
+    cap_z0 = loop_h + c
+    cap_z1 = max(cap_z0 + 1.1, min(h, cap_z0 + 2.2))
+    pin_obj = _pa_flared_z_pin("_limb_pin", 0.0, 0.0, r_base, r_neck, 0.0, z_foot, flare, cap_z1)
+    # Rounded clevis tab connecting pin top back along -X into parent (`pa_stadium_xy` extends to x_back; flip via -X)
+    clevis_cap = pa_stadium_xy("_limb_cap", 0.0, 0.0, r_neck + 1.15, r_cav + 2.2, cap_z0, cap_z1)
+    _pa_transform_obj(clevis_cap, Matrix.Rotation(math.pi, 4, "Z"))
+    pa_bool(pin_obj, clevis_cap, "UNION", delete_tool=True)
+    _pa_transform_obj(pin_obj, xf)
+    pa_bool(parent, pin_obj, "UNION", delete_tool=True)
+
+    # 2. Trim `child` back cleanly behind `x = r_ring + c` outside the eye-ring so child clears parent's cheek
+    clear_cut = _pa_transform_obj(
+        pa_box("_limb_clearc", (-(12.0 - (r_ring + c)), 0.0, h * 0.5), (24.0, r_cav * 4.5, h + 16.0)),
+        xf,
+    )
+    pa_bool(child, clear_cut, "DIFFERENCE", delete_tool=True)
+
+    # 3. Union flat-bottomed 360° eye-ring into `child` with matching stepped 45° conical bore
+    eye_obj = pa_stadium_xy("_limb_eye", 0.0, 0.0, r_ring, r_ring + c + max(1.6, float(anchor_mm)), 0.0, loop_h)
+    eye_bore = _pa_flared_z_pin(
+        "_limb_bore", 0.0, 0.0, r_base + c, r_neck + c, -0.5, z_foot + c + 0.5, flare, loop_h + 2.0
+    )
+    pa_bool(eye_obj, eye_bore, "DIFFERENCE", delete_tool=True)
+    _pa_transform_obj(eye_obj, xf)
+    pa_bool(child, eye_obj, "UNION", delete_tool=True)
+
+    for obj in (parent, child):
+        pa_repair_mesh(obj, merge_dist=0.0)
+    return parent, child
+
+
 def pa_flexi_articulate(
     primary_body: bpy.types.Object,
     detail_parts: Sequence[bpy.types.Object] = (),

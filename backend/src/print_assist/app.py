@@ -1438,9 +1438,10 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
                 clean_png_bytes,
                 flexi_segments=eff_segs,
                 flexi_cuts_pct=body.flexi_cuts_pct or None,
+                subject=combined_text,
             )
             final_segs = (len(cuts_pct) + 1) if cuts_pct else eff_segs
-            views = ["3/4 flexi (Z=0)", "side (Z=0 & hinges)", "top (fin-safe)", "bottom (Z=0 pads)"]
+            views = ["3/4 hero", "detail close-up", "silhouette (Z=0)", "flexi print spec"]
         else:
             preview_png_bytes, clean_png_bytes, views = prepare_quad_turnaround_sheet(raw_png_bytes, raw_views)
             cuts_pct = []
@@ -1595,6 +1596,7 @@ def create_character_sculpt(body: CharacterSculptIn, x_actor: str = Header(defau
                     clean_png_bytes,
                     flexi_segments=prep.flexi_segments or 6,
                     flexi_cuts_pct=prep.flexi_cuts_pct or None,
+                    subject=f"{sculpt_name} {body.prompt}",
                 )
             else:
                 preview_png_bytes, cuts_pct = clean_png_bytes, []
