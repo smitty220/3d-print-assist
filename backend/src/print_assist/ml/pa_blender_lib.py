@@ -1398,26 +1398,38 @@ def pa_pose_chain(
     objs: Sequence[bpy.types.Object],
     pivots_x: Sequence[float],
     *,
-    pitch_deg_each: float = 26.0,
-    yaw_deg_each: float = 0.0,
+    pitch_deg_each: float | Sequence[float] = 26.0,
+    yaw_deg_each: float | Sequence[float] = 0.0,
     pivot_z: float = 3.5,
+    pitch_deg: float | Sequence[float] | None = None,
+    yaw_deg: float | Sequence[float] | None = None,
 ) -> None:
     """Pose a flat-printed articulated chain (`objs[0], objs[1], ...`) in-place by cumulatively rotating downstream
     segments around each horizontal bridge-pin pivot `(pivots_x[i], 0, pivot_z)`.
 
-    Used strictly for **Flexed / Posed Hero Design Document previews** (e.g., curling a flat-printed scorpion tail
-    150° up over its back to prove the real range of motion!) — NEVER used on the flat Z=0 printable export!
+    Auto-detects chain direction (`+X` vs `-X`) so positive `pitch_deg_each` ALWAYS curls the distal tail UPWARD
+    toward `+Z` and back over the body. Used strictly for **Flexed / Posed Hero Design Document previews** —
+    NEVER used on the flat Z=0 printable export!
     """
     n = min(len(objs) - 1, len(pivots_x))
     if n <= 0:
         return
+    p_spec = pitch_deg if pitch_deg is not None else pitch_deg_each
+    y_spec = yaw_deg if yaw_deg is not None else yaw_deg_each
+    b0_min, b0_max = pa_bounds(objs[0])
+    bn_min, bn_max = pa_bounds(objs[-1])
+    head_x = 0.5 * (b0_min.x + b0_max.x)
+    tail_x = 0.5 * (bn_min.x + bn_max.x)
+    # Positive pitch lifts distal tip UPWARD (+Z): -Y rotation lifts +X toward +Z; +Y rotation lifts -X toward +Z!
+    dir_sign = -1.0 if tail_x >= head_x else 1.0
     # Apply from tail tip backward so each downstream pivot stays aligned before parent rotation!
     for i in range(n - 1, -1, -1):
         px = float(pivots_x[i])
         pv = Vector((px, 0.0, float(pivot_z)))
-        # Negative Y rotation lifts +X tail UPWARD toward +Z and curls over the -X back!
-        rot_y = Matrix.Rotation(math.radians(-float(pitch_deg_each)), 4, "Y")
-        rot_z = Matrix.Rotation(math.radians(float(yaw_deg_each)), 4, "Z")
+        p_deg = float(p_spec[i] if isinstance(p_spec, (list, tuple)) else p_spec)
+        y_deg = float(y_spec[i] if isinstance(y_spec, (list, tuple)) else y_spec)
+        rot_y = Matrix.Rotation(math.radians(dir_sign * p_deg), 4, "Y")
+        rot_z = Matrix.Rotation(math.radians(y_deg), 4, "Z")
         xf = Matrix.Translation(pv) @ rot_z @ rot_y @ Matrix.Translation(-pv)
         for obj in objs[i + 1:]:
             pa_apply_all_modifiers(obj)

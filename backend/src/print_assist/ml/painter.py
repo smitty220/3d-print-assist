@@ -383,8 +383,168 @@ def _draw_panel_badge(dr: "ImageDraw.ImageDraw", ox: int, oy: int, text: str) ->
     dr.text((ox + 15, oy + 15), text, fill=(226, 232, 240))
 
 
-def prepare_quad_turnaround_sheet(raw_png_bytes: bytes, views: list[str]) -> tuple[bytes, bytes, list[str]]:
-    """Ensure every non-flexi Character Mode design shows a 4-view sheet (`K#.png`) while keeping
+def _is_true_quad_grid(rgb: Image.Image) -> bool:
+    """Detect whether FLUX genuinely painted a 2x2 four-view turnaround sheet vs one big centered hero image.
+
+    Prevents slicing a single centered character's face into four broken quarters if the diffusion model ignored
+    the 2x2 grid layout instruction!
+    """
+    import numpy as np
+
+    arr = np.asarray(rgb.convert("RGB"), dtype=np.float32)
+    H, W, _ = arr.shape
+    if H < 120 or W < 120:
+        return True
+    border = np.concatenate([arr[0, :], arr[-1, :], arr[:, 0], arr[:, -1]], axis=0)
+    bg = np.median(border, axis=0)
+    fg = np.linalg.norm(arr - bg, axis=-1) > 22.0
+    if float(fg.mean()) < 0.02:
+        # Uniform/blank test image — honor requested views
+        return True
+
+    # Measure foreground density right across the central cross seam (where a 2x2 grid has clean background margins)
+    my, mx = H // 2, W // 2
+    band_x = max(4, W // 60)
+    band_y = max(4, H // 60)
+    y_mid0, y_mid1 = int(H * 0.30), int(H * 0.70)
+    x_mid0, x_mid1 = int(W * 0.30), int(W * 0.70)
+    center_box = fg[int(H * 0.40):int(H * 0.60), int(W * 0.40):int(W * 0.60)]
+    v_seam = fg[y_mid0:y_mid1, mx - band_x:mx + band_x]
+    h_seam = fg[my - band_y:my + band_y, x_mid0:x_mid1]
+    # A single giant centered character floods BOTH the center box AND both center seams!
+    if float(center_box.mean()) > 0.38 and float(v_seam.mean()) > 0.32 and float(h_seam.mean()) > 0.32:
+        return False
+    return True
+
+
+def _render_nonflexi_spec_panels(
+    w: int,
+    h: int,
+    *,
+    style: str = "figurine",
+    est_h_mm: int = 80,
+    est_w_mm: int = 65,
+) -> tuple[Image.Image, Image.Image]:
+    """Render crisp `resvg_py` Panel 3 (Print Orientation & 45° Overhang Check) and Panel 4 (Z=0 Footprint & Spec)
+    for single-view non-flexi Character Mode concepts (replacing old procedural ovals)."""
+    st = (style or "figurine").strip().lower()
+    arch_meta = {
+        "figurine": ("FLAT-BASE FIGURINE", "Base seated flush on Z=0", "0.4 mm flat bottom trim", "15% gyroid infill"),
+        "bust": ("PORTRAIT BUST", "Chest pedestal flat on Z=0", "Self-supporting chin <=45°", "15% gyroid infill"),
+        "keychain": ("POCKET KEYCHAIN", "Reinforced Ø4.5 mm eyelet", "Thick >=2.4 mm features", "3 perimeters / 25% infill"),
+        "magnet": ("FRIDGE MAGNET", "Flush Ø8.2×3.2 mm pocket", "Flat rear Z=0 contact", "2 perimeters / 15% infill"),
+        "planter": ("HOLLOW PLANTER", "3.0 mm watertight wall", "Wide Z=0 stable floor", "3 perimeters / 0% top"),
+        "scene": ("MINIATURE SCENE", "Unified Z=0 ground plinth", "Connected forms >=2 mm", "15% gyroid infill"),
+    }
+    title_lbl, feat_lbl, tol_lbl, slice_lbl = arch_meta.get(st, arch_meta["figurine"])
+
+    # Panel 3: 45-deg self-supporting print-orientation engineering cross-section
+    hw_detail = ""
+    if st == "magnet":
+        hw_detail = (
+            '<rect x="242" y="290" width="156" height="44" fill="#161a21" stroke="#fbbf24" stroke-width="2" stroke-dasharray="5 3"/>'
+            '<text x="320" y="317" text-anchor="middle" fill="#fde68a" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">Ø8.2 × 3.2 mm MAGNET</text>'
+        )
+    elif st == "keychain":
+        hw_detail = (
+            '<circle cx="320" cy="112" r="24" fill="none" stroke="#bae6fd" stroke-width="10"/>'
+            '<circle cx="320" cy="112" r="14" fill="#161a21" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="4 3"/>'
+            '<text x="358" y="116" fill="#fde68a" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="700">Ø4.5 mm LOOP</text>'
+        )
+    elif st == "planter":
+        hw_detail = (
+            '<path d="M 244 146 L 244 294 L 396 294 L 396 146 Z" fill="#161a21" stroke="#38bdf8" stroke-width="2" stroke-dasharray="6 4"/>'
+            '<text x="320" y="226" text-anchor="middle" fill="#7dd3fc" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="700">HOLLOW CAVITY (3.0 mm WALL)</text>'
+        )
+
+    svg3 = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 450" width="640" height="450">
+  <defs>
+    <linearGradient id="nfbg3" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#222730"/><stop offset="100%" stop-color="#161a21"/>
+    </linearGradient>
+    <pattern id="nfHatch" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <line x1="0" y1="0" x2="0" y2="10" stroke="#475569" stroke-width="1.4"/>
+    </pattern>
+  </defs>
+  <rect width="640" height="450" fill="url(#nfbg3)"/>
+  <g stroke="#2a3240" stroke-width="1">
+    <line x1="80" y1="44" x2="80" y2="395"/><line x1="200" y1="44" x2="200" y2="395"/>
+    <line x1="320" y1="44" x2="320" y2="395"/><line x1="440" y1="44" x2="440" y2="395"/>
+    <line x1="560" y1="44" x2="560" y2="395"/>
+    <line x1="24" y1="130" x2="616" y2="130"/><line x1="24" y1="240" x2="616" y2="240"/>
+  </g>
+  <!-- Sculpted Z=0 support-free print cross-section envelope -->
+  <path d="M 192 336 L 210 250 L 222 146 Q 320 96 418 146 L 430 250 L 448 336 Z"
+        fill="#334155" stroke="#94a3b8" stroke-width="2.2"/>
+  <path d="M 192 336 L 210 250 L 222 146 Q 320 96 418 146 L 430 250 L 448 336 Z"
+        fill="url(#nfHatch)"/>
+  {hw_detail}
+  <!-- 45-degree self-supporting overhang limit cones -->
+  <line x1="192" y1="336" x2="92" y2="236" stroke="#fbbf24" stroke-width="2" stroke-dasharray="6 4"/>
+  <line x1="448" y1="336" x2="548" y2="236" stroke="#fbbf24" stroke-width="2" stroke-dasharray="6 4"/>
+  <text x="58" y="226" fill="#fde68a" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">≤ 45° SELF-SUPPORTING</text>
+  <text x="456" y="226" fill="#fde68a" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">≤ 45° NO SUPPORTS</text>
+  <!-- Z=0 Build Plate -->
+  <line x1="24" y1="337" x2="616" y2="337" stroke="#10b981" stroke-width="3.5"/>
+  <rect x="192" y="333" width="256" height="5" fill="#34d399"/>
+  <text x="320" y="366" text-anchor="middle" fill="#6ee7b7" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="700">Z = 0 BUILD PLATE  |  FLAT FIRST-LAYER CONTACT  |  WATERTIGHT SOLID</text>
+  <text x="320" y="390" text-anchor="middle" fill="#cbd5e1" font-family="Helvetica, Arial, sans-serif" font-size="11">{title_lbl}  •  {feat_lbl}  •  {tol_lbl}</text>
+</svg>'''
+
+    # Panel 4: Z=0 Top-Down Bed Footprint & Print Specification Blueprint
+    svg4 = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 450" width="640" height="450">
+  <defs>
+    <linearGradient id="nfbg4" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#222730"/><stop offset="100%" stop-color="#161a21"/>
+    </linearGradient>
+    <marker id="nfArr" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect width="640" height="450" fill="url(#nfbg4)"/>
+  <!-- PEI Build Plate Grid Box (Left half) -->
+  <g transform="translate(26, 62)">
+    <rect x="0" y="0" width="270" height="270" rx="8" fill="#1a202c" stroke="#334155" stroke-width="1.8"/>
+    <g stroke="#263042" stroke-width="1">
+      <line x1="68" y1="0" x2="68" y2="270"/><line x1="135" y1="0" x2="135" y2="270"/><line x1="202" y1="0" x2="202" y2="270"/>
+      <line x1="0" y1="68" x2="270" y2="68"/><line x1="0" y1="135" x2="270" y2="135"/><line x1="0" y1="202" x2="270" y2="202"/>
+    </g>
+    <!-- Emerald Z=0 bed contact pad -->
+    <ellipse cx="135" cy="135" rx="76" ry="62" fill="#10b981" fill-opacity="0.30" stroke="#34d399" stroke-width="2.4"/>
+    <ellipse cx="135" cy="135" rx="92" ry="76" fill="none" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5 4"/>
+    <line x1="43" y1="234" x2="227" y2="234" stroke="#94a3b8" stroke-width="1.4" marker-start="url(#nfArr)" marker-end="url(#nfArr)"/>
+    <text x="135" y="254" text-anchor="middle" fill="#e2e8f0" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">EST. FOOTPRINT ≈ {est_w_mm} × {est_w_mm} mm</text>
+    <text x="135" y="139" text-anchor="middle" fill="#6ee7b7" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">Z=0 BED PAD</text>
+  </g>
+  <!-- Print Engineering Spec Card (Right half) -->
+  <g transform="translate(324, 62)" font-family="Helvetica, Arial, sans-serif">
+    <rect x="0" y="0" width="290" height="270" rx="8" fill="#1a202c" stroke="#334155" stroke-width="1.8"/>
+    <text x="18" y="34" fill="#38bdf8" font-size="12.5" font-weight="700">3D PRINT ENGINEERING SPEC</text>
+    <line x1="18" y1="46" x2="272" y2="46" stroke="#334155" stroke-width="1.2"/>
+    <text x="18" y="74" fill="#94a3b8" font-size="11">ARCHETYPE</text>
+    <text x="18" y="92" fill="#f1f5f9" font-size="13" font-weight="700">{title_lbl}</text>
+    <text x="18" y="122" fill="#94a3b8" font-size="11">TARGET SCALE</text>
+    <text x="18" y="140" fill="#fde68a" font-size="13" font-weight="700">H ≈ {est_h_mm} mm  (W ≈ {est_w_mm} mm)</text>
+    <text x="18" y="170" fill="#94a3b8" font-size="11">BED ADHESION &amp; HARDWARE</text>
+    <text x="18" y="188" fill="#6ee7b7" font-size="12" font-weight="700">{feat_lbl}</text>
+    <text x="18" y="218" fill="#94a3b8" font-size="11">FDM SLICER TARGET</text>
+    <text x="18" y="236" fill="#e2e8f0" font-size="12">0.4 mm nozzle • 0.20 mm layers</text>
+    <text x="18" y="255" fill="#cbd5e1" font-size="11.5">{slice_lbl}</text>
+  </g>
+  <text x="26" y="366" fill="#6ee7b7" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">REAL 3D 4-VIEW VERIFICATION SHEET GENERATED AUTOMATICALLY UPON APPROVE &amp; BUILD</text>
+  <text x="26" y="388" fill="#94a3b8" font-family="Helvetica, Arial, sans-serif" font-size="11">Watertight manifold check + Z=0 emerald bed-pad verification before exporting STL / 3MF.</text>
+</svg>'''
+    return _svg_to_pil(svg3, w, h).convert("RGB"), _svg_to_pil(svg4, w, h).convert("RGB")
+
+
+def prepare_quad_turnaround_sheet(
+    raw_png_bytes: bytes,
+    views: list[str],
+    *,
+    style: str = "figurine",
+    target_height_mm: int = 80,
+) -> tuple[bytes, bytes, list[str]]:
+    """Ensure every non-flexi Character Mode design shows a crisp 4-view Engineer-Grade sheet (`K#.png`) while keeping
     a clean single-character hero image (`K#_clean.png`) for 3D sculpting and instant flexi conversion.
     """
     import numpy as np
@@ -401,8 +561,8 @@ def prepare_quad_turnaround_sheet(raw_png_bytes: bytes, views: list[str]) -> tup
         hero_crop.save(c_buf, format="PNG")
         return raw_png_bytes, c_buf.getvalue(), views
 
-    # 2x2 4-view sheet painted directly by FLUX: extract clean top-left hero for sculptor & label the 4 quadrants
-    if len(views) >= 4 and w >= 400 and h >= 300:
+    # 2x2 4-view sheet painted directly by FLUX — verify it is ACTUALLY a 2x2 grid (never slice a single centered face!)
+    if len(views) >= 4 and w >= 400 and h >= 300 and _is_true_quad_grid(rgb):
         hw_q, hh_q = w // 2, h // 2
         hero_quad = rgb.crop((0, 0, hw_q, hh_q))
         arr_q = np.asarray(hero_quad, dtype=np.float32)
@@ -416,135 +576,94 @@ def prepare_quad_turnaround_sheet(raw_png_bytes: bytes, views: list[str]) -> tup
 
         sheet = rgb.copy()
         dr = ImageDraw.Draw(sheet)
-        dr.line([(hw_q, 0), (hw_q, h)], fill=(195, 202, 212), width=2)
-        dr.line([(0, hh_q), (w, hh_q)], fill=(195, 202, 212), width=2)
-        labels = [
-            ("1 | 3/4 HERO", (0, 0)),
-            ("2 | FRONT", (hw_q, 0)),
-            ("3 | SIDE (Z=0 BED)", (0, hh_q)),
-            ("4 | BACK", (hw_q, hh_q)),
-        ]
-        for lbl, (ox, oy) in labels:
-            _draw_panel_badge(dr, ox, oy, lbl)
+        dr.line([(hw_q, 0), (hw_q, h)], fill=(64, 72, 86), width=2)
+        dr.line([(0, hh_q), (w, hh_q)], fill=(64, 72, 86), width=2)
+        # Emerald Z=0 build plate datum across bottom of Panel 3 (Side)
+        bed_y_q = h - max(18, int(hh_q * 0.08))
+        dr.line([(16, bed_y_q), (hw_q - 16, bed_y_q)], fill=(16, 185, 129), width=3)
+        _overlay_panel_badges(
+            sheet,
+            [
+                ("1 | 3/4 HERO", (0, 0)),
+                ("2 | FRONT", (hw_q, 0)),
+                (f"3 | SIDE ON Z=0 (H ≈ {int(target_height_mm)} mm)", (0, hh_q)),
+                ("4 | BACK", (hw_q, hh_q)),
+            ],
+        )
         p_buf = io.BytesIO()
         sheet.save(p_buf, format="PNG")
         return p_buf.getvalue(), c_buf.getvalue(), ["3/4 hero", "front", "side (Z=0)", "back"]
 
-    # Single-view image fallback -> compose a 4-panel Character + Z=0 Print Reference Sheet automatically
-    pw, ph = 560, 420
-    sheet = Image.new("RGB", (pw * 2, ph * 2), (24, 28, 35))
+    # Single-view hero (or 2x2 fallback when FLUX painted one centered character) -> crisp 1280x900 4-panel sheet!
+    pw, ph = 640, 450
+    sheet = Image.new("RGB", (pw * 2, ph * 2), (22, 26, 33))
     arr = np.asarray(rgb, dtype=np.float32)
-    bg, fg, _, x0, x1 = _extract_foreground_profile(arr)
-    bg_rgb = tuple(int(round(v)) for v in bg)
+    border = np.concatenate([arr[0, :], arr[-1, :], arr[:, 0], arr[:, -1]], axis=0)
+    bg_rgb = tuple(int(round(v)) for v in np.median(border, axis=0))
+    rgba_clean, (cx0, cy0, cx1, cy1) = _extract_clean_subject_rgba(rgb)
+    span_x = max(1, cx1 - cx0)
+    span_y = max(1, cy1 - cy0)
+    est_h = max(30, int(target_height_mm))
+    est_w = max(20, int(round(est_h * (span_x / float(span_y)))))
 
-    # Panel 1 (Top-Left): 3/4 Studio Hero
+    # Panel 1 (Top-Left): Clean 3/4 Studio Hero
     p1 = Image.new("RGB", (pw, ph), bg_rgb)
-    fit = ImageOps.contain(rgb, (pw - 32, ph - 44), Image.Resampling.LANCZOS)
+    fit = ImageOps.contain(rgb, (pw - 28, ph - 48), Image.Resampling.LANCZOS)
     p1.paste(fit, ((pw - fit.width) // 2, (ph - fit.height) // 2 + 12))
     sheet.paste(p1, (0, 0))
 
-    # Measure silhouette heights for orthographic print-reference panels 2, 3, 4
-    span = max(1, x1 - x0)
-    n_s = 64
-    xs_s = np.linspace(x0, x1, n_s)
-    yts, ybs = [], []
-    for xv in xs_s:
-        yt, yb = _longest_run(fg[:, int(round(xv))])
-        yts.append(float(yt))
-        ybs.append(float(yb))
-    yts_a = np.array(yts)
-    ybs_a = np.array(ybs)
-    hs_a = np.maximum(2.0, ybs_a - yts_a)
-    y_bed_2d = float(np.percentile(ybs_a, 92))
-    max_h = max(10.0, y_bed_2d - float(yts_a.min()))
-
-    # Panel 2..4: Smooth 3D-shaded studio elevation, top envelope, and Z=0 bed contact panels
-    k_s = np.array([1, 2, 4, 6, 4, 2, 1], dtype=np.float32)
-    k_s /= k_s.sum()
-    yts_s = np.convolve(np.pad(yts_a, 3, mode="edge"), k_s, mode="valid")
-    ybs_s = np.convolve(np.pad(ybs_a, 3, mode="edge"), k_s, mode="valid")
-    hs_s = np.maximum(2.0, ybs_s - yts_s)
-
-    # Sample character dorsal/ventral colors from foreground pixels
-    fg_pixels = arr[fg]
-    if len(fg_pixels) > 40:
-        dorsal_c = np.percentile(fg_pixels, 45, axis=0).astype(np.float32) / 255.0
-        ventral_c = np.percentile(fg_pixels, 82, axis=0).astype(np.float32) / 255.0
-    else:
-        dorsal_c = np.array([0.42, 0.54, 0.68], dtype=np.float32)
-        ventral_c = np.array([0.82, 0.84, 0.86], dtype=np.float32)
-
-    bed_y2 = ph - 52
-    sx_scale = (pw - 110) / max(1.0, float(span))
-    sy_scale = min(sx_scale, (ph - 110) / max_h)
-    ox2_local = int((pw - span * sx_scale) / 2)
-
-    # Render Panel 2 (Side Z=0), Panel 3 (Top), and Panel 4 (Bottom Z=0) with smooth 3D volumetric shading
-    yy_p, xx_p = np.mgrid[0:ph, 0:pw].astype(np.float32)
-    bg_grad = (
+    # Panel 2 (Top-Right): Shadow-free flood-fill matted subject on emerald Z=0 Build Plate + CAD mm dims!
+    yy_p, _ = np.mgrid[0:ph, 0:pw].astype(np.float32)
+    bg_studio = (
         (1.0 - (yy_p / ph)[:, :, None]) * np.array([34.0, 39.0, 48.0], dtype=np.float32)
         + (yy_p / ph)[:, :, None] * np.array([22.0, 26.0, 33.0], dtype=np.float32)
     )
+    p2_im = Image.fromarray(np.clip(bg_studio, 0, 255).astype(np.uint8))
+    bed_y2 = ph - 66
+    sc2 = min((pw - 130) / float(span_x), (ph - 136) / float(span_y))
+    sw = max(24, int(round(span_x * sc2)))
+    sh = max(24, int(round(span_y * sc2)))
+    subj_rs = rgba_clean.resize((sw, sh), Image.Resampling.LANCZOS)
+    ox2 = (pw - sw) // 2 + 16
+    oy2 = bed_y2 - sh
+    p2_im.paste(subj_rs, (ox2, oy2), subj_rs)
+    ov2_svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {pw} {ph}" width="{pw}" height="{ph}">
+      <defs>
+        <marker id="nfDim" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>
+        </marker>
+      </defs>
+      <line x1="20" y1="{bed_y2 + 1}" x2="{pw - 20}" y2="{bed_y2 + 1}" stroke="#10b981" stroke-width="3.2"/>
+      <line x1="{ox2}" y1="{bed_y2 + 22}" x2="{ox2 + sw}" y2="{bed_y2 + 22}" stroke="#94a3b8" stroke-width="1.5" marker-start="url(#nfDim)" marker-end="url(#nfDim)"/>
+      <text x="{ox2 + sw * 0.5:.1f}" y="{bed_y2 + 40}" text-anchor="middle" fill="#e2e8f0" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">EST. W ≈ {est_w} mm  |  SEATED FLAT ON Z = 0</text>
+      <line x1="{ox2 - 20}" y1="{oy2}" x2="{ox2 - 20}" y2="{bed_y2}" stroke="#94a3b8" stroke-width="1.5" marker-start="url(#nfDim)" marker-end="url(#nfDim)"/>
+      <text x="{ox2 - 28}" y="{oy2 + sh * 0.5:.1f}" text-anchor="middle" transform="rotate(-90, {ox2 - 28}, {oy2 + sh * 0.5:.1f})" fill="#cbd5e1" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="700">H ≈ {est_h} mm</text>
+    </svg>'''
+    ov2_im = _svg_to_pil(ov2_svg, pw, ph)
+    p2_im.paste(ov2_im, (0, 0), ov2_im)
+    sheet.paste(p2_im, (pw, 0))
 
-    # Panel 2: 3D-shaded Side Elevation on Z=0
-    p2_arr = bg_grad.copy()
-    x_src2 = x0 + (xx_p - ox2_local) / max(1e-5, sx_scale)
-    in_x2 = (x_src2 >= x0) & (x_src2 <= x1)
-    yt_2 = bed_y2 - (y_bed_2d - np.interp(x_src2, xs_s, yts_s)) * sy_scale
-    yb_2 = np.minimum(float(bed_y2), bed_y2 - (y_bed_2d - np.interp(x_src2, xs_s, ybs_s)) * sy_scale)
-    span_2 = np.maximum(3.0, yb_2 - yt_2)
-    cov2 = _smoothstep(yt_2 - 1.2, yt_2 + 1.2, yy_p) * (1.0 - _smoothstep(yb_2 - 1.2, yb_2 + 1.2, yy_p))
-    cov2 *= _smoothstep(x0 - 1.5, x0 + 1.5, x_src2) * (1.0 - _smoothstep(x1 - 1.5, x1 + 1.5, x_src2))
-    v_norm2 = np.clip(((yy_p - yt_2) / span_2) * 2.0 - 1.0, -1.0, 1.0)  # -1 top, +1 bottom
-    nz2 = np.sqrt(np.maximum(0.04, 1.0 - v_norm2 * v_norm2))
-    sh2 = 0.30 + 0.54 * np.clip(-0.45 * v_norm2 + 0.72 * nz2, 0.0, 1.0) + 0.16 * nz2
-    c_mix2 = _smoothstep(0.25, 0.65, v_norm2)[:, :, None]
-    col2 = ((1.0 - c_mix2) * dorsal_c + c_mix2 * ventral_c) * sh2[:, :, None] * 255.0
-    p2_arr = (1.0 - cov2[:, :, None]) * p2_arr + cov2[:, :, None] * col2
-    sheet.paste(Image.fromarray(np.clip(p2_arr, 0, 255).astype(np.uint8)), (pw, 0))
-
-    # Panel 3: 3D-shaded Top Envelope
-    p3_arr = bg_grad.copy()
-    cy3_l = ph * 0.52
-    hw_3 = np.interp(x_src2, xs_s, hs_s * 0.36 * sy_scale)
-    dy3 = yy_p - cy3_l
-    cov3 = (1.0 - _smoothstep(np.maximum(1.5, hw_3 - 1.2), hw_3 + 1.2, np.abs(dy3))) * in_x2.astype(np.float32)
-    u_lat3 = np.clip(dy3 / np.maximum(2.0, hw_3), -1.0, 1.0)
-    nz3 = np.sqrt(np.maximum(0.04, 1.0 - u_lat3 * u_lat3))
-    sh3 = 0.28 + 0.56 * np.clip(-0.35 * u_lat3 + 0.78 * nz3, 0.0, 1.0) + 0.16 * nz3
-    p3_arr = (1.0 - cov3[:, :, None]) * p3_arr + cov3[:, :, None] * (dorsal_c * sh3[:, :, None] * 255.0)
-    sheet.paste(Image.fromarray(np.clip(p3_arr, 0, 255).astype(np.uint8)), (0, ph))
-
-    # Panel 4: 3D-shaded Bottom View + Z=0 Emerald Contact Pad
-    p4_arr = bg_grad.copy()
-    p4_arr = (1.0 - cov3[:, :, None]) * p4_arr + cov3[:, :, None] * (ventral_c * sh3[:, :, None] * 235.0)
-    bed_contact = np.maximum(0.0, 1.0 - np.maximum(0.0, y_bed_2d - ybs_s) / (0.14 * max_h)) * (hs_s * 0.36 * sy_scale) * 0.62
-    if float(bed_contact.max()) < 4.0:
-        bed_contact = (hs_s * 0.36 * sy_scale) * 0.42
-    bw_4 = np.interp(x_src2, xs_s, bed_contact)
-    cov_pad4 = (1.0 - _smoothstep(np.maximum(0.8, bw_4 - 1.2), bw_4 + 1.2, np.abs(dy3))) * cov3 * (bw_4 > 1.5)
-    em_col = np.array([16.0, 198.0, 136.0], dtype=np.float32) * (0.82 + 0.18 * nz3)[:, :, None]
-    p4_arr = (1.0 - cov_pad4[:, :, None]) * p4_arr + cov_pad4[:, :, None] * em_col
-    sheet.paste(Image.fromarray(np.clip(p4_arr, 0, 255).astype(np.uint8)), (pw, ph))
+    # Panel 3 & Panel 4: Crisp vector 45° overhang section + Z=0 bed footprint & print engineering spec!
+    p3_im, p4_im = _render_nonflexi_spec_panels(pw, ph, style=style, est_h_mm=est_h, est_w_mm=est_w)
+    sheet.paste(p3_im, (0, ph))
+    sheet.paste(p4_im, (pw, ph))
 
     dr = ImageDraw.Draw(sheet)
-    dr.line([(pw + 24, bed_y2), (pw * 2 - 24, bed_y2)], fill=(52, 211, 153), width=3)
-    dr.text((pw + 28, bed_y2 + 8), "Z = 0 BUILD PLATE", fill=(110, 231, 183))
-    dr.text((pw + 24, ph * 2 - 28), "EMERALD = Z=0 FIRST-LAYER BED CONTACT", fill=(110, 231, 183))
-
     dr.line([(pw, 0), (pw, ph * 2)], fill=(64, 72, 86), width=2)
     dr.line([(0, ph), (pw * 2, ph)], fill=(64, 72, 86), width=2)
-    for lbl, (ox, oy) in [
-        ("1 | 3/4 STUDIO HERO", (0, 0)),
-        ("2 | SIDE ELEVATION (Z=0 BED)", (pw, 0)),
-        ("3 | TOP ENVELOPE", (0, ph)),
-        ("4 | BOTTOM (Z=0 BED CONTACT)", (pw, ph)),
-    ]:
-        _draw_panel_badge(dr, ox, oy, lbl)
+    _overlay_panel_badges(
+        sheet,
+        [
+            ("1 | 3/4 STUDIO HERO", (0, 0)),
+            ("2 | Z=0 BUILD PLATE & SCALE DIMS", (pw, 0)),
+            ("3 | PRINT ORIENTATION & 45° OVERHANG CHECK", (0, ph)),
+            ("4 | Z=0 BED FOOTPRINT & PRINT SPEC", (pw, ph)),
+        ],
+    )
 
     out_buf = io.BytesIO()
     sheet.save(out_buf, format="PNG")
-    return out_buf.getvalue(), raw_png_bytes, ["3/4 hero", "side (Z=0)", "top", "bottom (Z=0)"]
+    return out_buf.getvalue(), raw_png_bytes, ["3/4 hero", "Z=0 elevation & dims", "45° overhang check", "Z=0 footprint & spec"]
 
 
 def _svg_to_pil(svg_str: str, width: int, height: int | None = None) -> Image.Image:

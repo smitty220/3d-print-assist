@@ -294,7 +294,7 @@ export default function App() {
       if (note.trim() && (ai?.mode === 'api' || !ai?.chat.running)) {
         if (ai?.mode !== 'api') await api.settings({ ai_mode: 'api' })
         const toolHint = (c.mode === 'character' || Boolean(c.image_file))
-          ? `either build_blender_character directly (if this is a multi-limb articulated flexi like a scorpion/spider/crab/octopus where real 3D Blender joints should be shown immediately) or propose_character_design (omit from_concept_id when regenerating from scratch or fixing a bad silhouette; only pass from_concept_id="${c.id}" when keeping the exact same character likeness)`
+          ? `propose_character_design (for multi-limb articulated flexis like scorpions/spiders/crabs/octopuses, pass blender_script + a short posed_script snippet using pa_pose_chain/pa_pose_limb so the revised 4-view Design Document shows real 3D flexed motion & Z=0 printability; for 2D concepts, omit from_concept_id when regenerating a new silhouette and only pass from_concept_id="${c.id}" when keeping the same character likeness). Inspect via look_at_concept before replying`
           : 'propose_concept'
         await api.chat(`Revise concept ${c.id} ("${c.title}"): ${note.trim()}. Use ${toolHint}.`)
       }

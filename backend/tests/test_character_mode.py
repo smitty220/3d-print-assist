@@ -1265,34 +1265,30 @@ b1 = pa_armor_segment("Tail1", 0.0, 16.0, 8.0, 7.0, 9.0)
 b2 = pa_armor_segment("Tail2", 16.0, 32.0, 6.5, 5.5, 8.0)
 pa_pip_chain_joint(b0, b1, (0.0, 0.0), (1.0, 0.0), width_mm=14.0, height_mm=9.0, clearance_mm=0.45, curl_up_deg=30.0)
 pa_pip_chain_joint(b1, b2, (16.0, 0.0), (1.0, 0.0), width_mm=11.0, height_mm=8.0, clearance_mm=0.45, curl_up_deg=30.0)
-out = pa_join([b0, b1, b2], name="DraftChain")
-pa_seat_on_bed([out], flatten_mm=0.0)
-pa_assign_color(out, "Body", "#6b7280", filament=1)
+for o in (b0, b1, b2):
+    pa_assign_color(o, "Body", "#6b7280", filament=1)
 pa_export_glb(OUT_GLB, baked_flexi=True)
 """
-    posed_script = """
-b0 = pa_armor_segment("Head", -18.0, 0.0, 10.0, 11.0, 10.0)
-b1 = pa_armor_segment("Tail1", 0.0, 16.0, 8.0, 7.0, 9.0)
-b2 = pa_armor_segment("Tail2", 16.0, 32.0, 6.5, 5.5, 8.0)
-pa_pip_chain_joint(b0, b1, (0.0, 0.0), (1.0, 0.0), width_mm=14.0, height_mm=9.0, clearance_mm=0.45, curl_up_deg=30.0)
-pa_pip_chain_joint(b1, b2, (16.0, 0.0), (1.0, 0.0), width_mm=11.0, height_mm=8.0, clearance_mm=0.45, curl_up_deg=30.0)
-pa_pose_chain([b0, b1, b2], [0.0, 16.0], pitch_deg_each=30.0)
-out = pa_join([b0, b1, b2], name="PosedChain")
-pa_assign_color(out, "Body", "#6b7280", filament=1)
-pa_export_glb(OUT_GLB, baked_flexi=True)
-"""
+    # Short 1-line posed_script snippet reusing b0/b1/b2 from the SAME Blender launch (zero script duplication!)
+    posed_snippet = "pa_pose_chain([b0, b1, b2], [0.0, 16.0], pitch_deg_each=30.0)"
     k1 = c.post("/api/character/design", json={
         "title": "Flexi Scorpion Blueprint",
         "prompt": "Realistic Flexi Scorpion with curled stinger tail and articulated legs",
         "style": "flexi",
         "blender_script": flat_script,
-        "posed_script": posed_script,
+        "posed_script": posed_snippet,
     })
     assert k1.status_code == 200, k1.text
     kd = k1.json()
     assert kd["id"] == "K1"
     assert kd["draft_glb_file"] == "K1_draft.glb"
     assert len(kd["views"]) == 4
+    pr = kd["printability"]
+    assert pr["watertight"] is True
+    assert pr["component_count"] == 3 and pr["seated_count"] == 3 and pr["floating_count"] == 0
+    assert pr["posed_hero"] is True
+    assert len(pr["dimensions_mm"]) == 3 and pr["dimensions_mm"][0] > 40.0
+    assert "warnings" not in kd
 
     pic = c.get("/api/concepts/K1/picture")
     assert pic.status_code == 200
@@ -1304,6 +1300,49 @@ pa_export_glb(OUT_GLB, baked_flexi=True)
     sc = c.post("/api/character/sculpt", json={"concept_id": "K1"})
     assert sc.status_code == 200, sc.text
     assert sc.json()["sculpt"]["watertight"] is True
+
+    # Verify a broken posed_script fails loudly (HTTP 422 with traceback) instead of silently rendering a flat hero!
+    bad = c.post("/api/character/design", json={
+        "title": "Broken Pose Test",
+        "prompt": "Flexi Scorpion",
+        "style": "flexi",
+        "blender_script": flat_script,
+        "posed_script": "pa_pose_chain([nonexistent_var], [0.0])",
+    })
+    assert bad.status_code == 422
+    assert "posed_script" in bad.text or "nonexistent_var" in bad.text
+
+
+def test_quad_grid_misfire_guard_and_nonflexi_spec_sheet():
+    """Verify `_is_true_quad_grid` catches a single centered subject (preventing face-slicing!) and renders a crisp
+    1280x900 4-panel Engineer-Grade non-flexi Character Design Sheet for all archetypes."""
+    import io
+    from PIL import Image, ImageDraw
+    from print_assist.ml.painter import _is_true_quad_grid, prepare_quad_turnaround_sheet
+
+    # 1. Single giant centered character on light-gray studio backdrop -> must NOT be sliced into 4 quarters!
+    single_im = Image.new("RGB", (896, 672), (242, 242, 244))
+    dr = ImageDraw.Draw(single_im)
+    dr.ellipse([240, 120, 656, 560], fill=(72, 110, 152))
+    assert _is_true_quad_grid(single_im) is False
+
+    buf = io.BytesIO()
+    single_im.save(buf, format="PNG")
+    sheet_bytes, clean_bytes, views = prepare_quad_turnaround_sheet(
+        buf.getvalue(), ["3/4 hero", "front", "side (Z=0)", "back"], style="magnet"
+    )
+    assert len(views) == 4
+    with Image.open(io.BytesIO(sheet_bytes)) as out_im:
+        assert out_im.size == (1280, 900)
+    with Image.open(io.BytesIO(clean_bytes)) as cl_im:
+        assert cl_im.size == (896, 672)
+
+    # 2. Genuine 2x2 grid with clean background center seams -> detected as True!
+    quad_im = Image.new("RGB", (896, 672), (242, 242, 244))
+    dq = ImageDraw.Draw(quad_im)
+    for (x0, y0, x1, y1) in [(80, 60, 340, 280), (540, 60, 800, 280), (80, 390, 340, 610), (540, 390, 800, 610)]:
+        dq.ellipse([x0, y0, x1, y1], fill=(72, 110, 152))
+    assert _is_true_quad_grid(quad_im) is True
 
 
 

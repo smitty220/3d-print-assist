@@ -267,18 +267,28 @@ def propose_character_design(
     posed_script: str = "",
 ) -> str:
     """Character Mode Engineer-Grade 4-View Design Document (`K#.png`, shown in the Design tab, never in Photos):
-    - **PREFERRED FOR MULTI-LIMB FLEXIS (scorpions, spiders, crabs, lobsters, octopuses, dragons, insects)**:
-      Pass `blender_script` (flat Z=0 print-in-place Blender model using `pa_armor_segment`, `pa_curved_tube`,
-      `pa_pip_chain_joint`, `pa_pip_limb_joint`) AND `posed_script` (same model posed with `pa_pose_chain` /
-      `pa_pose_limb` so Panel 1 shows the tail ACTUALLY CURLED / FLEXED in action!). Runs in ~4s and renders an
-      Engineer-Grade 4-view 3D Design Document:
-        (1) 3/4 Hero — Flexed/Curled in Action, (2) Side on Z=0 with exact mm dims & curl arc,
-        (3) Top View showing all print-in-place joints & mm L×W footprint, (4) Bottom Z=0 emerald bed pads + 4:1 scaled
-        vector cross-sections of BOTH horizontal chain-link & captive limb hinges!
-      When the user clicks Approve & build, `sculpt_character(concept_id="K#")` installs that exact 3D model in < 1s!
-    - **For single-spine organic flexis / Pixar figurines / busts (`style="flexi"|"figurine"|...`)**:
-      Generates a clean 2D concept + 4-panel blueprint with shadow-free Z=0 profile, ghosted internal hinges, SCALE 4:1
-      cross-section with ghosted +28° flexed motion, and ±24° top swing diagram (`K#_clean.png` preserved for sculpting).
+    - **PREFERRED FOR MULTI-LIMB FLEXIS (scorpions, spiders, crabs, lobsters, octopuses, dragons, insects — ANY creature
+      with individually jointed legs, claws/pincers, wings, or an upward-curling tail)**:
+      Pass `blender_script` (flat Z=0 print-in-place Blender model; `bpy` and all `pa_blender_lib` helpers are
+      pre-imported!) AND a **SHORT 2–5 line `posed_script` snippet** (do NOT duplicate `blender_script` — `posed_script`
+      runs right inside the SAME Blender namespace after exporting the flat `Z=0` draft, taking ~4s total!).
+      Key pre-imported helper signatures (1 unit = 1 mm, Z-up, print bed Z=0):
+        * `pa_armor_segment(name, x_front, x_rear, ry_front, ry_rear, z_top, z_top_rear=None, keel_h=0.0)`
+        * `pa_curved_tube(name, stations=[{"p":(x,y,z), "r":3.0, "z_flat":0.0}, ...], belly_flat=0.85)`
+        * `pa_quad_sphere(name, center, radius_xyz)`
+        * `pa_pip_chain_joint(parent, child, pivot_xy, dir_xy, width_mm=10.0, height_mm=8.0, clearance_mm=0.45, curl_up_deg=32.0)`
+        * `pa_pip_limb_joint(parent, child, pivot_xy, dir_xy, height_mm=6.5, pin_r=1.2, clearance_mm=0.45)`
+        * `pa_assign_color(obj, part_name, hex_color, filament=1..5)`
+        * `pa_pose_chain(objs, pivots_x, pitch_deg_each=26.0, yaw_deg_each=0.0, pivot_z=3.6)` (use in `posed_script`! Positive `pitch_deg_each` auto-curls the tail UPWARD over the back; `yaw_deg_each` swings side-to-side!)
+        * `pa_pose_limb(objs, pivot_xy, yaw_deg=14.0)` (use in `posed_script` to spread claws/legs dynamically!)
+      Renders a real 3D 4-view blueprint: (1) 3/4 Hero — Flexed/Curled in Action, (2) Side on Z=0 + exact mm dims & motion
+      arrow, (3) Top View showing all print-in-place joints & L×W mm footprint, (4) Bottom Z=0 emerald bed pads + 4:1
+      vector hinge cutaways. Also returns live `printability` telemetry (`seated_count`, `floating_count`, `dimensions_mm`)!
+      When approved, `sculpt_character(concept_id="K#")` installs that exact 3D model in < 1s!
+    - **For single-spine organic flexis / Pixar figurines / busts / keychains / magnets / planters**:
+      Omit `blender_script` to generate a crisp 4-panel concept sheet with clean shadow-free Z=0 profile, mm scale dims,
+      and 4:1 hinge/overhang specs (`K#_clean.png` preserved for sculpting).
+    ALWAYS call `look_at_concept(id="K#")` after this finishes (or after `wait_for_character_job`) to visually verify every panel!
     If this returns `status: "running"`, call `wait_for_character_job(wait_s=40)` until `status == "done"`."""
     out = _call(
         "POST",
@@ -442,6 +452,8 @@ def build_blender_character(
       - `pa_pip_limb_joint(parent, child, pivot_xy, dir_xy, height_mm=5.5, pin_r=1.20, clearance_mm=0.45, swing_deg=28.0)`:
         installs a compact bed-seated captive 45°-flared pin-in-ring joint at ANY `(px, py)` and angle `(dx, dy)` on Z=0
         (ideal for articulated walking leg hips & knees, scorpion/crab pincer shoulders, elbows & claws, wings, and tentacles!).
+      - `pa_pose_chain(objs, pivots_x, pitch_deg_each=26.0, yaw_deg_each=0.0, pivot_z=3.6)` and `pa_pose_limb(objs, pivot_xy, yaw_deg=14.0)`:
+        for flexed/curled Hero previews inside `propose_character_design(..., posed_script=...)` ONLY (never pose the flat Z=0 printable export!).
       - `pa_flexi_articulate(primary_body, detail_parts=[mouth, eyes, teeth], color_zones=[belly], cuts_x=[...], clearance_mm=0.45, angle_deg=26.0, bevel_mm=1.4, flatten_bottom_mm=0.7)`:
         slices a single linear `primary_body` into smooth beveled flexi links.
       - `pa_partition_colors(primary_body, detail_parts=[...], color_zones=[...], flatten_bottom_mm=0.4)`: for non-flexi multi-color characters.

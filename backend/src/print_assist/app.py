@@ -1424,11 +1424,16 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
                 prepare_print_mesh,
                 render_blender_flexi_design_sheet,
             )
-            from .ml.blender import BlenderError, run_blender_character_script
+            from .ml.blender import BlenderError, run_blender_design_scripts
             from .ml.painter import _AQUATIC_RE, _MULTILIMB_FLEXI_RE
 
             try:
-                draft_glb_bytes, _ = run_blender_character_script(body.blender_script, timeout_s=120)
+                draft_glb_bytes, posed_glb_bytes, _ = run_blender_design_scripts(
+                    body.blender_script,
+                    posed_script=body.posed_script,
+                    default_baked_flexi=(resolved_style == "flexi"),
+                    timeout_s=120,
+                )
             except BlenderError as exc:
                 raise PainterError(f"Blender concept draft failed: {exc}") from exc
 
@@ -1445,14 +1450,10 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
                 flat_res = prepare_print_mesh(flat_p, prep_d, name=body.title)
                 pr_info = analyze_sculpt_printability(flat_res.parts)
                 posed_parts = None
-                if body.posed_script.strip():
-                    try:
-                        posed_glb, _ = run_blender_character_script(body.posed_script, timeout_s=120)
-                        posed_p = Path(td) / "posed.glb"
-                        posed_p.write_bytes(posed_glb)
-                        posed_parts = prepare_print_mesh(posed_p, prep_d, name=f"{body.title} (Flexed)").parts
-                    except Exception:  # noqa: BLE001
-                        posed_parts = None
+                if posed_glb_bytes is not None:
+                    posed_p = Path(td) / "posed.glb"
+                    posed_p.write_bytes(posed_glb_bytes)
+                    posed_parts = prepare_print_mesh(posed_p, prep_d, name=f"{body.title} (Flexed)").parts
 
             is_multi = bool(_MULTILIMB_FLEXI_RE.search(combined_text)) and not bool(_AQUATIC_RE.search(combined_text))
             preview_png_bytes = render_blender_flexi_design_sheet(
@@ -1476,11 +1477,48 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
                 image_ext=".png",
                 reference_photos=body.reference_photos,
                 views=["3/4 hero (flexed)", "side (Z=0 & dims)", "top (all joints)", "bottom Z=0 + 4:1 hinge section"],
-                style="flexi",
+                style=resolved_style,
                 flexi_segments=max(int(pr_info.get("component_count", 0)), body.flexi_segments),
                 flexi_cuts_pct=[],
             )
-            return c.model_dump(exclude={"svg"})
+            dims_mm = [
+                round(float(flat_res.bbox_max[i] - flat_res.bbox_min[i]), 1)
+                for i in range(3)
+            ]
+            warnings: list[str] = []
+            if int(pr_info.get("floating_count", 0)) > 0:
+                warnings.append(
+                    f"{pr_info['floating_count']}/{pr_info['component_count']} segment(s) are floating above Z=0! "
+                    "Seat every segment flat on Z=0 (`z_flat=0.0`) before asking the user to approve."
+                )
+            if not flat_res.watertight:
+                warnings.append("Draft mesh has non-manifold edges; inspect and verify booleans.")
+            if resolved_style == "flexi" and posed_parts is None and int(pr_info.get("component_count", 1)) > 1:
+                warnings.append(
+                    "No `posed_script` snippet provided — Panel 1 shows the flat print pose instead of flexed/curled "
+                    "motion. Pass a 2–5 line `posed_script` using `pa_pose_chain` / `pa_pose_limb` so Panel 1 proves motion!"
+                )
+            out = c.model_dump(exclude={"svg"})
+            out["printability"] = {
+                "watertight": bool(flat_res.watertight),
+                "dimensions_mm": dims_mm,
+                "component_count": int(pr_info.get("component_count", 1)),
+                "seated_count": int(pr_info.get("seated_count", 1)),
+                "floating_count": int(pr_info.get("floating_count", 0)),
+                "bed_contact_area_mm2": round(float(pr_info.get("total_bed_area_mm2", 0.0)), 1),
+                "posed_hero": bool(posed_parts is not None),
+            }
+            if warnings:
+                out["warnings"] = warnings
+            out["next"] = (
+                f"Call look_at_concept(id={c.id!r}) to inspect this 4-view Design Document visually. "
+                + (
+                    "Fix the printability warnings above and re-propose before asking the user to approve."
+                    if warnings
+                    else "If every panel looks clean and accurate, summarize concisely and wait for user approval."
+                )
+            )
+            return out
 
         if src_c is not None and src_clean_path is not None and not body.repaint:
             raw_png_bytes = src_clean_path.read_bytes()
@@ -1500,7 +1538,7 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
 
         if resolved_style == "flexi":
             # Ensure clean_png_bytes is a single hero character (extract top-left if source happened to be a 4-grid)
-            _, clean_png_bytes, _ = prepare_quad_turnaround_sheet(raw_png_bytes, raw_views)
+            _, clean_png_bytes, _ = prepare_quad_turnaround_sheet(raw_png_bytes, raw_views, style="flexi")
             eff_segs = body.flexi_segments if body.flexi_segments >= 3 else 6
             preview_png_bytes, cuts_pct = render_flexi_concept_preview(
                 clean_png_bytes,
@@ -1511,7 +1549,9 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
             final_segs = (len(cuts_pct) + 1) if cuts_pct else eff_segs
             views = ["3/4 hero (flexi)", "side on Z=0 (ghosted hinges)", "hinge section 4:1", "swing / limb section"]
         else:
-            preview_png_bytes, clean_png_bytes, views = prepare_quad_turnaround_sheet(raw_png_bytes, raw_views)
+            preview_png_bytes, clean_png_bytes, views = prepare_quad_turnaround_sheet(
+                raw_png_bytes, raw_views, style=resolved_style
+            )
             cuts_pct = []
             final_segs = 0
 
@@ -1531,7 +1571,9 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
             flexi_segments=final_segs,
             flexi_cuts_pct=cuts_pct,
         )
-        return c.model_dump(exclude={"svg"})
+        out = c.model_dump(exclude={"svg"})
+        out["next"] = f"Call look_at_concept(id={c.id!r}) to inspect this 4-view Design Document visually before replying."
+        return out
 
     if body.wait_s < 0 or body.blender_script.strip() or (src_c is not None and src_clean_path is not None and not body.repaint):
         try:
@@ -1571,6 +1613,7 @@ def create_character_sculpt(body: CharacterSculptIn, x_actor: str = Header(defau
 
     eff_flexi_segments = body.flexi_segments
     eff_flatten_bottom_mm = body.flatten_bottom_mm
+    has_draft_glb = False
     if cid:
         c = w.concepts.get(cid)
         if c is None:
@@ -1591,10 +1634,15 @@ def create_character_sculpt(body: CharacterSculptIn, x_actor: str = Header(defau
         sculpt_name = sculpt_name or c.title
         if img_path is None:
             raise HTTPException(422, f"Concept {c.id} does not have a Character Mode design image")
-        if eff_flexi_segments == 0 and (
+        has_draft_glb = bool(w.concepts.draft_glb_path(c.id))
+        if has_draft_glb:
+            # 3D-backed Blender Design Document already has baked joints & Z=0 seating — never re-slice or exceed le=12!
+            eff_flexi_segments = 0
+            eff_flatten_bottom_mm = 0.0
+        elif eff_flexi_segments == 0 and (
             c.flexi_segments > 0 or c.style == "flexi" or "flexi" in c.title.lower()
         ):
-            eff_flexi_segments = c.flexi_segments if c.flexi_segments >= 3 else 6
+            eff_flexi_segments = min(12, c.flexi_segments) if c.flexi_segments >= 3 else 6
             eff_flatten_bottom_mm = max(eff_flatten_bottom_mm, 0.4)
     elif not body.prompt.strip() and not ref_paths:
         raise HTTPException(422, "Provide concept_id, prompt, or reference_photos to sculpt")
@@ -1606,20 +1654,20 @@ def create_character_sculpt(body: CharacterSculptIn, x_actor: str = Header(defau
         "multicolor"
         if (body.multicolor or int(body.max_colors) >= 2)
         else (
-            ("multicolor" if w.project.data.settings.character_multicolor else "single")
+            ("auto" if has_draft_glb else ("multicolor" if w.project.data.settings.character_multicolor else "single"))
             if body.color_mode == "auto"
             else body.color_mode
         )
     )
     prep = SculptPrep(
-        target_height_mm=body.target_height_mm,
+        target_height_mm=(0.0 if has_draft_glb else body.target_height_mm),
         flatten_bottom_mm=eff_flatten_bottom_mm,
         base_style=body.base_style,
         base_height_mm=body.base_height_mm,
         base_margin_mm=body.base_margin_mm,
         keychain_loop=body.keychain_loop,
         keychain_hole_mm=body.keychain_hole_mm,
-        flexi_segments=eff_flexi_segments,
+        flexi_segments=max(0, min(12, int(eff_flexi_segments))),
         flexi_axis=body.flexi_axis,
         flexi_start_pct=body.flexi_start_pct,
         flexi_end_pct=body.flexi_end_pct,
@@ -1725,7 +1773,7 @@ def create_character_sculpt(body: CharacterSculptIn, x_actor: str = Header(defau
         )
         return {"sculpt": sm.model_dump(), "tree": w.tree()}
 
-    if body.wait_s < 0:
+    if body.wait_s < 0 or has_draft_glb:
         try:
             return _work()
         except (PainterError, SculptorError, MeshPrepError) as exc:

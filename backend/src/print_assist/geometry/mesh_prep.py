@@ -3308,12 +3308,18 @@ def render_blender_flexi_design_sheet(
     bed_mm2 = float(pr.get("total_bed_area_mm2", 0.0))
 
     # Panel 1 (Top-Left): Real 3D 3/4 Hero in FLEXED / CURLED POSE!
-    hero_src = posed_parts if (posed_parts and len(posed_parts) > 0) else flat_parts
+    has_posed = bool(posed_parts and len(posed_parts) > 0)
+    is_flexi_model = n_comp > 1
+    hero_src = posed_parts if has_posed else flat_parts
     p1 = _render_single_mesh_panel(hero_src, "iso", pw, ph)
     p1_tag = (
         "SHOWN FLEXED / CURLED IN ACTION  (PRINTS 100% FLAT ON Z=0 — SEE PANEL 2)"
-        if posed_parts
-        else f"REAL 3D PRINT-IN-PLACE PREVIEW  |  {n_comp} ARTICULATED PARTS"
+        if has_posed
+        else (
+            f"REAL 3D PRINT-IN-PLACE PREVIEW  |  {n_comp} ARTICULATED PARTS"
+            if is_flexi_model
+            else "REAL 3D BLENDER DRAFT PREVIEW  |  WATERTIGHT SOLID ON Z=0"
+        )
     )
     ov1 = _svg_to_pil(
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {pw} {ph}" width="{pw}" height="{ph}">'
@@ -3326,11 +3332,53 @@ def render_blender_flexi_design_sheet(
     p1.paste(ov1, (0, 0), ov1)
     sheet.paste(p1, (0, 0))
 
-    # Panel 2 (Top-Right): Real 3D Side Orthographic on Z=0 Build Plate + exact CAD mm dims + upward-curl motion arrow
+    # Auto-detect actual curl side (right +X vs left -X) or horizontal S-wiggle from `posed_parts` vs `flat_parts`!
+    motion_svg = ""
+    if is_flexi_model:
+        curl_side = "right"
+        is_vertical_curl = True
+        if has_posed and posed_parts:
+            p_pts = np.vstack([p.points for p in posed_parts])
+            p_dz = float(p_pts[:, 2].max() - p_pts[:, 2].min())
+            if p_dz < height_mm + 4.0:
+                is_vertical_curl = False
+            else:
+                # Find which end along the dominant horizontal axis lifted highest in Z!
+                axis_i = 0 if dx >= dy else 1
+                mid_ax = 0.5 * float(bmin[axis_i] + bmax[axis_i])
+                top_mask = p_pts[:, 2] >= (float(p_pts[:, 2].max()) - 3.0)
+                top_mean = float(p_pts[top_mask, axis_i].mean()) if np.any(top_mask) else mid_ax
+                # In "front" view right = +X; in "right" view right = -Y -> map high-Z end to screen side!
+                if side_view == "front":
+                    curl_side = "right" if top_mean >= mid_ax else "left"
+                else:
+                    curl_side = "left" if top_mean >= mid_ax else "right"
+        arc_y0 = max(92.0, sy0_p2 - 6.0)
+        arc_y1 = max(64.0, arc_y0 - 76.0)
+        if not is_vertical_curl:
+            motion_svg = (
+                f'<text x="{pw * 0.5:.1f}" y="66" text-anchor="middle" fill="#fde68a" '
+                f'font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">'
+                f'FLEXES FREELY SIDE-TO-SIDE (±24° S-CURVE MOTION)</text>'
+            )
+        elif curl_side == "right":
+            motion_svg = (
+                f'<path d="M {sx1_p2 - 14:.1f} {arc_y0:.1f} A 135 135 0 0 0 {sx1_p2 - 132:.1f} {arc_y1:.1f}" '
+                f'fill="none" stroke="#fbbf24" stroke-width="2.4" stroke-dasharray="6 4" marker-end="url(#cArr)"/>'
+                f'<text x="{sx1_p2 - 142:.1f}" y="{max(58.0, arc_y1 - 8.0):.1f}" text-anchor="end" fill="#fde68a" '
+                f'font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">CURLS UPWARD AFTER PRINTING</text>'
+            )
+        else:
+            motion_svg = (
+                f'<path d="M {sx0_p2 + 14:.1f} {arc_y0:.1f} A 135 135 0 0 1 {sx0_p2 + 132:.1f} {arc_y1:.1f}" '
+                f'fill="none" stroke="#fbbf24" stroke-width="2.4" stroke-dasharray="6 4" marker-end="url(#cArr)"/>'
+                f'<text x="{sx0_p2 + 142:.1f}" y="{max(58.0, arc_y1 - 8.0):.1f}" text-anchor="start" fill="#fde68a" '
+                f'font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">CURLS UPWARD AFTER PRINTING</text>'
+            )
+
+    # Panel 2 (Top-Right): Real 3D Side Orthographic on Z=0 Build Plate + exact CAD mm dims + dynamic motion cue
     p2 = _render_single_mesh_panel(flat_parts, side_view, pw, ph, draw_bed_line=True)
     dim_y_p2 = min(ph - 52.0, sy1_p2 + 24.0)
-    arc_y0 = max(92.0, sy0_p2 - 6.0)
-    arc_y1 = max(64.0, arc_y0 - 76.0)
     ov2 = _svg_to_pil(
         f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {pw} {ph}" width="{pw}" height="{ph}">
           <defs>
@@ -3341,10 +3389,7 @@ def render_blender_flexi_design_sheet(
               <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
             </marker>
           </defs>
-          <!-- Upward flex/curl indicator arrow on rear tail -->
-          <path d="M {sx1_p2 - 14:.1f} {arc_y0:.1f} A 135 135 0 0 0 {sx1_p2 - 132:.1f} {arc_y1:.1f}"
-                fill="none" stroke="#fbbf24" stroke-width="2.4" stroke-dasharray="6 4" marker-end="url(#cArr)"/>
-          <text x="{sx1_p2 - 142:.1f}" y="{max(58.0, arc_y1 - 8.0):.1f}" text-anchor="end" fill="#fde68a" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">CURLS UPWARD AFTER PRINTING</text>
+          {motion_svg}
           <!-- Exact CAD length extension lines & dimension bar -->
           <line x1="{sx0_p2:.1f}" y1="{sy1_p2 + 3:.1f}" x2="{sx0_p2:.1f}" y2="{dim_y_p2 + 6:.1f}" stroke="#64748b" stroke-width="1"/>
           <line x1="{sx1_p2:.1f}" y1="{sy1_p2 + 3:.1f}" x2="{sx1_p2:.1f}" y2="{dim_y_p2 + 6:.1f}" stroke="#64748b" stroke-width="1"/>

@@ -321,26 +321,38 @@ def run_blender_script(
     params: dict[str, Any] | None = None,
     timeout_s: int = 120,
     blender_exe: Path | None = None,
+    pose_snippet: str = "",
+    out_posed_glb: Path | None = None,
+    default_baked_flexi: bool | None = None,
 ) -> dict[str, Any]:
     """Execute a Python modeling script inside headless Blender 4.5 LTS and return the exported `.glb` report.
 
-    Inside `script`, `pa_blender_lib` is importable directly, `OUT_GLB` is the target `.glb` path, and
-    `PA_PARAMS` is the JSON-decoded `params` dict. If the script doesn't explicitly call `pa_export_glb(OUT_GLB)`,
-    the harness automatically exports all visible mesh objects in the scene to `OUT_GLB`!
+    Inside `script`, `pa_blender_lib` is importable directly, `OUT_GLB` is the target `.glb` path, `OUT_POSED_GLB`
+    is an optional second `.glb` path for a flexed/posed hero preview, and `PA_PARAMS` is the JSON-decoded `params`
+    dict. If `pose_snippet` is provided, after exporting the flat printable `OUT_GLB`, `pose_snippet` executes in
+    the **same** Blender namespace (`ns`) so the AI only writes 2–5 lines of `pa_pose_chain` / `pa_pose_limb`
+    without duplicating the entire character script, and exports `OUT_POSED_GLB` in the same 4-second Blender run!
     """
     exe = blender_exe or ensure_blender_installed()
     out_glb = Path(out_glb).resolve()
     out_glb.parent.mkdir(parents=True, exist_ok=True)
     if out_glb.exists():
         out_glb.unlink()
+    posed_path = Path(out_posed_glb).resolve() if out_posed_glb is not None else None
+    if posed_path is not None:
+        posed_path.parent.mkdir(parents=True, exist_ok=True)
+        if posed_path.exists():
+            posed_path.unlink()
 
     with tempfile.TemporaryDirectory(prefix="pa_blender_run_") as tmp:
         tmp_path = Path(tmp)
         user_script = tmp_path / "user_model.py"
+        pose_file = tmp_path / "pose_snippet.py"
         runner_script = tmp_path / "runner.py"
         report_json = tmp_path / "report.json"
         params_json = tmp_path / "params.json"
         user_script.write_text(script, encoding="utf-8")
+        pose_file.write_text(pose_snippet or "", encoding="utf-8")
         params_json.write_text(json.dumps(params or {}), encoding="utf-8")
 
         runner_code = f"""\
@@ -355,8 +367,10 @@ import pa_blender_lib as pa
 from pa_blender_lib import *  # noqa: F401,F403
 
 OUT_GLB = Path({str(out_glb)!r})
+OUT_POSED_GLB = Path({str(posed_path)!r}) if {posed_path is not None!r} else None
 REPORT_JSON = Path({str(report_json)!r})
 PA_PARAMS = json.loads(Path({str(params_json)!r}).read_text(encoding="utf-8"))
+DEFAULT_BAKED_FLEXI = {default_baked_flexi!r}
 
 pa_clear_scene()
 ns = {{
@@ -364,27 +378,38 @@ ns = {{
     "bpy": bpy,
     "pa": pa,
     "OUT_GLB": OUT_GLB,
+    "OUT_POSED_GLB": OUT_POSED_GLB,
     "PA_PARAMS": PA_PARAMS,
 }}
 for _k in dir(pa):
     if not _k.startswith("_"):
         ns[_k] = getattr(pa, _k)
 
+stage = "blender_script"
 try:
     code = Path({str(user_script)!r}).read_text(encoding="utf-8")
     exec(compile(code, "blender_character_script.py", "exec"), ns)
     if not OUT_GLB.is_file() or OUT_GLB.stat().st_size == 0:
-        pa.pa_export_glb(OUT_GLB)
+        pa.pa_export_glb(OUT_GLB, baked_flexi=DEFAULT_BAKED_FLEXI)
+    pose_code = Path({str(pose_file)!r}).read_text(encoding="utf-8").strip()
+    if pose_code and OUT_POSED_GLB is not None:
+        stage = "posed_script"
+        # Redirect OUT_GLB inside pose_snippet just in case the snippet calls pa_export_glb(OUT_GLB)
+        ns["OUT_GLB"] = OUT_POSED_GLB
+        exec(compile(pose_code, "posed_script.py", "exec"), ns)
+        if not OUT_POSED_GLB.is_file() or OUT_POSED_GLB.stat().st_size == 0:
+            pa.pa_export_glb(OUT_POSED_GLB, baked_flexi=DEFAULT_BAKED_FLEXI)
     meshes = [o for o in bpy.context.scene.objects if o.type == "MESH" and not o.hide_get()]
     REPORT_JSON.write_text(json.dumps({{
         "ok": True,
         "out_glb": str(OUT_GLB),
         "bytes": OUT_GLB.stat().st_size if OUT_GLB.is_file() else 0,
+        "posed_bytes": OUT_POSED_GLB.stat().st_size if (OUT_POSED_GLB is not None and OUT_POSED_GLB.is_file()) else 0,
         "objects": [o.name for o in meshes],
     }}), encoding="utf-8")
 except Exception as exc:
     tb = traceback.format_exc()
-    REPORT_JSON.write_text(json.dumps({{"ok": False, "error": str(exc), "traceback": tb}}), encoding="utf-8")
+    REPORT_JSON.write_text(json.dumps({{"ok": False, "stage": stage, "error": str(exc), "traceback": tb}}), encoding="utf-8")
     print(tb, file=sys.stderr, flush=True)
     sys.exit(1)
 """
@@ -431,9 +456,10 @@ except Exception as exc:
         if proc.returncode != 0 or not report.get("ok"):
             err_msg = report.get("error") or ""
             tb = report.get("traceback") or ""
+            stage_lbl = report.get("stage") or "blender_script"
             tail = "\n".join((stderr or stdout or "").splitlines()[-12:])
             detail = f"{err_msg}\n{tb}".strip() if err_msg else tail
-            raise BlenderError(f"Blender execution failed (exit {proc.returncode}): {detail}")
+            raise BlenderError(f"Blender {stage_lbl} failed (exit {proc.returncode}): {detail}")
 
         if not out_glb.is_file() or out_glb.stat().st_size < 100:
             raise BlenderError("Blender finished without producing a valid .glb mesh file.")
@@ -448,6 +474,7 @@ def run_blender_character_script(
     params: dict[str, Any] | None = None,
     timeout_s: int = 120,
     blender_exe: Path | None = None,
+    default_baked_flexi: bool | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Run a Blender character script and return `(glb_bytes, report)`."""
     with tempfile.TemporaryDirectory(prefix="pa_blender_glb_") as tmp:
@@ -458,5 +485,51 @@ def run_blender_character_script(
             params=params,
             timeout_s=timeout_s,
             blender_exe=blender_exe,
+            default_baked_flexi=default_baked_flexi,
         )
         return out_glb.read_bytes(), report
+
+
+def run_blender_design_scripts(
+    script: str,
+    *,
+    posed_script: str = "",
+    params: dict[str, Any] | None = None,
+    timeout_s: int = 120,
+    blender_exe: Path | None = None,
+    default_baked_flexi: bool | None = None,
+) -> tuple[bytes, bytes | None, dict[str, Any]]:
+    """Run `script` (flat printable Z=0 model) + optional `posed_script` (either a short 2–5 line pose snippet using
+    variables from `script`, OR a standalone script) and return `(flat_glb_bytes, posed_glb_bytes, report)`.
+
+    When `posed_script` is a short snippet (doesn't call `pa_clear_scene`), BOTH flat and posed `.glb` files are
+    exported inside a single ~4-second headless Blender launch with zero duplicate modeling work!
+    """
+    ps = (posed_script or "").strip()
+    is_standalone_posed = bool(ps and ("pa_clear_scene(" in ps or "bpy.ops.wm.read_factory_settings" in ps))
+    with tempfile.TemporaryDirectory(prefix="pa_blender_design_") as tmp:
+        out_flat = Path(tmp) / "flat.glb"
+        out_posed = Path(tmp) / "posed.glb"
+        report = run_blender_script(
+            script,
+            out_flat,
+            params=params,
+            timeout_s=timeout_s,
+            blender_exe=blender_exe,
+            pose_snippet=("" if is_standalone_posed else ps),
+            out_posed_glb=out_posed,
+            default_baked_flexi=default_baked_flexi,
+        )
+        flat_bytes = out_flat.read_bytes()
+        posed_bytes: bytes | None = None
+        if out_posed.is_file() and out_posed.stat().st_size >= 100:
+            posed_bytes = out_posed.read_bytes()
+        elif is_standalone_posed:
+            posed_bytes, _ = run_blender_character_script(
+                ps,
+                params=params,
+                timeout_s=timeout_s,
+                blender_exe=blender_exe,
+                default_baked_flexi=default_baked_flexi,
+            )
+        return flat_bytes, posed_bytes, report
