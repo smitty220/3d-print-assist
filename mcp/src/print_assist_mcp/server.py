@@ -427,6 +427,11 @@ def build_blender_character(
       - `pa_bool(target, tool, op="UNION"|"DIFFERENCE"|"INTERSECT", delete_tool=True)`: Blender 4.5 fast MANIFOLD boolean.
       - `pa_join(objs, name)`: merge multiple meshes of the same filament color into one object.
       - `pa_assign_color(obj, part_name, hex_color, filament=1..5)`: exact sRGB filament hex color & MMU3/AMS extruder slot!
+      - `pa_curved_tube(name, stations, ring_verts=18, subsurf=2, belly_flat=0.0, mirror_y=False)`: smooth SubSurf curved
+        organic tube along ANY 3D path (`stations=[{"p":(x,y,z), "ry":..., "rz":..., "z_flat":0.0}, ...]`) — ideal for
+        curved scorpion pincer fingers, upward-curving pointed scorpion stinger aculeus, tapered articulated walking legs, horns!
+      - `pa_armor_segment(name, x_front, x_rear, ry_front, ry_rear, z_top, z_top_rear=None, keel_h=0.0, subsurf=2)`: sculpted
+        flat-bottomed armored exoskeleton plate (carapace tergite / keeled metasoma tail link) resting 100% flat on Z=0!
       - `pa_pip_chain_joint(parent, child, pivot_xy, dir_xy, width_mm=10.0, height_mm=8.0, clearance_mm=0.45, curl_up_deg=26.0, swing_deg=18.0)`:
         installs a rugged horizontal chain-link bridge hinge between ANY two Z=0-seated solids at ANY `(px, py)` and direction
         `(dx, dy)` (ideal for head-to-body, segmented armored body plates, and flat-printed upward-curling scorpion/dragon tails!).

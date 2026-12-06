@@ -130,11 +130,11 @@ _MULTILIMB_FLEXI_RE = re.compile(
 
 _STYLE_SUFFIXES: dict[str, str] = {
     "flexi": (
-        "3D printable flat-bottomed articulated flexi desk toy resting flat on a horizontal build plate, "
-        "elongated horizontal body (NOT chubby or spherical), underside, limbs, and tail positioned cleanly "
-        "on a flat light-gray studio tabletop for support-free 3D printing, elevated three-quarter studio "
-        "product photo with generous margin around all limbs and tail so nothing is cropped, smooth matte "
-        "3D-printed sculpt finish, no text, no watermarks."
+        "3D printable articulated flexi desk toy sculpt resting on a clean flat light-gray studio tabletop, "
+        "elongated horizontal body (NOT chubby or spherical), anatomically authentic limbs, claws, and tail "
+        "silhouette suitable for support-free 3D printing, crisp elevated three-quarter studio product photo "
+        "with generous margin around all limbs and tail so nothing is cropped, clean matte 3D-printed sculpt "
+        "finish, sharp edges, no blurry halos, no text, no watermarks."
     ),
     "flexi_aquatic": (
         "3D printable flat-bottomed desk toy sculpt resting flush along its underside on a flat horizontal "
@@ -208,7 +208,7 @@ def generate_character_design_image(
     ref_paths: list[Path] | None = None,
     turnaround: bool = False,
     style: str = "auto",
-    steps: int = 14,
+    steps: int = 18,
     seed: int = -1,
     on_progress: Callable[[str], None] | None = None,
     root: Path | None = None,

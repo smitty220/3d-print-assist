@@ -924,6 +924,153 @@ def _make_flexi_slab_prism(
     return pa_extrude_polygon_z(name, [*right_pts, *left_pts], z_min, z_max)
 
 
+def pa_curved_tube(
+    name: str,
+    stations: Sequence[dict],
+    *,
+    ring_verts: int = 18,
+    subsurf: int = 2,
+    cap_ends: bool = True,
+    belly_flat: float = 0.0,
+    mirror_y: bool = False,
+) -> bpy.types.Object:
+    """Build a smooth Catmull-Clark SubSurf organic curved tube along ANY 3D path (for curved scorpion pincer
+    fingers, upward-sweeping scorpion stinger aculeus, tapered articulated walking legs, horns, tentacles, tails).
+
+    Each station in `stations` is a dict:
+      - `p`: `(x, y, z)` centerline point in mm
+      - `r`: float (uniform radius) OR `ry` (lateral width radius) + `rz` (vertical height radius)
+      - optional `z_flat`: float (if set, clamps lower half flat down to `z = z_flat`, e.g. `0.0` for Z=0 bed seating!)
+    """
+    if len(stations) < 2:
+        raise ValueError("pa_curved_tube requires at least 2 stations")
+    n_ring = max(8, int(ring_verts))
+    pts = [Vector(st["p"]) for st in stations]
+
+    def _build_one(obj_name: str, flip_y: bool) -> bpy.types.Object:
+        bm = bmesh.new()
+        rings: list[list[bmesh.types.BMVert]] = []
+        up_ref = Vector((0.0, 0.0, 1.0))
+        prev_side = Vector((0.0, 1.0, 0.0))
+        for idx, st in enumerate(stations):
+            p = Vector((pts[idx].x, -pts[idx].y if flip_y else pts[idx].y, pts[idx].z))
+            if idx == 0:
+                p_next = Vector((pts[1].x, -pts[1].y if flip_y else pts[1].y, pts[1].z))
+                tang = p_next - p
+            elif idx == len(stations) - 1:
+                p_prev = Vector((pts[-2].x, -pts[-2].y if flip_y else pts[-2].y, pts[-2].z))
+                tang = p - p_prev
+            else:
+                p_prev = Vector((pts[idx - 1].x, -pts[idx - 1].y if flip_y else pts[idx - 1].y, pts[idx - 1].z))
+                p_next = Vector((pts[idx + 1].x, -pts[idx + 1].y if flip_y else pts[idx + 1].y, pts[idx + 1].z))
+                tang = p_next - p_prev
+            if tang.length < 1e-6:
+                tang = Vector((1.0, 0.0, 0.0))
+            else:
+                tang.normalize()
+            side = tang.cross(up_ref)
+            if side.length < 1e-4:
+                side = prev_side.copy()
+            else:
+                side.normalize()
+            if side.dot(prev_side) < 0.0 and idx > 0:
+                side = -side
+            prev_side = side.copy()
+            up_v = side.cross(tang).normalized()
+
+            r_def = max(0.25, float(st.get("r", 2.0)))
+            ry = max(0.25, float(st.get("ry", r_def)))
+            rz = max(0.25, float(st.get("rz", r_def)))
+            z_flat = st.get("z_flat", None)
+            bf = float(st.get("belly_flat", belly_flat))
+
+            ring: list[bmesh.types.BMVert] = []
+            for k in range(n_ring):
+                ang = 2.0 * math.pi * k / n_ring
+                cs, sn = math.cos(ang), math.sin(ang)
+                if bf > 0.0 and sn < 0.0:
+                    # Flatten underside cleanly
+                    sn = -((-sn) ** max(0.25, 1.0 - 0.65 * bf))
+                co = p + side * (ry * cs) + up_v * (rz * sn)
+                if z_flat is not None and co.z < float(z_flat):
+                    co.z = float(z_flat)
+                ring.append(bm.verts.new(co))
+            rings.append(ring)
+
+        for ri in range(len(rings) - 1):
+            ra, rb = rings[ri], rings[ri + 1]
+            for k in range(n_ring):
+                kn = (k + 1) % n_ring
+                bm.faces.new((ra[k], ra[kn], rb[kn], rb[k]))
+
+        if cap_ends:
+            c0 = sum((v.co for v in rings[0]), Vector((0.0, 0.0, 0.0))) / n_ring
+            vc0 = bm.verts.new(c0)
+            for k in range(n_ring):
+                kn = (k + 1) % n_ring
+                bm.faces.new((rings[0][kn], rings[0][k], vc0))
+            c1 = sum((v.co for v in rings[-1]), Vector((0.0, 0.0, 0.0))) / n_ring
+            vc1 = bm.verts.new(c1)
+            for k in range(n_ring):
+                kn = (k + 1) % n_ring
+                bm.faces.new((rings[-1][k], rings[-1][kn], vc1))
+
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+        _ensure_outward_winding(bm)
+        mesh = bpy.data.meshes.new(obj_name)
+        bm.to_mesh(mesh)
+        bm.free()
+        obj = _link_object(obj_name, mesh)
+        pa_add_subsurf(obj, levels=subsurf, apply=True)
+        return obj
+
+    main = _build_one(name, False)
+    if not mirror_y:
+        return main
+    mir = _build_one(f"{name}_mir", True)
+    return pa_join([main, mir], name=name)
+
+
+def pa_armor_segment(
+    name: str,
+    x_front: float,
+    x_rear: float,
+    ry_front: float,
+    ry_rear: float,
+    z_top: float,
+    *,
+    z_top_rear: float | None = None,
+    keel_h: float = 0.0,
+    subsurf: int = 2,
+) -> bpy.types.Object:
+    """Build a sculpted flat-bottomed armored exoskeleton plate (tergite / metasoma tail link) resting 100% flat
+    on Z=0 with beveled front/rear edges and optional twin dorsal keels."""
+    x0, x1 = float(x_front), float(x_rear)
+    if x1 < x0:
+        x0, x1 = x1, x0
+    L = max(2.0, x1 - x0)
+    zt0 = max(3.0, float(z_top))
+    zt1 = max(3.0, float(z_top_rear if z_top_rear is not None else z_top))
+    yf, yr = max(2.5, float(ry_front)), max(2.5, float(ry_rear))
+    ym = 0.5 * (yf + yr)
+    zm = 0.5 * (zt0 + zt1) + max(0.0, float(keel_h)) * 0.45
+    sections = [
+        {"x": x0, "ry": yf * 0.86, "z_bot": 0.0, "z_top": zt0 * 0.84, "belly_flat": 0.92, "crown_sharp": 0.12},
+        {"x": x0 + 0.14 * L, "ry": yf * 1.03, "z_bot": 0.0, "z_top": zt0, "belly_flat": 0.92, "crown_sharp": 0.18},
+        {"x": x0 + 0.52 * L, "ry": ym * 1.06, "z_bot": 0.0, "z_top": zm, "belly_flat": 0.92, "crown_sharp": 0.22},
+        {"x": x0 + 0.86 * L, "ry": yr * 1.02, "z_bot": 0.0, "z_top": zt1, "belly_flat": 0.92, "crown_sharp": 0.16},
+        {"x": x1, "ry": yr * 0.86, "z_bot": 0.0, "z_top": zt1 * 0.84, "belly_flat": 0.92, "crown_sharp": 0.12},
+    ]
+    obj = pa_loft_profile(name, sections, ring_verts=24, subsurf=subsurf)
+    # Trim cleanly at Z >= 0.0 so bottom is razor-flat for Layer 1 adhesion
+    bmin, bmax = pa_bounds(obj)
+    if bmin.z < -0.01:
+        keep = pa_box("_arm_z0", ((bmin.x + bmax.x) * 0.5, (bmin.y + bmax.y) * 0.5, (bmax.z + 4.0) * 0.5),
+                      (bmax.x - bmin.x + 20.0, bmax.y - bmin.y + 20.0, bmax.z + 4.0))
+        pa_bool(obj, keep, "INTERSECT", delete_tool=True)
+    return obj
+
+
 def _pa_extrude_xz_y(
     name: str,
     pts_xz: Sequence[tuple[float, float]],
@@ -1051,8 +1198,8 @@ def pa_pip_chain_joint(
     cav_obj = _pa_transform_obj(_link_object("_pip_cav", cav_mesh), xf)
     pa_bool(parent, cav_obj, "DIFFERENCE", delete_tool=True)
 
-    # Trim `parent` past gap/2 so parent & child never touch across the split plane
-    trim_p = _pa_transform_obj(pa_box("_pip_trimp", (gap * 0.5 + 12.0, 0.0, h * 0.5), (24.0, w + 24.0, h + 24.0)), xf)
+    # Trim `parent` past -gap/2 so parent ends at -gap/2 and child starts at +gap/2 (full `gap = 2*c` clearance!)
+    trim_p = _pa_transform_obj(pa_box("_pip_trimp", (-gap * 0.5 + 12.0, 0.0, h * 0.5), (24.0, w + 24.0, h + 24.0)), xf)
     pa_bool(parent, trim_p, "DIFFERENCE", delete_tool=True)
 
     # 2. Union horizontal octagonal bridge pin into `parent` (circumradius == pin_r so all 8 corners keep exact clearance c!)
@@ -1155,37 +1302,86 @@ def pa_pip_limb_joint(
     r_ring = r_base + c + ring_wall
     r_cav = r_ring + c
 
-    # 1. Carve open-bottom pocket in `parent` (centered at local origin, opening toward +X child with ±swing_deg)
+    # 1. Reinforce `parent` with a sleek rounded, dome-beveled knuckle boss (never a blocky square!) so thin organic
+    #    limbs ALWAYS have >= 1.15 mm solid socket walls around the pocket while looking smoothly sculpted.
+    r_socket = r_cav + 1.15
+    dome_h = min(1.8, max(0.7, h * 0.28))
+    bm_b = bmesh.new()
+    segs_b = 24
+    # Smooth rounded oval/capsule socket centered at (0, 0) tapering cleanly back along -X into parent (zero square corners!)
+    def _knuckle_ring(rad: float, back_ext: float, zv: float) -> list[bmesh.types.BMVert]:
+        pts_k: list[tuple[float, float]] = []
+        # Front semicircle (+X)
+        for k in range(segs_b + 1):
+            ang = math.pi * 0.5 - math.pi * (k / segs_b)
+            pts_k.append((rad * math.cos(ang), rad * math.sin(ang)))
+        # Tapered smooth rear semicircle (-X)
+        r_back = rad * 0.78
+        cx_back = -max(0.4, back_ext - r_back)
+        for k in range(1, segs_b):
+            ang = -math.pi * 0.5 - math.pi * (k / segs_b)
+            pts_k.append((cx_back + r_back * math.cos(ang), r_back * math.sin(ang)))
+        return [bm_b.verts.new((x, y, zv)) for x, y in pts_k]
+
+    rb0 = _knuckle_ring(r_socket, r_socket + 1.8, 0.0)
+    rb1 = _knuckle_ring(r_socket, r_socket + 1.8, max(loop_h + c + 0.5, h - dome_h))
+    rb2 = _knuckle_ring(max(r_neck + 0.9, r_socket - dome_h * 0.85), r_socket + 1.2, h)
+    bm_b.faces.new(list(reversed(rb0)))
+    bm_b.faces.new(rb2)
+    for ra, rb in ((rb0, rb1), (rb1, rb2)):
+        for k in range(len(ra)):
+            kn = (k + 1) % len(ra)
+            bm_b.faces.new((ra[k], ra[kn], rb[kn], rb[k]))
+    bmesh.ops.recalc_face_normals(bm_b, faces=bm_b.faces)
+    _ensure_outward_winding(bm_b)
+    bm_mesh = bpy.data.meshes.new("_limb_boss")
+    bm_b.to_mesh(bm_mesh)
+    bm_b.free()
+    boss = _pa_transform_obj(_link_object("_limb_boss", bm_mesh), xf)
+    pa_bool(parent, boss, "UNION", delete_tool=True)
+
+    # 2. Carve open-bottom pocket in `parent` (centered at local origin, opening toward +X child with ±swing_deg)
     cav_cyl = _pa_vaulted_stadium_xy(
         "_limb_cav",
-        0.0, 0.0, r_cav, r_cav + 3.0, -0.4, loop_h + c,
+        0.0, 0.0, r_cav, r_socket + 2.5, -0.4, loop_h + c,
         vault_h=min(1.4, max(0.0, h - (loop_h + c) - roof_min)),
         top_radius=max(r_neck + 0.35, r_cav - 1.2),
     )
-    # Mirror stadium so open mouth points toward +X (`pa_stadium_xy` opens toward x_back > x_center!)
     _pa_transform_obj(cav_cyl, xf)
     pa_bool(parent, cav_cyl, "DIFFERENCE", delete_tool=True)
 
+    # Trim any overhang of `parent` extending past `r_socket` toward +X so child clears parent by exact `c`
+    trim_p_limb = _pa_transform_obj(
+        pa_box("_limb_trimp", (r_socket + 12.0, 0.0, h * 0.5), (24.0, r_socket * 4.0, h + 16.0)),
+        xf,
+    )
+    pa_bool(parent, trim_p_limb, "DIFFERENCE", delete_tool=True)
+
     # Union captive 45°-flared vertical pin + solid top clevis cap anchored back into `parent` (so pin top NEVER floats!)
     cap_z0 = loop_h + c
-    cap_z1 = max(cap_z0 + 1.1, min(h, cap_z0 + 2.2))
+    cap_z1 = max(cap_z0 + 1.1, min(h - 0.15, cap_z0 + 2.1))
     pin_obj = _pa_flared_z_pin("_limb_pin", 0.0, 0.0, r_base, r_neck, 0.0, z_foot, flare, cap_z1)
-    # Rounded clevis tab connecting pin top back along -X into parent (`pa_stadium_xy` extends to x_back; flip via -X)
-    clevis_cap = pa_stadium_xy("_limb_cap", 0.0, 0.0, r_neck + 1.15, r_cav + 2.2, cap_z0, cap_z1)
+    clevis_cap = pa_stadium_xy("_limb_cap", 0.0, 0.0, r_neck + 1.05, r_cav + 2.0, cap_z0, cap_z1)
     _pa_transform_obj(clevis_cap, Matrix.Rotation(math.pi, 4, "Z"))
     pa_bool(pin_obj, clevis_cap, "UNION", delete_tool=True)
     _pa_transform_obj(pin_obj, xf)
     pa_bool(parent, pin_obj, "UNION", delete_tool=True)
 
-    # 2. Trim `child` back cleanly behind `x = r_ring + c` outside the eye-ring so child clears parent's cheek
-    clear_cut = _pa_transform_obj(
-        pa_box("_limb_clearc", (-(12.0 - (r_ring + c)), 0.0, h * 0.5), (24.0, r_cav * 4.5, h + 16.0)),
+    # 3. Trim `child` cleanly outside the socket outer shell (`r_socket + c`) so child's shoulder clears parent's knuckle
+    #    by EXACT `clearance_mm` across the entire ±swing_deg sweep!
+    clear_outer = _pa_transform_obj(
+        pa_cylinder("_limb_clear_cyl", (0.0, 0.0, h * 0.5), r_socket + c, h + 18.0, segments=28),
         xf,
     )
-    pa_bool(child, clear_cut, "DIFFERENCE", delete_tool=True)
+    clear_back = _pa_transform_obj(
+        pa_box("_limb_clearc", (-12.0, 0.0, h * 0.5), (24.0, r_socket * 5.0, h + 18.0)),
+        xf,
+    )
+    pa_bool(child, clear_outer, "DIFFERENCE", delete_tool=True)
+    pa_bool(child, clear_back, "DIFFERENCE", delete_tool=True)
 
-    # 3. Union flat-bottomed 360° eye-ring into `child` with matching stepped 45° conical bore
-    eye_obj = pa_stadium_xy("_limb_eye", 0.0, 0.0, r_ring, r_ring + c + max(1.6, float(anchor_mm)), 0.0, loop_h)
+    # 4. Union flat-bottomed 360° eye-ring into `child` with matching stepped 45° conical bore (extending out to r_socket+c+anchor!)
+    eye_obj = pa_stadium_xy("_limb_eye", 0.0, 0.0, r_ring, r_socket + c + max(2.0, float(anchor_mm)), 0.0, loop_h)
     eye_bore = _pa_flared_z_pin(
         "_limb_bore", 0.0, 0.0, r_base + c, r_neck + c, -0.5, z_foot + c + 0.5, flare, loop_h + 2.0
     )
