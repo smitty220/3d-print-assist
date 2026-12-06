@@ -267,7 +267,7 @@ export default function App() {
     const extra = note.trim() ? ` Additional instructions: ${note.trim()}` : ''
     const isChar = c.mode === 'character' || Boolean(c.image_file)
     const msg = isChar
-      ? `Approve and build concept ${c.id} ("${c.title}"). For multi-limb articulated flexis (scorpions, spiders, crabs, octopuses, articulated legs/claws/curling tails), call build_blender_character using pa_pip_chain_joint + pa_pip_limb_joint (pass replace_sculpt_id="M1" if updating an existing sculpt); otherwise call sculpt_character(concept_id="${c.id}", replace_sculpt_id="M1" if updating, color_mode="single" unless multicolor was requested) and wait via wait_for_character_job until done. Then inspect render_preview("sheet") and run_checks (verifying bed_contact == "ok" with 0 floating segments!) before replying.${extra}`
+      ? `Approve and build concept ${c.id} ("${c.title}"). Call sculpt_character(concept_id="${c.id}", replace_sculpt_id="M1" if updating, color_mode="single" unless multicolor was requested) — if ${c.id} is a 3D-backed Blender draft it installs instantly; otherwise if this is a multi-limb flexi without a 3D draft, call build_blender_character with pa_pip_chain_joint + pa_pip_limb_joint. Wait via wait_for_character_job if running, then inspect render_preview("sheet") and run_checks (verifying bed_contact == "ok" with 0 floating segments!) before replying.${extra}`
       : `Build concept ${c.id} ("${c.title}"). Call look_at_concept(id="${c.id}") to inspect its 4-view drawing and build it now in 3D Print Assist, then inspect render_preview("sheet") and run_checks.${extra}`
     run(async () => {
       if (c.status === 'pending') {

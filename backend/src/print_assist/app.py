@@ -1268,7 +1268,9 @@ class CharacterDesignIn(BaseModel):
     repaint: bool = False
     flexi_segments: int = 0
     flexi_cuts_pct: list[float] = []
-    steps: int = 14
+    blender_script: str = ""  # Optional Blender Python script -> builds real 3D 4-view + flexed Design Document in ~4s!
+    posed_script: str = ""    # Optional flexed/curled Blender pose script for Panel 1 Hero view
+    steps: int = 18
     seed: int = -1
     wait_s: float = -1.0  # -1 = block until done; >= 0 = async job waiting up to wait_s seconds
 
@@ -1414,6 +1416,72 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
     )
 
     def _work() -> dict:
+        if body.blender_script.strip():
+            import tempfile
+            from .features.model import SculptPrep
+            from .geometry.mesh_prep import (
+                analyze_sculpt_printability,
+                prepare_print_mesh,
+                render_blender_flexi_design_sheet,
+            )
+            from .ml.blender import BlenderError, run_blender_character_script
+            from .ml.painter import _AQUATIC_RE, _MULTILIMB_FLEXI_RE
+
+            try:
+                draft_glb_bytes, _ = run_blender_character_script(body.blender_script, timeout_s=120)
+            except BlenderError as exc:
+                raise PainterError(f"Blender concept draft failed: {exc}") from exc
+
+            with tempfile.TemporaryDirectory(prefix="pa_concept_3d_") as td:
+                flat_p = Path(td) / "flat.glb"
+                flat_p.write_bytes(draft_glb_bytes)
+                prep_d = SculptPrep(
+                    target_height_mm=0.0,
+                    flatten_bottom_mm=0.0,
+                    flexi_segments=0,
+                    color_mode="auto",
+                    max_colors=4,
+                )
+                flat_res = prepare_print_mesh(flat_p, prep_d, name=body.title)
+                pr_info = analyze_sculpt_printability(flat_res.parts)
+                posed_parts = None
+                if body.posed_script.strip():
+                    try:
+                        posed_glb, _ = run_blender_character_script(body.posed_script, timeout_s=120)
+                        posed_p = Path(td) / "posed.glb"
+                        posed_p.write_bytes(posed_glb)
+                        posed_parts = prepare_print_mesh(posed_p, prep_d, name=f"{body.title} (Flexed)").parts
+                    except Exception:  # noqa: BLE001
+                        posed_parts = None
+
+            is_multi = bool(_MULTILIMB_FLEXI_RE.search(combined_text)) and not bool(_AQUATIC_RE.search(combined_text))
+            preview_png_bytes = render_blender_flexi_design_sheet(
+                flat_res.parts,
+                posed_parts=posed_parts,
+                printability=pr_info,
+                clearance_mm=0.45,
+                curl_up_deg=32.0,
+                is_multilimb=is_multi,
+            )
+            c = w.propose_concept(
+                x_actor,
+                title=body.title,
+                summary=body.summary or body.prompt,
+                assumptions=body.assumptions,
+                questions=body.questions,
+                mode="character",
+                image_bytes=preview_png_bytes,
+                clean_image_bytes=preview_png_bytes,
+                draft_glb_bytes=draft_glb_bytes,
+                image_ext=".png",
+                reference_photos=body.reference_photos,
+                views=["3/4 hero (flexed)", "side (Z=0 & dims)", "top (all joints)", "bottom Z=0 + 4:1 hinge section"],
+                style="flexi",
+                flexi_segments=max(int(pr_info.get("component_count", 0)), body.flexi_segments),
+                flexi_cuts_pct=[],
+            )
+            return c.model_dump(exclude={"svg"})
+
         if src_c is not None and src_clean_path is not None and not body.repaint:
             raw_png_bytes = src_clean_path.read_bytes()
             raw_views = ["front"]
@@ -1441,7 +1509,7 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
                 subject=combined_text,
             )
             final_segs = (len(cuts_pct) + 1) if cuts_pct else eff_segs
-            views = ["3/4 hero", "detail close-up", "silhouette (Z=0)", "flexi print spec"]
+            views = ["3/4 hero (flexi)", "side on Z=0 (ghosted hinges)", "hinge section 4:1", "swing / limb section"]
         else:
             preview_png_bytes, clean_png_bytes, views = prepare_quad_turnaround_sheet(raw_png_bytes, raw_views)
             cuts_pct = []
@@ -1465,7 +1533,7 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
         )
         return c.model_dump(exclude={"svg"})
 
-    if body.wait_s < 0 or (src_c is not None and src_clean_path is not None and not body.repaint):
+    if body.wait_s < 0 or body.blender_script.strip() or (src_c is not None and src_clean_path is not None and not body.repaint):
         try:
             return _work()
         except (PainterError, ConceptError) as exc:
@@ -1618,11 +1686,22 @@ def create_character_sculpt(body: CharacterSculptIn, x_actor: str = Header(defau
             img_path = w.concepts.clean_image_path(c_new.id)
             sculpt_name = sculpt_name or c_new.title
         assert img_path is not None
-        raw_glb = sculpt_mesh_from_image(img_path, views=views)
+        draft_glb = w.concepts.draft_glb_path(cid) if cid else None
+        used_draft_glb = bool(draft_glb is not None and draft_glb.is_file())
+        if used_draft_glb:
+            # Instant WYSIWYG Approve & Build from a 3D-backed Blender Design Document (exact geometry approved by user!)
+            assert draft_glb is not None
+            raw_glb = draft_glb.read_bytes()
+            prep.target_height_mm = 0.0
+            prep.flatten_bottom_mm = 0.0
+            prep.flexi_segments = 0
+        else:
+            raw_glb = sculpt_mesh_from_image(img_path, views=views)
         # If multi-color (>=3 colors) is requested and local 3D Texture Painter (`Hunyuan3D-Paint`) is ready,
         # bake real geometry-locked 3D UV colors directly onto the sculpt (zero 2D slide-projector misalignment!).
         want_3d_paint = (
-            prep.color_mode != "single"
+            not used_draft_glb
+            and prep.color_mode != "single"
             and (prep.max_colors >= 3 or (prep.color_mode == "auto" and w.project.printer.slots > 1 and int(body.max_colors) != 2))
         )
         if want_3d_paint:

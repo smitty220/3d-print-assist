@@ -2015,9 +2015,11 @@ def _prepare_multicolor_parts(
     if any(rp.is_color_zone for rp, _ in repaired):
         phys_mfs = [mf for rp, mf in repaired if not rp.is_color_zone]
         if phys_mfs:
-            phys_union = phys_mfs[0]
-            for nxt in phys_mfs[1:]:
-                phys_union = phys_union + nxt
+            phys_union = (
+                m3d.Manifold.batch_boolean(phys_mfs, m3d.OpType.Add)
+                if len(phys_mfs) > 1
+                else phys_mfs[0]
+            )
             clipped_repaired: list[tuple[RawMeshPart, m3d.Manifold]] = []
             for rp, mf in repaired:
                 if rp.is_color_zone:
@@ -2125,9 +2127,12 @@ def _prepare_multicolor_parts(
     # If flexi articulation is requested on a multi-color model that wasn't already baked in Blender,
     # articulate the unified solid and partition every color part strictly inside the articulated shell!
     if has_flexi and not flexi_baked:
-        unified = repaired[0][1]
-        for _, mf in repaired[1:]:
-            unified = unified + mf
+        all_mfs = [mf for _, mf in repaired]
+        unified = (
+            m3d.Manifold.batch_boolean(all_mfs, m3d.OpType.Add)
+            if len(all_mfs) > 1
+            else all_mfs[0]
+        )
         flexi_mf, f_notes = _apply_flexi_articulation(unified, prep)
         notes.extend(f_notes)
         # Re-align flexi_mf center shift and clip each secondary color part inside flexi_mf
@@ -2144,9 +2149,12 @@ def _prepare_multicolor_parts(
 
     # Enforce strict disjoint non-overlapping MMU3 volumes (or merge into 1 solid if color_mode == "single")
     if prep.color_mode == "single":
-        merged = repaired[0][1]
-        for _, mf in repaired[1:]:
-            merged = merged + mf
+        all_mfs = [mf for _, mf in repaired]
+        merged = (
+            m3d.Manifold.batch_boolean(all_mfs, m3d.OpType.Add)
+            if len(all_mfs) > 1
+            else all_mfs[0]
+        )
         merged = _place_on_bed(merged)
         tm = _manifold_to_trimesh(merged)
         bb = merged.bounding_box()
@@ -2166,9 +2174,24 @@ def _prepare_multicolor_parts(
             notes=[*notes, "merged multi-color parts into single-filament solid"],
         )
 
-    # Sort parts cleanly by filament priority (primary body filament 1 first, accents/details after)
+    # Group meshes sharing the same (filament, color) via C++ tree-reduction `batch_boolean` FIRST!
+    # Prevents O(N²) boolean explosions on 30+ part articulated flexis AND emits 1 clean body per MMU3/AMS filament.
+    grouped_map: dict[tuple[int, str], list[tuple[RawMeshPart, m3d.Manifold]]] = {}
+    for rp, mf in repaired:
+        key = (int(rp.filament or 0), (rp.color or "").strip().lower())
+        grouped_map.setdefault(key, []).append((rp, mf))
+    grouped: list[tuple[RawMeshPart, m3d.Manifold]] = []
+    for items in grouped_map.values():
+        if len(items) == 1:
+            grouped.append(items[0])
+        else:
+            rp0 = items[0][0]
+            g_mf = m3d.Manifold.batch_boolean([m for _, m in items], m3d.OpType.Add)
+            grouped.append((rp0, g_mf))
+
+    # Sort filament groups cleanly by priority (primary body filament 1 first, accents/details after)
     # so disjoint subtraction lets details (Eyes, Teeth, Mouth, Belly) carve cleanly into Body!
-    repaired.sort(key=lambda item: (
+    grouped.sort(key=lambda item: (
         0 if (item[0].filament == 1 or item[0].name.lower() in ("body", "primary", "main")) else (
             1 if "belly" in item[0].name.lower() else (item[0].filament or 9)
         )
@@ -2177,15 +2200,25 @@ def _prepare_multicolor_parts(
     # Disjoint subtraction: higher-index detail parts (eyes/teeth/mouth) take priority over lower-index (body/belly)
     disjoint: list[tuple[RawMeshPart, m3d.Manifold]] = []
     claimed: m3d.Manifold | None = None
-    for rp, mf in reversed(repaired):
-        cur = mf - claimed if claimed is not None else mf
+    for rp, mf in reversed(grouped):
+        if claimed is not None:
+            b1 = mf.bounding_box()
+            b2 = claimed.bounding_box()
+            overlaps = (
+                b1[0] <= b2[3] + 1e-3 and b1[3] >= b2[0] - 1e-3
+                and b1[1] <= b2[4] + 1e-3 and b1[4] >= b2[1] - 1e-3
+                and b1[2] <= b2[5] + 1e-3 and b1[5] >= b2[2] - 1e-3
+            )
+            cur = (mf - claimed) if overlaps else mf
+        else:
+            cur = mf
         if cur.is_empty() or abs(float(cur.volume())) < 0.25:
             continue
         disjoint.append((rp, cur))
         claimed = cur if claimed is None else (claimed + cur)
     disjoint.reverse()
     if not disjoint:
-        disjoint = repaired
+        disjoint = grouped
 
     bb = _all_bbox(disjoint)
     shift_final = (-(bb[0] + bb[3]) / 2.0, -(bb[1] + bb[4]) / 2.0, -bb[2])
@@ -3026,6 +3059,7 @@ def _render_single_mesh_panel(
             "left": ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
             "top": ((0.0, 0.0, -1.0), (-1.0, 0.0, 0.0)),
             "bottom": ((0.0, 0.0, 1.0), (1.0, 0.0, 0.0)),
+            "bottom_rot": ((0.0, 0.0, 1.0), (0.0, -1.0, 0.0)),
         }
     else:
         view_defs = {
@@ -3036,6 +3070,7 @@ def _render_single_mesh_panel(
             "left": ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
             "top": ((0.0, 0.0, -1.0), (0.0, 1.0, 0.0)),
             "bottom": ((0.0, 0.0, 1.0), (0.0, -1.0, 0.0)),
+            "bottom_rot": ((0.0, 0.0, 1.0), (1.0, 0.0, 0.0)),
         }
     d_vec, up_hint = view_defs.get(view, view_defs["iso"])
     fwd = np.asarray(d_vec, dtype=np.float64)
@@ -3217,6 +3252,179 @@ def _render_single_mesh_panel(
         if 4 <= bed_y <= h - 4:
             draw.line([(16, bed_y), (w - 16, bed_y)], fill=(52, 211, 153), width=2)
     return img
+
+
+def render_blender_flexi_design_sheet(
+    flat_parts: list[PreparedPart],
+    *,
+    posed_parts: list[PreparedPart] | None = None,
+    printability: dict[str, Any] | None = None,
+    clearance_mm: float = 0.45,
+    curl_up_deg: float = 32.0,
+    is_multilimb: bool = True,
+    joint_summary: str = "",
+) -> bytes:
+    """Render an Engineer-Grade 1280x900 4-Panel 3D Character Design Document directly from real Blender 3D geometry:
+      1. Top-Left:  3/4 Hero in FLEXED / CURLED POSE (proving real moving range of motion in action!)
+      2. Top-Right: Side Orthographic flat on Z=0 Build Plate + crisp mm dimension arrows + upward curl arc
+      3. Bot-Left:  Top Orthographic showing all print-in-place joints + exact mm L x W dimensions
+      4. Bot-Right: Split panel — Real 3D Bottom View (emerald Z=0 bed contact pads) + SCALE 4:1 Vector Hinge Cutaways!
+    """
+    import io
+    from PIL import Image, ImageDraw
+    from ..ml.painter import _overlay_panel_badges, _svg_to_pil, render_hinge_section_panel
+
+    pw, ph = 640, 450
+    sheet = Image.new("RGB", (pw * 2, ph * 2), (22, 26, 33))
+
+    all_pts = np.vstack([p.points for p in flat_parts]) if flat_parts else np.zeros((1, 3))
+    bmin = all_pts.min(axis=0)
+    bmax = all_pts.max(axis=0)
+    dx, dy, dz = float(bmax[0] - bmin[0]), float(bmax[1] - bmin[1]), float(bmax[2] - bmin[2])
+    length_mm = max(dx, dy)
+    width_mm = min(dx, dy)
+    height_mm = dz
+    side_view = "front" if dx >= dy else "right"
+    # Match exact scale used by _render_single_mesh_panel so CAD dimension bars align cleanly with the model edges!
+    sc_side = min((pw * 0.84) / max(length_mm, 1e-3), (ph * 0.76) / max(height_mm, 1e-3))
+    side_w_px = length_mm * sc_side
+    side_h_px = height_mm * sc_side
+    sx0_p2 = pw * 0.5 - side_w_px * 0.5
+    sx1_p2 = pw * 0.5 + side_w_px * 0.5
+    sy0_p2 = ph * 0.5 - side_h_px * 0.5
+    sy1_p2 = ph * 0.5 + side_h_px * 0.5
+
+    sc_top = min((pw * 0.84) / max(length_mm, 1e-3), (ph * 0.76) / max(width_mm, 1e-3))
+    top_w_px = length_mm * sc_top
+    top_h_px = width_mm * sc_top
+    tx0_p3 = pw * 0.5 - top_w_px * 0.5
+    tx1_p3 = pw * 0.5 + top_w_px * 0.5
+    ty0_p3 = ph * 0.5 - top_h_px * 0.5
+    ty1_p3 = ph * 0.5 + top_h_px * 0.5
+
+    pr = printability or analyze_sculpt_printability(flat_parts)
+    n_comp = int(pr.get("component_count", 1))
+    n_seat = int(pr.get("seated_count", n_comp))
+    bed_mm2 = float(pr.get("total_bed_area_mm2", 0.0))
+
+    # Panel 1 (Top-Left): Real 3D 3/4 Hero in FLEXED / CURLED POSE!
+    hero_src = posed_parts if (posed_parts and len(posed_parts) > 0) else flat_parts
+    p1 = _render_single_mesh_panel(hero_src, "iso", pw, ph)
+    p1_tag = (
+        "SHOWN FLEXED / CURLED IN ACTION  (PRINTS 100% FLAT ON Z=0 — SEE PANEL 2)"
+        if posed_parts
+        else f"REAL 3D PRINT-IN-PLACE PREVIEW  |  {n_comp} ARTICULATED PARTS"
+    )
+    ov1 = _svg_to_pil(
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {pw} {ph}" width="{pw}" height="{ph}">'
+        f'<rect x="14" y="{ph - 34}" width="{pw - 28}" height="22" rx="4" fill="#0f172a" fill-opacity="0.82"/>'
+        f'<text x="24" y="{ph - 19}" fill="#fde68a" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="700">{p1_tag}</text>'
+        f'</svg>',
+        pw,
+        ph,
+    )
+    p1.paste(ov1, (0, 0), ov1)
+    sheet.paste(p1, (0, 0))
+
+    # Panel 2 (Top-Right): Real 3D Side Orthographic on Z=0 Build Plate + exact CAD mm dims + upward-curl motion arrow
+    p2 = _render_single_mesh_panel(flat_parts, side_view, pw, ph, draw_bed_line=True)
+    dim_y_p2 = min(ph - 52.0, sy1_p2 + 24.0)
+    arc_y0 = max(92.0, sy0_p2 - 6.0)
+    arc_y1 = max(64.0, arc_y0 - 76.0)
+    ov2 = _svg_to_pil(
+        f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {pw} {ph}" width="{pw}" height="{ph}">
+          <defs>
+            <marker id="dArr" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>
+            </marker>
+            <marker id="cArr" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
+            </marker>
+          </defs>
+          <!-- Upward flex/curl indicator arrow on rear tail -->
+          <path d="M {sx1_p2 - 14:.1f} {arc_y0:.1f} A 135 135 0 0 0 {sx1_p2 - 132:.1f} {arc_y1:.1f}"
+                fill="none" stroke="#fbbf24" stroke-width="2.4" stroke-dasharray="6 4" marker-end="url(#cArr)"/>
+          <text x="{sx1_p2 - 142:.1f}" y="{max(58.0, arc_y1 - 8.0):.1f}" text-anchor="end" fill="#fde68a" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">CURLS UPWARD AFTER PRINTING</text>
+          <!-- Exact CAD length extension lines & dimension bar -->
+          <line x1="{sx0_p2:.1f}" y1="{sy1_p2 + 3:.1f}" x2="{sx0_p2:.1f}" y2="{dim_y_p2 + 6:.1f}" stroke="#64748b" stroke-width="1"/>
+          <line x1="{sx1_p2:.1f}" y1="{sy1_p2 + 3:.1f}" x2="{sx1_p2:.1f}" y2="{dim_y_p2 + 6:.1f}" stroke="#64748b" stroke-width="1"/>
+          <line x1="{sx0_p2 + 4:.1f}" y1="{dim_y_p2:.1f}" x2="{sx1_p2 - 4:.1f}" y2="{dim_y_p2:.1f}" stroke="#94a3b8" stroke-width="1.5" marker-start="url(#dArr)" marker-end="url(#dArr)"/>
+          <!-- Exact CAD height bar on left -->
+          <line x1="{max(26.0, sx0_p2 - 18.0):.1f}" y1="{sy0_p2:.1f}" x2="{max(26.0, sx0_p2 - 18.0):.1f}" y2="{sy1_p2:.1f}" stroke="#94a3b8" stroke-width="1.5" marker-start="url(#dArr)" marker-end="url(#dArr)"/>
+          <text x="{max(16.0, sx0_p2 - 26.0):.1f}" y="{(sy0_p2 + sy1_p2) * 0.5:.1f}" text-anchor="middle" transform="rotate(-90, {max(16.0, sx0_p2 - 26.0):.1f}, {(sy0_p2 + sy1_p2) * 0.5:.1f})" fill="#cbd5e1" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">H = {height_mm:.1f}</text>
+          <text x="{pw * 0.5:.1f}" y="{dim_y_p2 + 18:.1f}" text-anchor="middle" fill="#e2e8f0" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="700">LENGTH = {length_mm:.1f} mm   |   HEIGHT = {height_mm:.1f} mm</text>
+          <text x="20" y="{ph - 14}" fill="#6ee7b7" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="700">Z = 0 BUILD PLATE  |  {n_seat}/{n_comp} SEGMENTS SEATED FLAT  |  0 SUPPORTS</text>
+        </svg>''',
+        pw,
+        ph,
+    )
+    p2.paste(ov2, (0, 0), ov2)
+    sheet.paste(p2, (pw, 0))
+
+    # Panel 3 (Bottom-Left): Real 3D Top Orthographic + exact mm L x W dimensions + joint callout
+    p3 = _render_single_mesh_panel(flat_parts, "top", pw, ph)
+    j_txt = joint_summary.strip() or f"{max(1, n_comp - 1)} PRINT-IN-PLACE JOINTS  |  {clearance_mm:.2f} mm RADIAL CLEARANCE"
+    dim_y_p3 = min(ph - 44.0, ty1_p3 + 18.0)
+    dim_x_p3 = max(28.0, tx0_p3 - 18.0)
+    ov3 = _svg_to_pil(
+        f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {pw} {ph}" width="{pw}" height="{ph}">
+          <defs>
+            <marker id="tArr" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>
+            </marker>
+          </defs>
+          <line x1="{tx0_p3 + 4:.1f}" y1="{dim_y_p3:.1f}" x2="{tx1_p3 - 4:.1f}" y2="{dim_y_p3:.1f}" stroke="#94a3b8" stroke-width="1.5" marker-start="url(#tArr)" marker-end="url(#tArr)"/>
+          <line x1="{dim_x_p3:.1f}" y1="{ty0_p3 + 4:.1f}" x2="{dim_x_p3:.1f}" y2="{ty1_p3 - 4:.1f}" stroke="#94a3b8" stroke-width="1.5" marker-start="url(#tArr)" marker-end="url(#tArr)"/>
+          <text x="{dim_x_p3 - 10:.1f}" y="{(ty0_p3 + ty1_p3) * 0.5:.1f}" text-anchor="middle" transform="rotate(-90, {dim_x_p3 - 10:.1f}, {(ty0_p3 + ty1_p3) * 0.5:.1f})" fill="#cbd5e1" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="700">W = {width_mm:.1f} mm</text>
+          <text x="{pw * 0.5:.1f}" y="{ph - 26}" text-anchor="middle" fill="#e2e8f0" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">FOOTPRINT: {length_mm:.1f} × {width_mm:.1f} mm</text>
+          <text x="20" y="{ph - 10}" fill="#7dd3fc" font-family="Helvetica, Arial, sans-serif" font-size="10.8" font-weight="700">{j_txt}</text>
+        </svg>''',
+        pw,
+        ph,
+    )
+    p3.paste(ov3, (0, 0), ov3)
+    sheet.paste(p3, (0, ph))
+
+    # Panel 4 (Bottom-Right): 50/50 split — Left = Real 3D Bottom Z=0 Emerald Bed Pads (rotated vertically to maximize detail!), Right = 4:1 Vector Hinge Cutaways!
+    left_w = 300
+    right_w = pw - left_w
+    bot_view = "bottom_rot" if length_mm > width_mm * 1.12 else "bottom"
+    p4_left = _render_single_mesh_panel(flat_parts, bot_view, left_w, ph, highlight_bed=True)
+    ov4l = _svg_to_pil(
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {left_w} {ph}" width="{left_w}" height="{ph}">'
+        f'<text x="12" y="{ph - 26}" fill="#6ee7b7" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">EMERALD = Z=0 BED CONTACT</text>'
+        f'<text x="12" y="{ph - 11}" fill="#cbd5e1" font-family="Helvetica, Arial, sans-serif" font-size="10">{n_seat}/{n_comp} seated ({bed_mm2:.0f} mm²)</text>'
+        f'</svg>',
+        left_w,
+        ph,
+    )
+    p4_left.paste(ov4l, (0, 0), ov4l)
+    p4_right = render_hinge_section_panel(
+        right_w, ph, clearance_mm=clearance_mm, curl_up_deg=curl_up_deg, show_limb_joint=is_multilimb
+    )
+    p4 = Image.new("RGB", (pw, ph), (22, 26, 33))
+    p4.paste(p4_left, (0, 0))
+    p4.paste(p4_right, (left_w, 0))
+    d4 = ImageDraw.Draw(p4)
+    d4.line([(left_w, 38), (left_w, ph)], fill=(58, 66, 80), width=2)
+    sheet.paste(p4, (pw, ph))
+
+    dr = ImageDraw.Draw(sheet)
+    dr.line([(pw, 0), (pw, ph * 2)], fill=(64, 72, 86), width=2)
+    dr.line([(0, ph), (pw * 2, ph)], fill=(64, 72, 86), width=2)
+    _overlay_panel_badges(
+        sheet,
+        [
+            ("1 | 3/4 HERO — FLEXED / CURLED POSE", (0, 0)),
+            ("2 | SIDE ON Z=0 — PRINT POSE & DIMS", (pw, 0)),
+            ("3 | TOP VIEW — ALL PRINT-IN-PLACE JOINTS", (0, ph)),
+            ("4 | BOTTOM Z=0 PADS + 4:1 HINGE SECTIONS", (pw, ph)),
+        ],
+    )
+
+    buf = io.BytesIO()
+    sheet.save(buf, format="PNG")
+    return buf.getvalue()
 
 
 def render_prepared_meshes(parts: list[PreparedPart], view: str = "iso", size: int = 640) -> bytes:

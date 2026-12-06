@@ -1245,6 +1245,68 @@ pa_export_glb(OUT_GLB, baked_flexi=True)
                 assert float(d.min()) >= 0.40, f"Multi-limb joint {i}<->{j} clearance too tight ({d.min():.3f} mm)"
 
 
+def test_3d_backed_character_design_document_and_instant_approve_build(tmp_path: Path):
+    """Verify `propose_character_design` with `blender_script` + `posed_script` renders a real 1280x900
+    4-view flexed + Z=0 + 4:1 hinge Design Document, saves `K1_draft.glb`, and installs it instantaneously on Approve!"""
+    import io
+    from PIL import Image
+    from print_assist.ml.blender import find_blender_executable
+
+    if find_blender_executable() is None:
+        pytest.skip("Blender not installed in this environment")
+
+    app_module.reset(tmp_path)
+    c = TestClient(app_module.app)
+    c.post("/api/projects", json={"name": "Flexi Scorpion Blueprint", "creation_mode": "character"})
+
+    flat_script = """
+b0 = pa_armor_segment("Head", -18.0, 0.0, 10.0, 11.0, 10.0)
+b1 = pa_armor_segment("Tail1", 0.0, 16.0, 8.0, 7.0, 9.0)
+b2 = pa_armor_segment("Tail2", 16.0, 32.0, 6.5, 5.5, 8.0)
+pa_pip_chain_joint(b0, b1, (0.0, 0.0), (1.0, 0.0), width_mm=14.0, height_mm=9.0, clearance_mm=0.45, curl_up_deg=30.0)
+pa_pip_chain_joint(b1, b2, (16.0, 0.0), (1.0, 0.0), width_mm=11.0, height_mm=8.0, clearance_mm=0.45, curl_up_deg=30.0)
+out = pa_join([b0, b1, b2], name="DraftChain")
+pa_seat_on_bed([out], flatten_mm=0.0)
+pa_assign_color(out, "Body", "#6b7280", filament=1)
+pa_export_glb(OUT_GLB, baked_flexi=True)
+"""
+    posed_script = """
+b0 = pa_armor_segment("Head", -18.0, 0.0, 10.0, 11.0, 10.0)
+b1 = pa_armor_segment("Tail1", 0.0, 16.0, 8.0, 7.0, 9.0)
+b2 = pa_armor_segment("Tail2", 16.0, 32.0, 6.5, 5.5, 8.0)
+pa_pip_chain_joint(b0, b1, (0.0, 0.0), (1.0, 0.0), width_mm=14.0, height_mm=9.0, clearance_mm=0.45, curl_up_deg=30.0)
+pa_pip_chain_joint(b1, b2, (16.0, 0.0), (1.0, 0.0), width_mm=11.0, height_mm=8.0, clearance_mm=0.45, curl_up_deg=30.0)
+pa_pose_chain([b0, b1, b2], [0.0, 16.0], pitch_deg_each=30.0)
+out = pa_join([b0, b1, b2], name="PosedChain")
+pa_assign_color(out, "Body", "#6b7280", filament=1)
+pa_export_glb(OUT_GLB, baked_flexi=True)
+"""
+    k1 = c.post("/api/character/design", json={
+        "title": "Flexi Scorpion Blueprint",
+        "prompt": "Realistic Flexi Scorpion with curled stinger tail and articulated legs",
+        "style": "flexi",
+        "blender_script": flat_script,
+        "posed_script": posed_script,
+    })
+    assert k1.status_code == 200, k1.text
+    kd = k1.json()
+    assert kd["id"] == "K1"
+    assert kd["draft_glb_file"] == "K1_draft.glb"
+    assert len(kd["views"]) == 4
+
+    pic = c.get("/api/concepts/K1/picture")
+    assert pic.status_code == 200
+    with Image.open(io.BytesIO(pic.content)) as im:
+        assert im.size == (1280, 900)
+
+    # Approve & build -> installs K1_draft.glb directly in < 1s without calling Hunyuan3D!
+    assert c.post("/api/concepts/K1/answer", json={"decision": "approve", "note": ""}).status_code == 200
+    sc = c.post("/api/character/sculpt", json={"concept_id": "K1"})
+    assert sc.status_code == 200, sc.text
+    assert sc.json()["sculpt"]["watertight"] is True
+
+
+
 
 
 

@@ -27,6 +27,7 @@ class Concept(BaseModel):
     mode: Literal["engineer", "character"] = "engineer"
     image_file: str = ""  # Character Mode turnaround PNG kept in concepts/ (never in Photos/images)
     clean_image_file: str = ""  # Un-sliced source painting used for 3D sculpting when image_file shows flexi cuts
+    draft_glb_file: str = ""  # Optional 3D-backed Blender draft GLB installed instantaneously on Approve & build!
     style: str = "auto"
     flexi_segments: int = 0
     flexi_cuts_pct: list[float] = Field(default_factory=list)
@@ -139,6 +140,17 @@ class Concepts:
             return alt_clean
         return self.image_path(cid)
 
+    def draft_glb_path(self, cid: str) -> Path | None:
+        c = self.get(cid)
+        if c is None:
+            return None
+        if c.draft_glb_file:
+            p = self.folder / c.draft_glb_file
+            if p.is_file():
+                return p
+        alt = self.folder / f"{c.id}_draft.glb"
+        return alt if alt.is_file() else None
+
     def propose(self, title: str, svg: str = "", summary: str = "", assumptions: list[str] | None = None,
                 questions: list[str] | None = None, actor: str = "claude-code",
                 mode: Literal["engineer", "character"] = "engineer",
@@ -146,6 +158,7 @@ class Concepts:
                 reference_photos: list[str] | None = None,
                 views: list[str] | None = None,
                 clean_image_bytes: bytes | None = None,
+                draft_glb_bytes: bytes | None = None,
                 style: str = "auto",
                 flexi_segments: int = 0,
                 flexi_cuts_pct: list[float] | None = None) -> Concept:
@@ -155,6 +168,7 @@ class Concepts:
         cid = f"K{n}"
         image_file = ""
         clean_image_file = ""
+        draft_glb_file = ""
         if image_bytes is not None:
             import base64
             import io
@@ -167,6 +181,9 @@ class Concepts:
             if clean_image_bytes is not None:
                 clean_image_file = f"{cid}_clean{ext}"
                 (self.folder / clean_image_file).write_bytes(clean_image_bytes)
+            if draft_glb_bytes is not None:
+                draft_glb_file = f"{cid}_draft.glb"
+                (self.folder / draft_glb_file).write_bytes(draft_glb_bytes)
             with PILImage.open(io.BytesIO(image_bytes)) as im:
                 iw, ih = im.size
             mime = "image/jpeg" if ext == ".jpg" else "image/webp" if ext == ".webp" else "image/png"
@@ -184,6 +201,7 @@ class Concepts:
         c = Concept(
             id=cid, title=title.strip(), summary=summary.strip(), svg=drawing,
             mode=mode, image_file=image_file, clean_image_file=clean_image_file,
+            draft_glb_file=draft_glb_file,
             style=style, flexi_segments=max(0, int(flexi_segments)),
             flexi_cuts_pct=list(flexi_cuts_pct or []),
             reference_photos=list(reference_photos or []),

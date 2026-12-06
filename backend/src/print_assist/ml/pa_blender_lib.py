@@ -1394,6 +1394,52 @@ def pa_pip_limb_joint(
     return parent, child
 
 
+def pa_pose_chain(
+    objs: Sequence[bpy.types.Object],
+    pivots_x: Sequence[float],
+    *,
+    pitch_deg_each: float = 26.0,
+    yaw_deg_each: float = 0.0,
+    pivot_z: float = 3.5,
+) -> None:
+    """Pose a flat-printed articulated chain (`objs[0], objs[1], ...`) in-place by cumulatively rotating downstream
+    segments around each horizontal bridge-pin pivot `(pivots_x[i], 0, pivot_z)`.
+
+    Used strictly for **Flexed / Posed Hero Design Document previews** (e.g., curling a flat-printed scorpion tail
+    150° up over its back to prove the real range of motion!) — NEVER used on the flat Z=0 printable export!
+    """
+    n = min(len(objs) - 1, len(pivots_x))
+    if n <= 0:
+        return
+    # Apply from tail tip backward so each downstream pivot stays aligned before parent rotation!
+    for i in range(n - 1, -1, -1):
+        px = float(pivots_x[i])
+        pv = Vector((px, 0.0, float(pivot_z)))
+        # Negative Y rotation lifts +X tail UPWARD toward +Z and curls over the -X back!
+        rot_y = Matrix.Rotation(math.radians(-float(pitch_deg_each)), 4, "Y")
+        rot_z = Matrix.Rotation(math.radians(float(yaw_deg_each)), 4, "Z")
+        xf = Matrix.Translation(pv) @ rot_z @ rot_y @ Matrix.Translation(-pv)
+        for obj in objs[i + 1:]:
+            pa_apply_all_modifiers(obj)
+            obj.data.transform(xf)
+            obj.data.update()
+
+
+def pa_pose_limb(
+    objs: Sequence[bpy.types.Object],
+    pivot_xy: Sequence[float],
+    *,
+    yaw_deg: float = 18.0,
+) -> None:
+    """Swing an articulated leg/claw chain around its vertical Z-pin pivot `(px, py)` for flexed Design Document views."""
+    pv = Vector((float(pivot_xy[0]), float(pivot_xy[1]), 0.0))
+    xf = Matrix.Translation(pv) @ Matrix.Rotation(math.radians(float(yaw_deg)), 4, "Z") @ Matrix.Translation(-pv)
+    for obj in objs:
+        pa_apply_all_modifiers(obj)
+        obj.data.transform(xf)
+        obj.data.update()
+
+
 def pa_flexi_articulate(
     primary_body: bpy.types.Object,
     detail_parts: Sequence[bpy.types.Object] = (),

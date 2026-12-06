@@ -263,20 +263,22 @@ def propose_character_design(
     repaint: bool = False,
     flexi_segments: int = 0,
     flexi_cuts_pct: list[float] | None = None,
+    blender_script: str = "",
+    posed_script: str = "",
 ) -> str:
-    """Character Mode 4-View Design File: generates a 4-view Character/Engineering Design Sheet (`K#.png`, shown in the
-    Design tab, never in Photos) by default (`turnaround=True`) while preserving a clean single-hero base (`K#_clean.png`)
-    for 3D sculpting:
-    - For standard characters (`"figurine"`, `"bust"`, `"keychain"`, `"magnet"`, `"planter"`, `"scene"`): generates a
-      2x2 4-view turnaround sheet (`1: 3/4 Hero`, `2: Front`, `3: Side on Z=0 Bed`, `4: Back`).
-    - For `"flexi"` (or `flexi_segments > 0`): automatically builds a 1280x900 4-View Bed-Seated Flexi Print-Engineering
-      Sheet (`1: 3/4 Articulated Seated on Z=0`, `2: Side Orthographic on Z=0 Build Plate + X-Ray Internal Hinges`,
-      `3: Top Orthographic Fin-Safe Cuts`, `4: Bottom Z=0 First-Layer Bed Contact Pads`), proving zero floating segments!
-    CONVERTING AN EXISTING FIGURINE CONCEPT TO FLEXI ("make it a flexi-shark" / "make it printable flexi"):
-    - Pass `from_concept_id="K#"`, `style="flexi"`, `flexi_segments=5`, `repaint=True` so FLUX preserves the character's
-      likeness while elongating it into a sleek 2.5–3:1 flat-bellied flexi with a closed/low-relief grin and horizontal
-      floor-seated fins! Only pass `repaint=False` when `K#` is ALREADY an elongated `style="flexi"` concept and you just
-      want to adjust the 4-view flexi cut sheet.
+    """Character Mode Engineer-Grade 4-View Design Document (`K#.png`, shown in the Design tab, never in Photos):
+    - **PREFERRED FOR MULTI-LIMB FLEXIS (scorpions, spiders, crabs, lobsters, octopuses, dragons, insects)**:
+      Pass `blender_script` (flat Z=0 print-in-place Blender model using `pa_armor_segment`, `pa_curved_tube`,
+      `pa_pip_chain_joint`, `pa_pip_limb_joint`) AND `posed_script` (same model posed with `pa_pose_chain` /
+      `pa_pose_limb` so Panel 1 shows the tail ACTUALLY CURLED / FLEXED in action!). Runs in ~4s and renders an
+      Engineer-Grade 4-view 3D Design Document:
+        (1) 3/4 Hero — Flexed/Curled in Action, (2) Side on Z=0 with exact mm dims & curl arc,
+        (3) Top View showing all print-in-place joints & mm L×W footprint, (4) Bottom Z=0 emerald bed pads + 4:1 scaled
+        vector cross-sections of BOTH horizontal chain-link & captive limb hinges!
+      When the user clicks Approve & build, `sculpt_character(concept_id="K#")` installs that exact 3D model in < 1s!
+    - **For single-spine organic flexis / Pixar figurines / busts (`style="flexi"|"figurine"|...`)**:
+      Generates a clean 2D concept + 4-panel blueprint with shadow-free Z=0 profile, ghosted internal hinges, SCALE 4:1
+      cross-section with ghosted +28° flexed motion, and ±24° top swing diagram (`K#_clean.png` preserved for sculpting).
     If this returns `status: "running"`, call `wait_for_character_job(wait_s=40)` until `status == "done"`."""
     out = _call(
         "POST",
@@ -294,10 +296,12 @@ def propose_character_design(
             "repaint": repaint,
             "flexi_segments": flexi_segments,
             "flexi_cuts_pct": flexi_cuts_pct or [],
+            "blender_script": blender_script,
+            "posed_script": posed_script,
             "wait_s": 40,
         },
         headers=ACTOR,
-        timeout=75,
+        timeout=140,
     )
     if isinstance(out, dict) and out.get("status") == "running":
         out["next"] = "Still rendering on local GPU. Call wait_for_character_job(wait_s=40) to wait for completion. Do NOT call propose_character_design again."
