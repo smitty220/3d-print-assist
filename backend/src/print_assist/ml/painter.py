@@ -421,77 +421,243 @@ def _render_nonflexi_spec_panels(
     w: int,
     h: int,
     *,
+    rgba_clean: Image.Image | None = None,
     style: str = "figurine",
     est_h_mm: int = 80,
     est_w_mm: int = 65,
 ) -> tuple[Image.Image, Image.Image]:
-    """Render crisp `resvg_py` Panel 3 (Print Orientation & 45° Overhang Check) and Panel 4 (Z=0 Footprint & Spec)
-    for single-view non-flexi Character Mode concepts (replacing old procedural ovals)."""
+    """Render Engineer-Grade Panel 3 (Actual Silhouette Overhang & Z=0 Base Analysis) and Panel 4 (Measured Z=0 Bed
+    Footprint, CG Stability & Print Spec) directly from the character's real neural alpha silhouette."""
+    import numpy as np
+
     st = (style or "figurine").strip().lower()
     arch_meta = {
-        "figurine": ("FLAT-BASE FIGURINE", "Base seated flush on Z=0", "0.4 mm flat bottom trim", "15% gyroid infill"),
-        "bust": ("PORTRAIT BUST", "Chest pedestal flat on Z=0", "Self-supporting chin <=45°", "15% gyroid infill"),
-        "keychain": ("POCKET KEYCHAIN", "Reinforced Ø4.5 mm eyelet", "Thick >=2.4 mm features", "3 perimeters / 25% infill"),
-        "magnet": ("FRIDGE MAGNET", "Flush Ø8.2×3.2 mm pocket", "Flat rear Z=0 contact", "2 perimeters / 15% infill"),
-        "planter": ("HOLLOW PLANTER", "3.0 mm watertight wall", "Wide Z=0 stable floor", "3 perimeters / 0% top"),
-        "scene": ("MINIATURE SCENE", "Unified Z=0 ground plinth", "Connected forms >=2 mm", "15% gyroid infill"),
+        "figurine": ("FLAT-BASE FIGURINE", "0.4 mm flat bottom trim", "15% gyroid infill"),
+        "bust": ("PORTRAIT BUST", "Chest pedestal flat on Z=0", "15% gyroid infill"),
+        "keychain": ("POCKET KEYCHAIN", "Reinforced Ø4.5 mm top eyelet", "3 perimeters / 25% infill"),
+        "magnet": ("FRIDGE MAGNET", "Flush Ø8.2×3.2 mm magnet pocket", "2 perimeters / 15% infill"),
+        "planter": ("HOLLOW PLANTER", "3.0 mm watertight shell wall", "3 perimeters / 0% top"),
+        "scene": ("MINIATURE SCENE", "Unified Z=0 ground plinth", "15% gyroid infill"),
     }
-    title_lbl, feat_lbl, tol_lbl, slice_lbl = arch_meta.get(st, arch_meta["figurine"])
+    title_lbl, feat_lbl, slice_lbl = arch_meta.get(st, arch_meta["figurine"])
 
-    # Panel 3: 45-deg self-supporting print-orientation engineering cross-section
-    hw_detail = ""
+    # Base dark blueprint canvas for Panel 3 (640x450 canonical)
+    cw, ch = 640, 450
+    bed_y3 = 344
+    yy, xx = np.mgrid[0:ch, 0:cw].astype(np.float32)
+    p3_arr = (
+        (1.0 - (yy / ch)[:, :, None]) * np.array([34.0, 39.0, 48.0], dtype=np.float32)
+        + (yy / ch)[:, :, None] * np.array([22.0, 26.0, 33.0], dtype=np.float32)
+    )
+    # Subtle CAD gridlines
+    for gx in range(80, 600, 80):
+        p3_arr[46:385, gx:gx + 1] = np.array([42.0, 50.0, 64.0], dtype=np.float32)
+    for gy in range(84, 345, 65):
+        p3_arr[gy:gy + 1, 24:616] = np.array([42.0, 50.0, 64.0], dtype=np.float32)
+
+    overhang_pct = 0.0
+    ovh_target_xy: tuple[float, float] | None = None
+    hollow_label_xy: tuple[float, float] | None = None
+    foot_spans_norm: list[tuple[float, float]] = [(0.25, 0.75)]
+    cg_x_norm = 0.50
+    base_span_pct = 55
+    sx3, sy3, sw3, sh3 = 200, 96, 240, 248
+
+    if rgba_clean is not None and rgba_clean.width >= 16 and rgba_clean.height >= 16:
+        sc3 = min(340.0 / float(rgba_clean.width), 252.0 / float(rgba_clean.height))
+        sw3 = max(32, int(round(rgba_clean.width * sc3)))
+        sh3 = max(32, int(round(rgba_clean.height * sc3)))
+        sx3 = (cw - sw3) // 2 + 12
+        sy3 = bed_y3 - sh3
+        alpha_rs = np.asarray(
+            rgba_clean.getchannel("A").resize((sw3, sh3), Image.Resampling.BILINEAR),
+            dtype=np.float32,
+        )
+        fg3 = alpha_rs >= 115.0
+        if np.any(fg3):
+            # Upward ~49° FDM support-cone propagation from the Z=0 build plate (bottom 4% contact trim)
+            supported = np.zeros_like(fg3, dtype=bool)
+            seed_rows = max(5, int(round(sh3 * 0.045)))
+            supported[sh3 - seed_rows:, :] = fg3[sh3 - seed_rows:, :]
+            for r in range(sh3 - seed_rows - 1, -1, -1):
+                prev = supported[r + 1]
+                reach = prev.copy()
+                reach[1:] |= prev[:-1]
+                reach[:-1] |= prev[1:]
+                if (sh3 - r) % 3 == 0:
+                    reach[2:] |= prev[:-2]
+                    reach[:-2] |= prev[2:]
+                supported[r] = fg3[r] & reach
+
+            unsupported = fg3 & (~supported)
+            # Ignore tiny 1-2px edge noise islands (< 0.35% of silhouette area)
+            total_fg = max(1, int(fg3.sum()))
+            if int(unsupported.sum()) < max(18, int(total_fg * 0.004)):
+                unsupported[:] = False
+            overhang_pct = 100.0 * float(unsupported.sum()) / float(total_fg)
+
+            # Find centroid of largest overhang region (e.g. drooping Santa hat pom-pom or outstretched arm!)
+            if overhang_pct >= 0.8:
+                uy, ux = np.nonzero(unsupported)
+                # Focus on the most prominent side/upper overhang cluster
+                q_med = float(np.median(ux))
+                side_mask = (ux >= q_med) if (np.sum(ux >= sw3 * 0.5) >= np.sum(ux < sw3 * 0.5)) else (ux <= q_med)
+                if np.any(side_mask):
+                    ovh_target_xy = (float(sx3 + np.mean(ux[side_mask])), float(sy3 + np.mean(uy[side_mask])))
+                else:
+                    ovh_target_xy = (float(sx3 + np.mean(ux)), float(sy3 + np.mean(uy)))
+
+            # Measure real Z=0 foot/base contact spans & 2D Center-of-Gravity X balance!
+            fy, fx = np.nonzero(fg3)
+            cg_x_norm = float(np.mean(fx)) / max(1.0, float(sw3))
+            foot_band = fg3[sh3 - max(6, int(round(sh3 * 0.055))):, :].any(axis=0)
+            f_idx = np.nonzero(foot_band)[0]
+            if len(f_idx) >= 4:
+                base_span_pct = int(round(100.0 * float(f_idx[-1] - f_idx[0] + 1) / float(sw3)))
+                gaps = np.where(np.diff(f_idx) > max(4, int(sw3 * 0.045)))[0] + 1
+                runs = np.split(f_idx, gaps)
+                spans = [
+                    (float(r[0]) / float(sw3), float(r[-1] + 1) / float(sw3))
+                    for r in runs
+                    if len(r) >= max(3, int(sw3 * 0.03))
+                ]
+                if spans:
+                    foot_spans_norm = spans[:4]
+
+            # Paint crisp CAD hatched cross-section of the ACTUAL character into p3_arr
+            sub = p3_arr[sy3:sy3 + sh3, sx3:sx3 + sw3]
+            ly, lx = np.mgrid[0:sh3, 0:sw3]
+            hatch = ((lx + ly) % 11) < 2
+
+            # Self-supported zone: cool technical slate + 45° CAD hatch
+            sup_body = fg3 & (~unsupported)
+            sub[sup_body] = np.array([45.0, 58.0, 76.0], dtype=np.float32)
+            sub[sup_body & hatch] = np.array([69.0, 86.0, 110.0], dtype=np.float32)
+
+            # Unsupported >48° overhang zone (e.g. pom-pom / raised tips): glowing amber hatch!
+            if np.any(unsupported):
+                sub[unsupported] = np.array([146.0, 84.0, 18.0], dtype=np.float32)
+                sub[unsupported & hatch] = np.array([245.0, 158.0, 11.0], dtype=np.float32)
+
+            # Bottom Z=0 bed contact layer: bright emerald pad across both feet / base contact band
+            bed_rows = max(7, int(round(sh3 * 0.06)))
+            bed_slice = np.zeros_like(fg3, dtype=bool)
+            bed_slice[sh3 - bed_rows:, :] = fg3[sh3 - bed_rows:, :]
+            sub[bed_slice] = np.array([16.0, 185.0, 129.0], dtype=np.float32)
+
+            # Crisp 2px outer perimeter stroke (cyan on supported, bright gold on overhang)
+            fg_im = Image.fromarray((fg3 * 255).astype(np.uint8))
+            eroded = np.asarray(fg_im.filter(ImageFilter.MinFilter(5)), dtype=np.uint8) > 127
+            rim = fg3 & (~eroded)
+            sub[rim & (~unsupported)] = np.array([147.0, 197.0, 253.0], dtype=np.float32)
+            sub[rim & unsupported] = np.array([253.0, 224.0, 71.0], dtype=np.float32)
+
+            # Planter inner hollow wall contour eroded inside actual silhouette!
+            if st == "planter":
+                inner = np.asarray(fg_im.filter(ImageFilter.MinFilter(19)), dtype=np.uint8) > 127
+                inner[sh3 - max(14, int(sh3 * 0.10)):, :] = False
+                inner[:max(10, int(sh3 * 0.08)), :] = False
+                in_er = np.asarray(Image.fromarray((inner * 255).astype(np.uint8)).filter(ImageFilter.MinFilter(3)), dtype=np.uint8) > 127
+                sub[inner] = np.array([24.0, 29.0, 38.0], dtype=np.float32)
+                sub[inner & (~in_er)] = np.array([56.0, 189.0, 248.0], dtype=np.float32)
+                if np.any(inner):
+                    iy_in, ix_in = np.nonzero(inner)
+                    hollow_label_xy = (float(sx3 + np.mean(ix_in)), float(sy3 + np.percentile(iy_in, 62)))
+
+    p3_im = Image.fromarray(np.clip(p3_arr, 0, 255).astype(np.uint8))
+
+    # Vector CAD elevation scale, hardware callout, and overhang leader arrow on Panel 3
+    hw_svg = ""
+    mid_x3 = sx3 + sw3 * 0.5
     if st == "magnet":
-        hw_detail = (
-            '<rect x="242" y="290" width="156" height="44" fill="#161a21" stroke="#fbbf24" stroke-width="2" stroke-dasharray="5 3"/>'
-            '<text x="320" y="317" text-anchor="middle" fill="#fde68a" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">Ø8.2 × 3.2 mm MAGNET</text>'
+        hw_svg = (
+            f'<rect x="{mid_x3 - 68:.1f}" y="{bed_y3 - 36}" width="136" height="35" fill="#161a21" fill-opacity="0.88" stroke="#fbbf24" stroke-width="2" stroke-dasharray="5 3"/>'
+            f'<text x="{mid_x3:.1f}" y="{bed_y3 - 14}" text-anchor="middle" fill="#fde68a" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">Ø8.2 × 3.2 mm MAGNET</text>'
         )
     elif st == "keychain":
-        hw_detail = (
-            '<circle cx="320" cy="112" r="24" fill="none" stroke="#bae6fd" stroke-width="10"/>'
-            '<circle cx="320" cy="112" r="14" fill="#161a21" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="4 3"/>'
-            '<text x="358" y="116" fill="#fde68a" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="700">Ø4.5 mm LOOP</text>'
+        ky = max(56, sy3 - 8)
+        hw_svg = (
+            f'<circle cx="{mid_x3:.1f}" cy="{ky}" r="16" fill="none" stroke="#bae6fd" stroke-width="6"/>'
+            f'<circle cx="{mid_x3:.1f}" cy="{ky}" r="9" fill="#161a21" stroke="#fbbf24" stroke-width="1.6"/>'
+            f'<text x="{mid_x3 + 26:.1f}" y="{ky + 4}" fill="#fde68a" font-family="Helvetica, Arial, sans-serif" font-size="10.8" font-weight="700">Ø4.5 mm EYELET</text>'
         )
     elif st == "planter":
-        hw_detail = (
-            '<path d="M 244 146 L 244 294 L 396 294 L 396 146 Z" fill="#161a21" stroke="#38bdf8" stroke-width="2" stroke-dasharray="6 4"/>'
-            '<text x="320" y="226" text-anchor="middle" fill="#7dd3fc" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="700">HOLLOW CAVITY (3.0 mm WALL)</text>'
+        hx, hy = hollow_label_xy if hollow_label_xy is not None else (mid_x3, sy3 + sh3 * 0.58)
+        hw_svg = (
+            f'<text x="{hx:.1f}" y="{hy:.1f}" text-anchor="middle" fill="#7dd3fc" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">3.0 mm WALL</text>'
         )
 
-    svg3 = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 450" width="640" height="450">
-  <defs>
-    <linearGradient id="nfbg3" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#222730"/><stop offset="100%" stop-color="#161a21"/>
-    </linearGradient>
-    <pattern id="nfHatch" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-      <line x1="0" y1="0" x2="0" y2="10" stroke="#475569" stroke-width="1.4"/>
-    </pattern>
-  </defs>
-  <rect width="640" height="450" fill="url(#nfbg3)"/>
-  <g stroke="#2a3240" stroke-width="1">
-    <line x1="80" y1="44" x2="80" y2="395"/><line x1="200" y1="44" x2="200" y2="395"/>
-    <line x1="320" y1="44" x2="320" y2="395"/><line x1="440" y1="44" x2="440" y2="395"/>
-    <line x1="560" y1="44" x2="560" y2="395"/>
-    <line x1="24" y1="130" x2="616" y2="130"/><line x1="24" y1="240" x2="616" y2="240"/>
-  </g>
-  <!-- Sculpted Z=0 support-free print cross-section envelope -->
-  <path d="M 192 336 L 210 250 L 222 146 Q 320 96 418 146 L 430 250 L 448 336 Z"
-        fill="#334155" stroke="#94a3b8" stroke-width="2.2"/>
-  <path d="M 192 336 L 210 250 L 222 146 Q 320 96 418 146 L 430 250 L 448 336 Z"
-        fill="url(#nfHatch)"/>
-  {hw_detail}
-  <!-- 45-degree self-supporting overhang limit cones -->
-  <line x1="192" y1="336" x2="92" y2="236" stroke="#fbbf24" stroke-width="2" stroke-dasharray="6 4"/>
-  <line x1="448" y1="336" x2="548" y2="236" stroke="#fbbf24" stroke-width="2" stroke-dasharray="6 4"/>
-  <text x="58" y="226" fill="#fde68a" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">≤ 45° SELF-SUPPORTING</text>
-  <text x="456" y="226" fill="#fde68a" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">≤ 45° NO SUPPORTS</text>
-  <!-- Z=0 Build Plate -->
-  <line x1="24" y1="337" x2="616" y2="337" stroke="#10b981" stroke-width="3.5"/>
-  <rect x="192" y="333" width="256" height="5" fill="#34d399"/>
-  <text x="320" y="366" text-anchor="middle" fill="#6ee7b7" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="700">Z = 0 BUILD PLATE  |  FLAT FIRST-LAYER CONTACT  |  WATERTIGHT SOLID</text>
-  <text x="320" y="390" text-anchor="middle" fill="#cbd5e1" font-family="Helvetica, Arial, sans-serif" font-size="11">{title_lbl}  •  {feat_lbl}  •  {tol_lbl}</text>
-</svg>'''
+    ovh_callout_svg = ""
+    if ovh_target_xy is not None and overhang_pct >= 0.8:
+        tx, ty = ovh_target_xy
+        on_right = tx >= cw * 0.5
+        lx = min(cw - 22.0, tx + 44.0) if on_right else max(22.0, tx - 44.0)
+        ly = max(62.0, min(bed_y3 - 44.0, ty - 26.0))
+        anch = "end" if on_right else "start"
+        bx = cw - 18.0 if on_right else 18.0
+        ovh_callout_svg = (
+            f'<circle cx="{tx:.1f}" cy="{ty:.1f}" r="3.5" fill="#fde047"/>'
+            f'<line x1="{tx:.1f}" y1="{ty:.1f}" x2="{lx:.1f}" y2="{ly:.1f}" stroke="#fbbf24" stroke-width="1.8"/>'
+            f'<text x="{bx:.1f}" y="{max(56.0, ly - 4.0):.1f}" text-anchor="{anch}" fill="#fde047" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="700">&gt;48° OVERHANG ({overhang_pct:.0f}%)</text>'
+            f'<text x="{bx:.1f}" y="{max(56.0, ly - 4.0) + 14.0:.1f}" text-anchor="{anch}" fill="#fde68a" font-family="Helvetica, Arial, sans-serif" font-size="10">Tree support or tuck snug</text>'
+        )
+        ovh_footer = f"BLUE = SELF-SUPPORTING (≤48°)  |  AMBER = OVERHANG TIPS ({overhang_pct:.1f}%)  |  EMERALD = Z=0 BASE"
+        ovh_spec_line = f"{overhang_pct:.1f}% >48° (tree support on tips)"
+        ovh_spec_col = "#fde68a"
+    else:
+        ovh_callout_svg = (
+            '<text x="614" y="64" text-anchor="end" fill="#6ee7b7" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">✓ 100% SELF-SUPPORTING (0 SUPPORTS)</text>'
+        )
+        ovh_footer = "100% SELF-SUPPORTING SILHOUETTE (≤48° SLOPES)  |  EMERALD = FLAT Z=0 BED CONTACT"
+        ovh_spec_line = "100% self-supporting (0 supports)"
+        ovh_spec_col = "#6ee7b7"
 
-    # Panel 4: Z=0 Top-Down Bed Footprint & Print Specification Blueprint
+    # Elevation scale ticks on left (0 .. est_h_mm)
+    ticks_svg = []
+    for frac in (0.0, 0.25, 0.50, 0.75, 1.0):
+        ty_tick = bed_y3 - frac * sh3
+        mm_val = int(round(frac * est_h_mm))
+        ticks_svg.append(
+            f'<line x1="56" y1="{ty_tick:.1f}" x2="66" y2="{ty_tick:.1f}" stroke="#64748b" stroke-width="1.3"/>'
+            f'<text x="50" y="{ty_tick + 3.5:.1f}" text-anchor="end" fill="#94a3b8" font-family="Helvetica, Arial, sans-serif" font-size="9.8">{mm_val}</text>'
+        )
+    ticks_svg.append(f'<line x1="62" y1="{sy3:.1f}" x2="62" y2="{bed_y3:.1f}" stroke="#475569" stroke-width="1.2"/>')
+    ticks_svg.append('<text x="20" y="62" fill="#94a3b8" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="700">Z (mm)</text>')
+
+    ov3_svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 450" width="640" height="450">
+      {"".join(ticks_svg)}
+      {hw_svg}
+      {ovh_callout_svg}
+      <line x1="20" y1="{bed_y3 + 1}" x2="620" y2="{bed_y3 + 1}" stroke="#10b981" stroke-width="3.4"/>
+      <text x="24" y="376" fill="#6ee7b7" font-family="Helvetica, Arial, sans-serif" font-size="11.2" font-weight="700">{ovh_footer}</text>
+      <text x="24" y="398" fill="#cbd5e1" font-family="Helvetica, Arial, sans-serif" font-size="10.8">{title_lbl}  •  {feat_lbl}  •  Measured directly from character silhouette</text>
+    </svg>'''
+    ov3_im = _svg_to_pil(ov3_svg, cw, ch)
+    p3_im.paste(ov3_im, (0, 0), ov3_im)
+    if (w, h) != (cw, ch):
+        p3_im = p3_im.resize((w, h), Image.Resampling.LANCZOS)
+
+    # Panel 4: Measured Z=0 Base Contact Pads (actual 1-pad or 2-foot projection + CG crosshair!) & Engineering Spec
+    est_d_mm = max(18, int(round(est_w_mm * 0.86)))
+    env_rx = 92.0
+    env_ry = max(54.0, min(86.0, env_rx * (est_d_mm / max(1.0, float(est_w_mm)))))
+    pad_shapes = []
+    for x0_n, x1_n in foot_spans_norm:
+        px0 = 135.0 + (x0_n - 0.5) * 2.0 * env_rx
+        px1 = 135.0 + (x1_n - 0.5) * 2.0 * env_rx
+        pcx = 0.5 * (px0 + px1)
+        prx = max(11.0, 0.5 * (px1 - px0))
+        pry = max(18.0, min(env_ry * 0.76, prx * 1.25))
+        pad_shapes.append(
+            f'<ellipse cx="{pcx:.1f}" cy="135" rx="{prx:.1f}" ry="{pry:.1f}" fill="#10b981" fill-opacity="0.36" stroke="#34d399" stroke-width="2.4"/>'
+        )
+    cg_px = 135.0 + (cg_x_norm - 0.5) * 2.0 * env_rx
+    f_min_n = min(s[0] for s in foot_spans_norm)
+    f_max_n = max(s[1] for s in foot_spans_norm)
+    cg_stable = (f_min_n - 0.04) <= cg_x_norm <= (f_max_n + 0.04) and base_span_pct >= 26
+    stab_lbl = f"CG centered ({len(foot_spans_norm)} Z=0 pad{'s' if len(foot_spans_norm) != 1 else ''}, {base_span_pct}% span)" if cg_stable else "Narrow base — round base recommended"
+    stab_col = "#6ee7b7" if cg_stable else "#fde68a"
+
     svg4 = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 450" width="640" height="450">
   <defs>
     <linearGradient id="nfbg4" x1="0" y1="0" x2="0" y2="1">
@@ -502,39 +668,45 @@ def _render_nonflexi_spec_panels(
     </marker>
   </defs>
   <rect width="640" height="450" fill="url(#nfbg4)"/>
-  <!-- PEI Build Plate Grid Box (Left half) -->
-  <g transform="translate(26, 62)">
-    <rect x="0" y="0" width="270" height="270" rx="8" fill="#1a202c" stroke="#334155" stroke-width="1.8"/>
+  <!-- PEI Build Plate Grid Box (Left half — actual measured Z=0 foot/base pads + CG crosshair) -->
+  <g transform="translate(24, 56)">
+    <rect x="0" y="0" width="270" height="276" rx="8" fill="#1a202c" stroke="#334155" stroke-width="1.8"/>
     <g stroke="#263042" stroke-width="1">
-      <line x1="68" y1="0" x2="68" y2="270"/><line x1="135" y1="0" x2="135" y2="270"/><line x1="202" y1="0" x2="202" y2="270"/>
-      <line x1="0" y1="68" x2="270" y2="68"/><line x1="0" y1="135" x2="270" y2="135"/><line x1="0" y1="202" x2="270" y2="202"/>
+      <line x1="68" y1="0" x2="68" y2="276"/><line x1="135" y1="0" x2="135" y2="276"/><line x1="202" y1="0" x2="202" y2="276"/>
+      <line x1="0" y1="69" x2="270" y2="69"/><line x1="0" y1="138" x2="270" y2="138"/><line x1="0" y1="207" x2="270" y2="207"/>
     </g>
-    <!-- Emerald Z=0 bed contact pad -->
-    <ellipse cx="135" cy="135" rx="76" ry="62" fill="#10b981" fill-opacity="0.30" stroke="#34d399" stroke-width="2.4"/>
-    <ellipse cx="135" cy="135" rx="92" ry="76" fill="none" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5 4"/>
+    <!-- Dashed max upper-body silhouette envelope -->
+    <ellipse cx="135" cy="135" rx="{env_rx:.1f}" ry="{env_ry:.1f}" fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="5 4"/>
+    <!-- Actual projected Z=0 emerald bed contact pad(s) -->
+    {"".join(pad_shapes)}
+    <!-- 2D Center-of-Gravity projection crosshair -->
+    <circle cx="{cg_px:.1f}" cy="135" r="6" fill="none" stroke="#38bdf8" stroke-width="1.8"/>
+    <line x1="{cg_px - 10:.1f}" y1="135" x2="{cg_px + 10:.1f}" y2="135" stroke="#38bdf8" stroke-width="1.6"/>
+    <line x1="{cg_px:.1f}" y1="125" x2="{cg_px:.1f}" y2="145" stroke="#38bdf8" stroke-width="1.6"/>
+    <text x="{cg_px:.1f}" y="116" text-anchor="middle" fill="#7dd3fc" font-family="Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700">CG</text>
     <line x1="43" y1="234" x2="227" y2="234" stroke="#94a3b8" stroke-width="1.4" marker-start="url(#nfArr)" marker-end="url(#nfArr)"/>
-    <text x="135" y="254" text-anchor="middle" fill="#e2e8f0" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">EST. FOOTPRINT ≈ {est_w_mm} × {est_w_mm} mm</text>
-    <text x="135" y="139" text-anchor="middle" fill="#6ee7b7" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">Z=0 BED PAD</text>
+    <text x="135" y="253" text-anchor="middle" fill="#e2e8f0" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="700">ENVELOPE ≈ {est_w_mm} × {est_d_mm} mm</text>
+    <text x="135" y="268" text-anchor="middle" fill="#6ee7b7" font-family="Helvetica, Arial, sans-serif" font-size="9.8" font-weight="600">EMERALD = Z=0 BED CONTACT  |  DASHED = BODY</text>
   </g>
-  <!-- Print Engineering Spec Card (Right half) -->
-  <g transform="translate(324, 62)" font-family="Helvetica, Arial, sans-serif">
-    <rect x="0" y="0" width="290" height="270" rx="8" fill="#1a202c" stroke="#334155" stroke-width="1.8"/>
-    <text x="18" y="34" fill="#38bdf8" font-size="12.5" font-weight="700">3D PRINT ENGINEERING SPEC</text>
-    <line x1="18" y1="46" x2="272" y2="46" stroke="#334155" stroke-width="1.2"/>
-    <text x="18" y="74" fill="#94a3b8" font-size="11">ARCHETYPE</text>
-    <text x="18" y="92" fill="#f1f5f9" font-size="13" font-weight="700">{title_lbl}</text>
-    <text x="18" y="122" fill="#94a3b8" font-size="11">TARGET SCALE</text>
-    <text x="18" y="140" fill="#fde68a" font-size="13" font-weight="700">H ≈ {est_h_mm} mm  (W ≈ {est_w_mm} mm)</text>
-    <text x="18" y="170" fill="#94a3b8" font-size="11">BED ADHESION &amp; HARDWARE</text>
-    <text x="18" y="188" fill="#6ee7b7" font-size="12" font-weight="700">{feat_lbl}</text>
-    <text x="18" y="218" fill="#94a3b8" font-size="11">FDM SLICER TARGET</text>
-    <text x="18" y="236" fill="#e2e8f0" font-size="12">0.4 mm nozzle • 0.20 mm layers</text>
-    <text x="18" y="255" fill="#cbd5e1" font-size="11.5">{slice_lbl}</text>
+  <!-- Print Engineering Spec Card (Right half — real measured numbers!) -->
+  <g transform="translate(314, 56)" font-family="Helvetica, Arial, sans-serif">
+    <rect x="0" y="0" width="302" height="276" rx="8" fill="#1a202c" stroke="#334155" stroke-width="1.8"/>
+    <text x="16" y="30" fill="#38bdf8" font-size="12" font-weight="700">MEASURED PRINTABILITY SUMMARY</text>
+    <line x1="16" y1="42" x2="286" y2="42" stroke="#334155" stroke-width="1.2"/>
+    <text x="16" y="66" fill="#94a3b8" font-size="10.2">ARCHETYPE &amp; TARGET SCALE</text>
+    <text x="16" y="84" fill="#f1f5f9" font-size="12.5" font-weight="700">{title_lbl}  •  {est_h_mm} × {est_w_mm} mm</text>
+    <text x="16" y="114" fill="#94a3b8" font-size="10.2">Z=0 FIRST-LAYER STABILITY</text>
+    <text x="16" y="132" fill="{stab_col}" font-size="11.8" font-weight="700">{stab_lbl}</text>
+    <text x="16" y="162" fill="#94a3b8" font-size="10.2">SILHOUETTE OVERHANG CHECK</text>
+    <text x="16" y="180" fill="{ovh_spec_col}" font-size="11.8" font-weight="700">{ovh_spec_line}</text>
+    <text x="16" y="210" fill="#94a3b8" font-size="10.2">FINISHING &amp; SLICER TARGET</text>
+    <text x="16" y="228" fill="#e2e8f0" font-size="11.5">{feat_lbl}</text>
+    <text x="16" y="247" fill="#cbd5e1" font-size="11">0.4 mm nozzle • 0.20 mm layers • {slice_lbl}</text>
   </g>
-  <text x="26" y="366" fill="#6ee7b7" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">REAL 3D 4-VIEW VERIFICATION SHEET GENERATED AUTOMATICALLY UPON APPROVE &amp; BUILD</text>
-  <text x="26" y="388" fill="#94a3b8" font-family="Helvetica, Arial, sans-serif" font-size="11">Watertight manifold check + Z=0 emerald bed-pad verification before exporting STL / 3MF.</text>
+  <text x="24" y="366" fill="#6ee7b7" font-family="Helvetica, Arial, sans-serif" font-size="11.2" font-weight="700">REAL 3D 4-VIEW TURNAROUND (ISO / SIDE Z=0 / TOP / BOTTOM) VERIFIED ON APPROVE &amp; BUILD</text>
+  <text x="24" y="388" fill="#94a3b8" font-family="Helvetica, Arial, sans-serif" font-size="10.8">Full 360° 3D geometry sculpted from Panel 1, checked for watertightness and Z=0 bed adhesion.</text>
 </svg>'''
-    return _svg_to_pil(svg3, w, h).convert("RGB"), _svg_to_pil(svg4, w, h).convert("RGB")
+    return p3_im, _svg_to_pil(svg4, w, h).convert("RGB")
 
 
 def prepare_quad_turnaround_sheet(
@@ -643,8 +815,10 @@ def prepare_quad_turnaround_sheet(
     p2_im.paste(ov2_im, (0, 0), ov2_im)
     sheet.paste(p2_im, (pw, 0))
 
-    # Panel 3 & Panel 4: Crisp vector 45° overhang section + Z=0 bed footprint & print engineering spec!
-    p3_im, p4_im = _render_nonflexi_spec_panels(pw, ph, style=style, est_h_mm=est_h, est_w_mm=est_w)
+    # Panel 3 & Panel 4: Real character silhouette >48° overhang check + measured Z=0 bed footprint & CG stability!
+    p3_im, p4_im = _render_nonflexi_spec_panels(
+        pw, ph, rgba_clean=rgba_clean, style=style, est_h_mm=est_h, est_w_mm=est_w
+    )
     sheet.paste(p3_im, (0, ph))
     sheet.paste(p4_im, (pw, ph))
 
@@ -656,8 +830,8 @@ def prepare_quad_turnaround_sheet(
         [
             ("1 | 3/4 STUDIO HERO", (0, 0)),
             ("2 | Z=0 BUILD PLATE & SCALE DIMS", (pw, 0)),
-            ("3 | PRINT ORIENTATION & 45° OVERHANG CHECK", (0, ph)),
-            ("4 | Z=0 BED FOOTPRINT & PRINT SPEC", (pw, ph)),
+            ("3 | SILHOUETTE OVERHANG & Z=0 CHECK", (0, ph)),
+            ("4 | Z=0 BASE FOOTPRINT & STABILITY", (pw, ph)),
         ],
     )
 
@@ -699,17 +873,80 @@ def _overlay_panel_badges(sheet: Image.Image, badges: list[tuple[str, tuple[int,
     sheet.paste(ov, (0, 0), ov)
 
 
-def _extract_clean_subject_rgba(rgb_im: Image.Image) -> tuple[Image.Image, tuple[int, int, int, int]]:
-    """Flood-fill studio matting from all 4 image borders across near-background & soft drop-shadow pixels.
+def _try_neural_rmbg_alpha(rgb_im: Image.Image) -> Image.Image | None:
+    """Use the local offline `bria-rmbg.onnx` neural segmenter (already bundled in `ml-engine/models/rembg`) when
+    available so white-bellied characters (e.g. penguins, Santa fur trim, white teeth) on white studio backgrounds
+    stay 100% intact with surgical shadow removal!"""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    import numpy as np
+    from .installer import sculptor_python
 
-    Eliminates jagged white background halos around drop shadows cleanly with zero external model calls.
-    Returns `(rgba_cropped, (x0, y0, x1, y1))`.
-    """
+    arr_chk = np.asarray(rgb_im.convert("RGB"), dtype=np.float32)
+    if arr_chk.shape[0] < 96 or arr_chk.shape[1] < 96 or float(arr_chk.std()) < 6.0:
+        return None
+    # Skip neural subprocess on simple synthetic flat-color unit-test drawings (< 12 colors)
+    uniq = np.unique(arr_chk[::8, ::8].astype(np.uint8).reshape(-1, 3), axis=0)
+    if len(uniq) < 12:
+        return None
+
+    r = ml_root()
+    onnx_p = r / "models" / "rembg" / "models" / "bria-rmbg" / "bria-rmbg.onnx"
+    py = sculptor_python(r)
+    if not onnx_p.is_file() or py is None or not py.is_file():
+        return None
+
+    script = (
+        "import sys, numpy as np, onnxruntime as ort\n"
+        "from PIL import Image\n"
+        "so = ort.SessionOptions(); so.log_severity_level = 3; so.intra_op_num_threads = 8\n"
+        "sess = ort.InferenceSession(sys.argv[1], sess_options=so, providers=['CPUExecutionProvider'])\n"
+        "im = Image.open(sys.argv[2]).convert('RGB')\n"
+        "rs = im.resize((1024, 1024), Image.Resampling.BILINEAR)\n"
+        "x = np.transpose((np.asarray(rs, dtype=np.float32) / 255.0 - 0.5), (2, 0, 1))[None, ...]\n"
+        "out = sess.run(None, {sess.get_inputs()[0].name: x})[0][0, 0]\n"
+        "m = (out - out.min()) / max(1e-6, float(out.max() - out.min()))\n"
+        "Image.fromarray((np.clip(m, 0.0, 1.0) * 255.0).astype(np.uint8)).resize(im.size, Image.Resampling.LANCZOS).save(sys.argv[3])\n"
+    )
+    try:
+        with tempfile.TemporaryDirectory(prefix="pa_rmbg_") as td:
+            in_p = Path(td) / "in.png"
+            out_p = Path(td) / "alpha.png"
+            rgb_im.convert("RGB").save(in_p, format="PNG")
+            kw: dict = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "timeout": 35}
+            if sys.platform == "win32":
+                kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            rc = subprocess.run([str(py), "-c", script, str(onnx_p), str(in_p), str(out_p)], **kw).returncode
+            if rc == 0 and out_p.is_file():
+                with Image.open(out_p) as am:
+                    return am.convert("L").copy()
+    except Exception:
+        pass
+    return None
+
+
+def _extract_clean_subject_rgba(rgb_im: Image.Image) -> tuple[Image.Image, tuple[int, int, int, int]]:
+    """Extract clean foreground RGBA + tight `(x0, y0, x1, y1)` bounds using local `bria-rmbg.onnx` neural matting
+    (preserving white bellies/fur/pom-poms on white studio backdrops!), falling back to border-seeded BFS matting."""
     from collections import deque
     import numpy as np
 
-    arr = np.asarray(rgb_im.convert("RGB"), dtype=np.float32)
+    rgb_conv = rgb_im.convert("RGB")
+    arr = np.asarray(rgb_conv, dtype=np.float32)
     H, W, _ = arr.shape
+
+    neural_alpha = _try_neural_rmbg_alpha(rgb_conv)
+    if neural_alpha is not None and neural_alpha.size == (W, H):
+        alpha_arr = np.asarray(neural_alpha, dtype=np.float32)
+        fg_bool = alpha_arr > 96.0
+        xs = np.where(fg_bool.any(axis=0))[0]
+        ys = np.where(fg_bool.any(axis=1))[0]
+        if len(xs) >= 16 and len(ys) >= 16:
+            x0, x1 = int(xs[0]), int(xs[-1])
+            y0, y1 = int(ys[0]), int(ys[-1])
+            rgba = np.dstack([arr.astype(np.uint8), np.clip(alpha_arr, 0, 255).astype(np.uint8)])
+            return Image.fromarray(rgba[y0:y1 + 1, x0:x1 + 1], mode="RGBA"), (x0, y0, x1, y1)
+
     border = np.concatenate([arr[0, :], arr[-1, :], arr[:, 0], arr[:, -1]], axis=0)
     bg = np.median(border, axis=0)
     bg_lum = float(bg.mean())

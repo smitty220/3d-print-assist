@@ -1530,10 +1530,12 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
             eff_refs = list(ref_paths)
             if not eff_refs and src_clean_path is not None:
                 eff_refs = [src_clean_path]
+            # Always generate ONE crisp centered 3/4 Studio Hero from FLUX (`turnaround=False`) so FLUX.1-Kontext
+            # never hallucinates an 8-character crowd; `prepare_quad_turnaround_sheet` builds the 4-panel Engineer-Grade sheet!
             raw_png_bytes, raw_views = generate_character_design_image(
                 prompt=body.prompt,
                 ref_paths=eff_refs or None,
-                turnaround=(False if resolved_style == "flexi" else body.turnaround),
+                turnaround=False,
                 style=resolved_style,
                 steps=body.steps,
                 seed=body.seed,

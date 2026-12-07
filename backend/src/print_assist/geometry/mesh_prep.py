@@ -3117,6 +3117,9 @@ def _render_single_mesh_panel(
             if len(hex_c) == 6
             else np.array([0.80, 0.84, 0.88], dtype=np.float32)
         )
+        # Keep near-black filaments (e.g. #111 / #222 black PLA) readable as rich matte studio graphite against dark panels
+        if float(base_c.max()) < 0.30:
+            base_c = 0.22 + base_c * 0.55
         # Split sharp CAD creases (42°) while computing silky area-weighted smooth normals on organic clay skin
         s_pts, s_tris = _split_sharp_edges(p.points, p.tris, angle_deg=42.0)
         tv0, tv1, tv2 = s_pts[s_tris[:, 0]], s_pts[s_tris[:, 1]], s_pts[s_tris[:, 2]]
