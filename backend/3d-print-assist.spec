@@ -87,12 +87,16 @@ VENDOR_BLENDER = SPEC_DIR / "vendor" / "blender"
 if sys.platform == "darwin":
     src_blender_app = VENDOR_BLENDER / "Blender.app"
     if src_blender_app.is_dir():
-        dst_blender_app = Path(DISTPATH) / "3D Print Assist.app" / "Contents" / "Resources" / "blender" / "Blender.app"
+        app_bundle = Path(DISTPATH) / "3D Print Assist.app"
+        dst_blender_app = app_bundle / "Contents" / "Resources" / "blender" / "Blender.app"
         if dst_blender_app.exists():
             shutil.rmtree(dst_blender_app)
         dst_blender_app.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["ditto", str(src_blender_app), str(dst_blender_app)], check=True)
-        print(f"[3d-print-assist.spec] Bundled Blender.app -> {dst_blender_app}")
+        # Re-seal the outer app bundle's ad-hoc signature after copying Blender.app into Resources
+        # (without --deep, so Blender.app retains its own Apple Developer signature intact).
+        subprocess.run(["codesign", "--force", "--sign", "-", str(app_bundle)], check=True)
+        print(f"[3d-print-assist.spec] Bundled Blender.app & re-signed -> {dst_blender_app}")
 elif sys.platform == "win32":
     if (VENDOR_BLENDER / "blender.exe").is_file():
         dst_blender = Path(DISTPATH) / "3DPrintAssist" / "blender"
