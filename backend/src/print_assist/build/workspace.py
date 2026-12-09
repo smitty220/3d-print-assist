@@ -12,6 +12,7 @@ design is left as it was, so the AI never leaves the model out of date or broken
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -40,7 +41,14 @@ class ChangeRefused(ValueError):
 
 
 RECOVERY = ".recovery.json"
+CHECKPOINTS_DIR = ".checkpoints"
 UNDO_LIMIT = 100
+CHECKPOINT_LIMIT = 100
+
+
+def design_hash(raw_json: str) -> str:
+    """Short stable fingerprint of a serialized Design snapshot."""
+    return hashlib.sha256(raw_json.encode("utf-8")).hexdigest()[:12]
 
 
 @dataclass
@@ -53,11 +61,40 @@ class Step:
 
 
 @dataclass
+class CheckpointMeta:
+    """Metadata for a persisted design alteration checkpoint (before & after snapshots stored on disk)."""
+
+    id: str
+    seq: int
+    label: str
+    actor: str
+    at: float
+    before_hash: str
+    after_hash: str
+
+    def to_dict(self) -> dict:
+        return dict(self.__dict__)
+
+    def to_stage_summary(self) -> dict:
+        return {
+            "undo_id": self.id,
+            "restore_id": self.id,
+            "before_hash": self.before_hash,
+            "after_hash": self.after_hash,
+            "first_seq": self.seq,
+            "last_seq": self.seq,
+            "label": self.label,
+            "changes": [{"id": self.id, "label": self.label, "seq": self.seq}],
+        }
+
+
+@dataclass
 class Activity:
     actor: str
     text: str
     at: float = field(default_factory=time.time)
     ok: bool = True
+    checkpoint: dict | None = None
 
     def to_dict(self) -> dict:
         return dict(self.__dict__)
@@ -89,6 +126,11 @@ class Workspace:
         self.saved_json = self.working.model_dump_json()
         self.undo_stack: list[Step] = []
         self.redo_stack: list[Step] = []
+        self.checkpoints_dir = project.root / CHECKPOINTS_DIR
+        self._checkpoints: list[CheckpointMeta] = []
+        self._checkpoint_next_seq: int = 1
+        self.active_checkpoint_seq: int | None = None
+        self._load_checkpoints()
         rec = project.root / RECOVERY
         self.recovery = rec.exists() and rec.read_text(encoding="utf-8") != self.saved_json
         if defer_build and (self.working.features or self.working.sculpts):
@@ -149,9 +191,160 @@ class Workspace:
     def mode(self) -> str:
         return self.project.data.settings.update_mode
 
-    def log(self, actor: str, text: str, ok: bool = True) -> None:
-        self.activity.append(Activity(actor, text, ok=ok))
+    def log(self, actor: str, text: str, ok: bool = True, checkpoint: dict | None = None) -> None:
+        self.activity.append(Activity(actor, text, ok=ok, checkpoint=checkpoint))
         del self.activity[:-200]
+
+    # ---------- persistent checkpoints (for per-stage AI chat undo/rollback) ----------
+
+    def current_design_hash(self) -> str:
+        with self.lock:
+            return design_hash(self.working.model_dump_json())
+
+    def _load_checkpoints(self) -> None:
+        idx = self.checkpoints_dir / "index.json"
+        if not idx.is_file():
+            return
+        try:
+            raw = json.loads(idx.read_text(encoding="utf-8"))
+            items = []
+            for item in raw.get("items", []):
+                if isinstance(item, dict) and "id" in item and "seq" in item:
+                    items.append(CheckpointMeta(
+                        id=str(item["id"]),
+                        seq=int(item["seq"]),
+                        label=str(item.get("label") or "Change"),
+                        actor=str(item.get("actor") or design_ops.USER),
+                        at=float(item.get("at") or 0.0),
+                        before_hash=str(item.get("before_hash") or ""),
+                        after_hash=str(item.get("after_hash") or ""),
+                    ))
+            self._checkpoints = items
+            self._checkpoint_next_seq = max(
+                int(raw.get("next_seq") or 1),
+                max((c.seq for c in items), default=0) + 1,
+            )
+            saved_active = raw.get("active_seq")
+            self.active_checkpoint_seq = int(saved_active) if isinstance(saved_active, int) else None
+            self._sync_active_checkpoint_seq()
+        except Exception:  # noqa: BLE001 - corrupt checkpoint index must never break opening a design
+            self._checkpoints = []
+
+    def _save_checkpoint_index(self) -> None:
+        try:
+            self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "next_seq": self._checkpoint_next_seq,
+                "active_seq": self.active_checkpoint_seq,
+                "items": [c.to_dict() for c in self._checkpoints],
+            }
+            tmp = self.checkpoints_dir / "index.json.tmp"
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            tmp.replace(self.checkpoints_dir / "index.json")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _sync_active_checkpoint_seq(self) -> None:
+        if not self._checkpoints:
+            return
+        cur = design_hash(self.working.model_dump_json())
+        for cp in reversed(self._checkpoints):
+            if cp.after_hash == cur:
+                self.active_checkpoint_seq = cp.seq
+                return
+        for cp in reversed(self._checkpoints):
+            if cp.before_hash == cur:
+                self.active_checkpoint_seq = cp.seq - 1
+                return
+
+    def _record_checkpoint(self, before_json: str, after_json: str, label: str, actor: str) -> CheckpointMeta:
+        seq = self._checkpoint_next_seq
+        self._checkpoint_next_seq += 1
+        cp_id = f"cp_{seq:04d}"
+        meta = CheckpointMeta(
+            id=cp_id,
+            seq=seq,
+            label=label,
+            actor=actor,
+            at=time.time(),
+            before_hash=design_hash(before_json),
+            after_hash=design_hash(after_json),
+        )
+        try:
+            self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
+            snap = {**meta.to_dict(), "before": before_json, "after": after_json}
+            tmp = self.checkpoints_dir / f"{cp_id}.json.tmp"
+            tmp.write_text(json.dumps(snap), encoding="utf-8")
+            tmp.replace(self.checkpoints_dir / f"{cp_id}.json")
+        except Exception:  # noqa: BLE001
+            pass
+        self._checkpoints.append(meta)
+        while len(self._checkpoints) > CHECKPOINT_LIMIT:
+            old = self._checkpoints.pop(0)
+            try:
+                (self.checkpoints_dir / f"{old.id}.json").unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
+        self.active_checkpoint_seq = seq
+        self._save_checkpoint_index()
+        return meta
+
+    def latest_checkpoint_seq(self) -> int:
+        with self.lock:
+            return self._checkpoints[-1].seq if self._checkpoints else 0
+
+    def checkpoints_since(self, since_seq: int) -> list[CheckpointMeta]:
+        with self.lock:
+            return [c for c in self._checkpoints if c.seq > since_seq]
+
+    def checkpoint_state(self) -> dict:
+        with self.lock:
+            return {
+                "design_hash": design_hash(self.working.model_dump_json()),
+                "active_seq": self.active_checkpoint_seq,
+                "checkpoints": [c.to_dict() for c in self._checkpoints],
+            }
+
+    def restore_checkpoint(self, cp_id: str, target: str = "before", actor: str = design_ops.USER) -> dict:
+        """Restore the working design to immediately before (`target='before'`) or after (`target='after'`) a checkpoint."""
+        if target not in ("before", "after"):
+            raise ChangeRefused(f"invalid restore target {target!r}")
+        with self.lock:
+            meta = next((c for c in self._checkpoints if c.id == cp_id), None)
+            if meta is None:
+                raise ChangeRefused(f"no checkpoint {cp_id!r}")
+            snap_path = self.checkpoints_dir / f"{cp_id}.json"
+            if not snap_path.is_file():
+                raise ChangeRefused(f"checkpoint snapshot {cp_id!r} is no longer on disk")
+            try:
+                snap = json.loads(snap_path.read_text(encoding="utf-8"))
+                target_json = snap[target]
+                restored = Design.model_validate_json(target_json)
+            except Exception as exc:  # noqa: BLE001
+                raise ChangeRefused(f"could not read checkpoint {cp_id!r}: {exc}") from exc
+            cur_json = self.working.model_dump_json()
+            verb_label = f"Roll back: {meta.label}" if target == "before" else f"Restore: {meta.label}"
+            self.undo_stack.append(Step(cur_json, verb_label, actor))
+            del self.undo_stack[:-UNDO_LIMIT]
+            self.redo_stack.clear()
+            self._set(restored)
+            self._sculpt_cache.clear()
+            self._checks = None
+            self._mesh = None
+            self.active_checkpoint_seq = (meta.seq - 1) if target == "before" else meta.seq
+            self._save_checkpoint_index()
+            self.update()
+            log_text = f"Rolled back before: {meta.label}" if target == "before" else f"Restored stage: {meta.label}"
+            self.log(actor, log_text)
+            return {
+                "checkpoint_id": meta.id,
+                "target": target,
+                "label": meta.label,
+                "restored": log_text,
+                "design_hash": design_hash(self.working.model_dump_json()),
+                "active_seq": self.active_checkpoint_seq,
+                "tree": self.tree(),
+            }
 
     # ---------- changes ----------
 
@@ -178,11 +371,14 @@ class Workspace:
                     self.log(actor, f"Refused: {message or 'change'} ({msg})", ok=False)
                     raise ChangeRefused(f"not kept, it would make {msg}")
             label = message or ", ".join(op.get("op", "?") for op in ops)
-            self.undo_stack.append(Step(self.working.model_dump_json(), label, actor))
+            before_json = self.working.model_dump_json()
+            self.undo_stack.append(Step(before_json, label, actor))
             del self.undo_stack[:-UNDO_LIMIT]
             self.redo_stack.clear()
             self._set(trial)
-            self.log(actor, label)
+            after_json = self.working.model_dump_json()
+            cp = self._record_checkpoint(before_json, after_json, label, actor)
+            self.log(actor, label, checkpoint=cp.to_stage_summary())
             if actor != design_ops.USER or self.mode == "auto":
                 self.update()
             return made
@@ -193,11 +389,17 @@ class Workspace:
         with self.lock:
             if not src:
                 raise ChangeRefused(f"nothing to {verb}")
+            had_sculpts = bool(self.working.sculpts)
             step = src.pop()
             dst.append(Step(self.working.model_dump_json(), step.label, step.actor))
             self._set(Design.model_validate_json(step.before))
+            self._sculpt_cache.clear()
+            self._checks = None
+            self._mesh = None
+            self._sync_active_checkpoint_seq()
+            self._save_checkpoint_index()
             self.log(actor, f"{verb.capitalize()}: {step.label}")
-            if self.mode == "auto":
+            if self.mode == "auto" or had_sculpts or bool(self.working.sculpts):
                 self.update()
             return step.label
 
@@ -226,10 +428,16 @@ class Workspace:
 
     def revert_to_saved(self) -> None:
         with self.lock:
+            had_sculpts = bool(self.working.sculpts)
             self.undo_stack.append(Step(self.working.model_dump_json(), "Revert to saved", design_ops.USER))
             self._set(Design.model_validate_json(self.saved_json))
+            self._sculpt_cache.clear()
+            self._checks = None
+            self._mesh = None
+            self._sync_active_checkpoint_seq()
+            self._save_checkpoint_index()
             self.recovery = False
-            if self.mode == "auto":
+            if self.mode == "auto" or had_sculpts or bool(self.working.sculpts):
                 self.update()
 
     def recover(self, keep: bool) -> None:
@@ -237,9 +445,15 @@ class Workspace:
         with self.lock:
             rec = self.project.root / RECOVERY
             if keep and rec.exists():
+                had_sculpts = bool(self.working.sculpts)
                 self.undo_stack.append(Step(self.working.model_dump_json(), "Recover unsaved changes", design_ops.USER))
                 self._set(Design.model_validate_json(rec.read_text(encoding="utf-8")))
-                if self.mode == "auto":
+                self._sculpt_cache.clear()
+                self._checks = None
+                self._mesh = None
+                self._sync_active_checkpoint_seq()
+                self._save_checkpoint_index()
+                if self.mode == "auto" or had_sculpts or bool(self.working.sculpts):
                     self.update()
             elif not keep:
                 rec.unlink(missing_ok=True)
@@ -252,9 +466,15 @@ class Workspace:
                                  capture_output=True, text=True, encoding="utf-8")
             if run.returncode != 0:
                 raise ChangeRefused(f"no saved version {commit!r}")
+            had_sculpts = bool(self.working.sculpts)
             self.undo_stack.append(Step(self.working.model_dump_json(), f"Restore version {commit}", design_ops.USER))
             self._set(Design.model_validate(json.loads(run.stdout)["design"]))
-            if self.mode == "auto":
+            self._sculpt_cache.clear()
+            self._checks = None
+            self._mesh = None
+            self._sync_active_checkpoint_seq()
+            self._save_checkpoint_index()
+            if self.mode == "auto" or had_sculpts or bool(self.working.sculpts):
                 self.update()
 
     def set_mode(self, mode: str) -> None:
@@ -659,13 +879,25 @@ class Workspace:
             rep_id = (replace_id or "").strip()
             existing = trial.sculpt(rep_id) if rep_id else None
             sid = existing.id if existing is not None else trial.next_sculpt_id()
-            # Keep distinct filenames on replacement so Undo restores the prior mesh cleanly.
-            fname = f"{sid}_r{self.rev + 1}{norm_ext}" if existing is not None else f"{sid}_raw{norm_ext}"
+            # Keep distinct non-colliding filenames on replacement so Undo/Rollback always restores prior meshes cleanly.
             self.sculpts_dir.mkdir(parents=True, exist_ok=True)
+            if existing is not None:
+                n = self.rev + 1
+                while (self.sculpts_dir / f"{sid}_r{n}{norm_ext}").exists():
+                    n += 1
+                fname = f"{sid}_r{n}{norm_ext}"
+            else:
+                fname = f"{sid}_raw{norm_ext}"
+                if (self.sculpts_dir / fname).exists():
+                    n = self.rev + 1
+                    while (self.sculpts_dir / f"{sid}_r{n}{norm_ext}").exists():
+                        n += 1
+                    fname = f"{sid}_r{n}{norm_ext}"
             raw_path = self.sculpts_dir / fname
             raw_path.write_bytes(raw_bytes)
             if source_script:
                 (self.sculpts_dir / f"{sid}_blender.py").write_text(source_script, encoding="utf-8")
+                (self.sculpts_dir / f"{Path(fname).stem}_blender.py").write_text(source_script, encoding="utf-8")
             use_prep = prep if isinstance(prep, SculptPrep) else SculptPrep.model_validate(prep or {})
             cuts, unions = self._cad_tool_meshes(use_prep)
             c_img = self.concepts.clean_image_path(concept_id) if concept_id else None
@@ -693,16 +925,22 @@ class Workspace:
                 trial.sculpts[idx] = sm
             else:
                 trial.sculpts.append(sm)
-            self.undo_stack.append(Step(self.working.model_dump_json(), f"Sculpt {sm.name}", actor))
+            before_json = self.working.model_dump_json()
+            label = f"Sculpt {sm.name}"
+            self.undo_stack.append(Step(before_json, label, actor))
             del self.undo_stack[:-UNDO_LIMIT]
             self.redo_stack.clear()
             self._set(trial)
+            self._checks = None
+            self._mesh = None
+            cp = self._record_checkpoint(before_json, self.working.model_dump_json(), label, actor)
             good_id = id(self.last_good) if (self.last_good and self.last_good.parts and (use_prep.cut_bodies or use_prep.union_bodies)) else 0
             self._sculpt_cache[sid] = (
                 (fname, raw_path.stat().st_mtime, use_prep.model_dump_json(), sm.name, color or "#b8c2cc", filament, good_id, str(c_img) if c_img else "", multi_ex),
                 prepared,
             )
-            self.log(actor, f"Sculpted {sm.id} ({sm.name}): {sm.triangles:,} tris, watertight={sm.watertight}")
+            self.built_rev = self.rev
+            self.log(actor, f"Sculpted {sm.id} ({sm.name}): {sm.triangles:,} tris, watertight={sm.watertight}", checkpoint=cp.to_stage_summary())
             return sm
 
     def update_sculpt_prep(self, actor: str, sid: str, patch: dict):
@@ -741,12 +979,18 @@ class Workspace:
             sm.watertight = prepared.watertight
             sm.triangles = prepared.triangles
             sm.volume_mm3 = round(prepared.volume_mm3, 2)
-            self.undo_stack.append(Step(self.working.model_dump_json(), f"Prep {sm.name}", actor))
+            before_json = self.working.model_dump_json()
+            label = f"Prep {sm.name}"
+            self.undo_stack.append(Step(before_json, label, actor))
             del self.undo_stack[:-UNDO_LIMIT]
             self.redo_stack.clear()
             self._set(trial)
             self._sculpt_cache.pop(sid, None)
-            self.log(actor, f"Updated print prep for {sm.id} ({sm.name})")
+            self._checks = None
+            self._mesh = None
+            self.built_rev = self.rev
+            cp = self._record_checkpoint(before_json, self.working.model_dump_json(), label, actor)
+            self.log(actor, f"Updated print prep for {sm.id} ({sm.name})", checkpoint=cp.to_stage_summary())
             return sm
 
     def delete_sculpt(self, actor: str, sid: str) -> None:
@@ -755,12 +999,18 @@ class Workspace:
             if trial.sculpt(sid) is None:
                 raise ChangeRefused(f"no sculpt {sid!r}")
             trial.sculpts = [s for s in trial.sculpts if s.id != sid]
-            self.undo_stack.append(Step(self.working.model_dump_json(), f"Delete sculpt {sid}", actor))
+            before_json = self.working.model_dump_json()
+            label = f"Delete sculpt {sid}"
+            self.undo_stack.append(Step(before_json, label, actor))
             del self.undo_stack[:-UNDO_LIMIT]
             self.redo_stack.clear()
             self._set(trial)
             self._sculpt_cache.pop(sid, None)
-            self.log(actor, f"Removed sculpt {sid}")
+            self._checks = None
+            self._mesh = None
+            self.built_rev = self.rev
+            cp = self._record_checkpoint(before_json, self.working.model_dump_json(), label, actor)
+            self.log(actor, f"Removed sculpt {sid}", checkpoint=cp.to_stage_summary())
 
     def export_current(self, fmt: str, path: Path) -> Path:
         """Export either Character Mode sculpted meshes (plus any hybrid CAD parts) or Engineer Mode OpenCascade solids."""

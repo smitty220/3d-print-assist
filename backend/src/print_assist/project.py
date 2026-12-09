@@ -113,7 +113,7 @@ class Project:
     def init_git(self) -> None:
         if (self.root / ".git").exists():
             return
-        (self.root / ".gitignore").write_text("exports/\n*.tmp\n.recovery.json\nthumbnail.png\n", encoding="utf-8")
+        (self.root / ".gitignore").write_text("exports/\n*.tmp\n.recovery.json\n.checkpoints/\nthumbnail.png\n", encoding="utf-8")
         _git(self.root, "init", "-q")
         self.checkpoint("Create design")
 

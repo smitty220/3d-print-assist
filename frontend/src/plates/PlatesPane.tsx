@@ -13,9 +13,11 @@ interface Props {
   slicers: SlicerInfo[]
   slicer: string
   onError: (msg: string) => void
+  onFixProblem?: (problem: string) => void
+  aiBusy?: boolean
 }
 
-export function PlatesPane({ tree, plate, onPlate, slicers, slicer, onError }: Props) {
+export function PlatesPane({ tree, plate, onPlate, slicers, slicer, onError, onFixProblem, aiBusy }: Props) {
   const [report, setReport] = useState<LayoutReport | null>(null)
   const [busy, setBusy] = useState(false)
   const [sending, setSending] = useState(false)
@@ -91,9 +93,29 @@ export function PlatesPane({ tree, plate, onPlate, slicers, slicer, onError }: P
       {problems.length > 0 && (
         <>
           <h2>Problems</h2>
-          <ul className="checks">
+          <ul className="checks" role="list">
             {problems.map((t, i) => (
-              <li key={i}><Icon name="fail" size={14} color="var(--bad)" width={2} /><div>{t}</div></li>
+              <li key={i} className="check-item fail">
+                <Icon name="fail" size={14} color="var(--bad)" width={2} />
+                <div className="check-body">
+                  <div className="check-head">
+                    <span>{t}</span>
+                    {onFixProblem && (
+                      <button
+                        type="button"
+                        className="btn sm fix-check-btn fail"
+                        disabled={Boolean(aiBusy)}
+                        aria-label={`Fix It: ${t}`}
+                        title={aiBusy ? 'AI is currently working…' : 'Prompt AI to fix this layout problem'}
+                        onClick={() => onFixProblem(t)}
+                      >
+                        <Icon name="wrench" size={11} width={2} />
+                        <span>Fix It</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </li>
             ))}
           </ul>
         </>

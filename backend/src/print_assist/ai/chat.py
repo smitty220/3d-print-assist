@@ -120,6 +120,24 @@ class Entry:
     tool: str | None = None
     ok: bool = True
     at: float = field(default_factory=time.time)
+    checkpoint: dict | None = None
+
+
+def _summarize_checkpoints(cps: list[Any]) -> dict | None:
+    if not cps:
+        return None
+    first, last = cps[0], cps[-1]
+    label = last.label if len(cps) == 1 else f"{len(cps)} changes ({last.label})"
+    return {
+        "undo_id": first.id,
+        "restore_id": last.id,
+        "before_hash": first.before_hash,
+        "after_hash": last.after_hash,
+        "first_seq": first.seq,
+        "last_seq": last.seq,
+        "label": label,
+        "changes": [{"id": c.id, "label": c.label, "seq": c.seq} for c in cps],
+    }
 
 
 _WEB_TOOLS = [
@@ -310,8 +328,9 @@ def _block(b) -> dict:
 class Chat:
     """One conversation per open design (persisted to `chat.json` inside the design folder)."""
 
-    def __init__(self, storage_path: Path | None = None) -> None:
+    def __init__(self, storage_path: Path | None = None, get_workspace: Any = None) -> None:
         self._storage_path = storage_path
+        self._get_workspace = get_workspace
         self.messages: list[dict] = []
         self.log: list[Entry] = []
         self.running = False
@@ -327,14 +346,71 @@ class Chat:
         self._gemini_last: str | None = None  # Gemini keeps the conversation server side; continue from here
         self._agy_conv: str | None = None  # Antigravity CLI conversation_id
         self._active_proc: Any = None  # currently running subprocess (for immediate kill on stop/shutdown)
+        self._pending_rollback_note: str | None = None
+        self._tool_cp_cursor: int = 0
+        self._stage_cp_cursor: int = 0
         self._load()
+
+    def _workspace(self) -> Any:
+        fn = self._get_workspace
+        if not callable(fn):
+            return None
+        try:
+            return fn()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _checkpoint_cursor(self) -> int:
+        w = self._workspace()
+        if w is None or not hasattr(w, "latest_checkpoint_seq"):
+            return 0
+        try:
+            return int(w.latest_checkpoint_seq())
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def _collect_checkpoints(self, since_seq: int) -> tuple[dict | None, int]:
+        w = self._workspace()
+        if w is None or not hasattr(w, "checkpoints_since"):
+            return None, since_seq
+        try:
+            cps = w.checkpoints_since(since_seq)
+        except Exception:  # noqa: BLE001
+            return None, since_seq
+        if not cps:
+            return None, since_seq
+        return _summarize_checkpoints(cps), int(cps[-1].seq)
+
+    def notify_rollback(self, label: str, target: str = "before") -> None:
+        """Record a brief context note so the next AI turn knows the user rolled back the 3D model."""
+        with self._lock:
+            if target == "before":
+                self._pending_rollback_note = (
+                    f"[System note: The user rolled back the 3D model to before '{label}'. "
+                    "Inspect get_model / run_checks for the current model state before making further changes.]"
+                )
+            else:
+                self._pending_rollback_note = (
+                    f"[System note: The user restored the 3D model to stage '{label}'. "
+                    "Inspect get_model / run_checks for the current model state before making further changes.]"
+                )
+
+    def _with_rollback_note(self, text: str) -> str:
+        note = self._pending_rollback_note
+        self._pending_rollback_note = None
+        return f"{note}\n\n{text}" if note else text
 
     def _load(self) -> None:
         if self._storage_path is None or not self._storage_path.is_file():
             return
         try:
             raw = json.loads(self._storage_path.read_text(encoding="utf-8"))
-            self.log = [Entry(**e) for e in raw.get("log", []) if isinstance(e, dict) and "role" in e and "text" in e]
+            allowed = {"role", "text", "tool", "ok", "at", "checkpoint"}
+            self.log = [
+                Entry(**{k: v for k, v in e.items() if k in allowed})
+                for e in raw.get("log", [])
+                if isinstance(e, dict) and "role" in e and "text" in e
+            ]
             self._agy_conv = raw.get("agy_conv") or None
             self._gemini_last = raw.get("gemini_last") or None
             if isinstance(raw.get("messages"), list):
@@ -390,8 +466,17 @@ class Chat:
         self.steps += 1
         self.last_event_at = time.time()
         self.current_step = None
-        self.log.append(Entry("tool", text, tool=tool, ok=ok))
+        tool_cp, new_cursor = self._collect_checkpoints(self._tool_cp_cursor)
+        self._tool_cp_cursor = new_cursor
+        self.log.append(Entry("tool", text, tool=tool, ok=ok, checkpoint=tool_cp))
         self._save()
+
+    def _append_stage_entry(self, role: Literal["assistant", "error"], text: str, ok: bool = True) -> None:
+        stage_cp, new_cursor = self._collect_checkpoints(self._stage_cp_cursor)
+        self._stage_cp_cursor = new_cursor
+        if new_cursor > self._tool_cp_cursor:
+            self._tool_cp_cursor = new_cursor
+        self.log.append(Entry(role, text, ok=ok, checkpoint=stage_cp))
 
     def stop(self) -> None:
         """Cancel the active turn and immediately terminate any active subprocess."""
@@ -414,6 +499,7 @@ class Chat:
         self.steps = 0
         self._gemini_last = None
         self._agy_conv = None
+        self._pending_rollback_note = None
         self._save()
 
     def _drain_queue(self) -> list[str]:
@@ -436,7 +522,7 @@ class Chat:
             self.current_step = "Thinking"
             self.steps = 0
             self.cancel.clear()
-            self.messages.append({"role": "user", "content": text})
+            self.messages.append({"role": "user", "content": self._with_rollback_note(text)})
             self._thread = threading.Thread(target=self._run, args=(client, chosen_model), daemon=True)
             self._thread.start()
         if wait and self._thread is not None:
@@ -444,6 +530,9 @@ class Chat:
 
     def _run(self, client: Any, model: str) -> None:
         while True:
+            cur = self._checkpoint_cursor()
+            self._stage_cp_cursor = cur
+            self._tool_cp_cursor = cur
             try:
                 if isinstance(client, AgyClient):
                     self._run_agy(client, model)
@@ -464,7 +553,16 @@ class Chat:
                         f"Request timed out for {model}. Google's servers took longer than {GEMINI_TIMEOUT}s to respond. "
                         "Please try sending your message again, or switch models in the dropdown."
                     )
-                self.log.append(Entry("error", f"{type(exc).__name__}: {msg}", ok=False))
+                self._append_stage_entry("error", f"{type(exc).__name__}: {msg}", ok=False)
+            else:
+                # If tools altered the design without a trailing assistant/error entry capturing the checkpoint, attach one.
+                leftover_cp, new_cursor = self._collect_checkpoints(self._stage_cp_cursor)
+                if leftover_cp is not None:
+                    self._stage_cp_cursor = new_cursor
+                    if self.log and self.log[-1].role in ("assistant", "error") and self.log[-1].checkpoint is None:
+                        self.log[-1].checkpoint = leftover_cp
+                    else:
+                        self.log.append(Entry("assistant", "Model updated.", checkpoint=leftover_cp))
             with self._lock:
                 self._save()
                 if self.cancel.is_set() or not self._queue:
@@ -473,7 +571,7 @@ class Chat:
                     self.current_step = None
                     return
                 next_text, client, model = self._queue.pop(0)
-                self.messages.append({"role": "user", "content": next_text})
+                self.messages.append({"role": "user", "content": self._with_rollback_note(next_text)})
                 self.last_event_at = time.time()
                 self.current_step = "Thinking"
 
@@ -597,26 +695,26 @@ class Chat:
             while True:
                 if self.cancel.is_set():
                     _kill_proc(proc)
-                    self.log.append(Entry("error", "Stopped.", ok=False))
+                    self._append_stage_entry("error", "Stopped.", ok=False)
                     return
                 now = time.time()
                 if now - last_stream_at >= AGY_IDLE_TIMEOUT:
                     _kill_proc(proc)
-                    self.log.append(Entry(
+                    self._append_stage_entry(
                         "error",
                         "Stopped automatically after 30 minutes of inactivity so background tasks would not hang. "
                         "Please resend your instruction (or try another model).",
                         ok=False,
-                    ))
+                    )
                     return
                 if now - turn_started >= AGY_TOTAL_TIMEOUT:
                     _kill_proc(proc)
-                    self.log.append(Entry(
+                    self._append_stage_entry(
                         "error",
                         "Stopped automatically after the 60-minute active turn limit. "
                         "Any completed changes were kept — please continue with a follow-up instruction.",
                         ok=False,
-                    ))
+                    )
                     return
                 try:
                     line = lines_q.get(timeout=0.25)
@@ -636,7 +734,7 @@ class Chat:
             stderr = proc.stderr.read() if proc.stderr is not None else ""
             proc.wait()
             if self.cancel.is_set():
-                self.log.append(Entry("error", "Stopped.", ok=False))
+                self._append_stage_entry("error", "Stopped.", ok=False)
                 return
 
             if result_data is not None:
@@ -648,17 +746,17 @@ class Chat:
                 self.tokens["cache_read"] += int(u.get("cache_read_tokens") or 0)
                 if proc.returncode == 0 and result_data.get("status") == "SUCCESS":
                     reply = (result_data.get("response") or last_text or "").strip() or "(Done)"
-                    self.log.append(Entry("assistant", reply))
+                    self._append_stage_entry("assistant", reply)
                     return
                 err = result_data.get("error") or result_data.get("response") or stderr or f"agy exited with {proc.returncode}"
-                self.log.append(Entry("error", _format_agy_error(str(err)), ok=False))
+                self._append_stage_entry("error", _format_agy_error(str(err)), ok=False)
                 return
 
             if proc.returncode != 0:
                 err = stderr or f"agy exited with {proc.returncode}"
-                self.log.append(Entry("error", _format_agy_error(str(err)), ok=False))
+                self._append_stage_entry("error", _format_agy_error(str(err)), ok=False)
                 return
-            self.log.append(Entry("assistant", last_text or "(Done)"))
+            self._append_stage_entry("assistant", last_text or "(Done)")
         finally:
             with self._lock:
                 if self._active_proc is proc:
@@ -692,15 +790,18 @@ class Chat:
                 self.tokens["output"] += getattr(u, "output_tokens", 0) or 0
                 self.tokens["cache_read"] += getattr(u, "cache_read_input_tokens", 0) or 0
             self.messages.append({"role": "assistant", "content": [_block(b) for b in resp.content]})
-            for b in resp.content:
-                if b.type == "text" and b.text.strip():
-                    self.log.append(Entry("assistant", b.text.strip()))
+            texts = [b.text.strip() for b in resp.content if b.type == "text" and b.text.strip()]
+            for idx, txt in enumerate(texts):
+                if idx == len(texts) - 1:
+                    self._append_stage_entry("assistant", txt)
+                else:
+                    self.log.append(Entry("assistant", txt))
             stop = getattr(resp, "stop_reason", "end_turn")
             if stop == "refusal":
-                self.log.append(Entry("error", "Claude declined this request.", ok=False))
+                self._append_stage_entry("error", "Claude declined this request.", ok=False)
                 return
             if stop == "max_tokens":
-                self.log.append(Entry("error", "The reply was cut off (too long); ask again more narrowly.", ok=False))
+                self._append_stage_entry("error", "The reply was cut off (too long); ask again more narrowly.", ok=False)
                 return
             uses = [b for b in resp.content if b.type == "tool_use"]
             if not uses:
@@ -708,12 +809,12 @@ class Chat:
             results = []
             for b in uses:
                 if self.cancel.is_set():
-                    self.log.append(Entry("error", "Stopped.", ok=False))
+                    self._append_stage_entry("error", "Stopped.", ok=False)
                     return
                 self._touch(b.name)
                 content, ok = _call(b.name, b.input or {}, cancel=self.cancel)
                 if self.cancel.is_set():
-                    self.log.append(Entry("error", "Stopped.", ok=False))
+                    self._append_stage_entry("error", "Stopped.", ok=False)
                     return
                 summary = content if isinstance(content, str) else "(image)"
                 self._record_tool(b.name, summary[:600], ok=ok)
@@ -722,7 +823,7 @@ class Chat:
             self.messages.append({"role": "user", "content": results})
             for q_text in self._drain_queue():
                 self.messages.append({"role": "user", "content": q_text})
-        self.log.append(Entry("error", "Stopped: too many steps in one turn.", ok=False))
+        self._append_stage_entry("error", "Stopped: too many steps in one turn.", ok=False)
 
     def _run_gemini(self, client: Any, model: str) -> None:
         _wire_tools(actor="gemini")
@@ -798,7 +899,7 @@ class Chat:
 
             steps = getattr(interaction, "steps", None) or []
 
-            found_text = False
+            texts: list[str] = []
             for step in steps:
                 stype = getattr(step, "type", None) or (step.get("type") if isinstance(step, dict) else None)
                 if stype == "model_output":
@@ -806,17 +907,21 @@ class Chat:
                     for item in content:
                         t = getattr(item, "text", None) or (item.get("text") if isinstance(item, dict) else "")
                         if t and t.strip():
-                            self.log.append(Entry("assistant", t.strip()))
-                            found_text = True
-            if not found_text:
+                            texts.append(t.strip())
+            if not texts:
                 out_text = getattr(interaction, "output_text", None)
                 if out_text and out_text.strip():
-                    self.log.append(Entry("assistant", out_text.strip()))
+                    texts.append(out_text.strip())
+            for idx, txt in enumerate(texts):
+                if idx == len(texts) - 1:
+                    self._append_stage_entry("assistant", txt)
+                else:
+                    self.log.append(Entry("assistant", txt))
 
             status = getattr(interaction, "status", None)
             if status == "failed":
                 err = getattr(interaction, "error", "Gemini declined or failed this request.")
-                self.log.append(Entry("error", str(err), ok=False))
+                self._append_stage_entry("error", str(err), ok=False)
                 return
 
             fc_steps = []
@@ -831,7 +936,7 @@ class Chat:
             results = []
             for fc in fc_steps:
                 if self.cancel.is_set():
-                    self.log.append(Entry("error", "Stopped.", ok=False))
+                    self._append_stage_entry("error", "Stopped.", ok=False)
                     return
 
                 fc_name = getattr(fc, "name", None) or (fc.get("name") if isinstance(fc, dict) else "")
@@ -841,7 +946,7 @@ class Chat:
                 self._touch(fc_name)
                 content, ok = _call(fc_name, fc_args or {}, cancel=self.cancel)
                 if self.cancel.is_set():
-                    self.log.append(Entry("error", "Stopped.", ok=False))
+                    self._append_stage_entry("error", "Stopped.", ok=False)
                     return
 
                 summary = content if isinstance(content, str) else "(image)"
@@ -874,4 +979,4 @@ class Chat:
             )
             self._gemini_last = getattr(interaction, "id", None) or self._gemini_last
 
-        self.log.append(Entry("error", "Stopped: too many steps in one turn.", ok=False))
+        self._append_stage_entry("error", "Stopped: too many steps in one turn.", ok=False)

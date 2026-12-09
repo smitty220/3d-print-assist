@@ -2,7 +2,7 @@
 // the variants table (sizes) and colorways (colour sets), the print checks, and the files: one now, or every
 // variant in every colorway in one zip.
 import { useEffect, useRef, useState } from 'react'
-import type { Checks, Colorway, Op, Printer, SlicerInfo, Tree, Variant } from '../api'
+import type { Checks, Colorway, Finding, Op, Printer, SlicerInfo, Tree, Variant } from '../api'
 import { api } from '../api'
 import { Icon } from '../ui/icons'
 import { Spinner } from '../ui/Spinner'
@@ -21,6 +21,9 @@ interface Props {
   preview: string | null // the colorway shown in the view
   onPreview: (id: string | null) => void
   onError: (msg: string) => void
+  onFixCheck?: (finding: Finding) => void
+  aiBusy?: boolean
+  fixingCheckKey?: string | null
 }
 
 const MARK = { ok: ['ok', 'var(--ok)'], warn: ['warn', 'var(--warn)'], fail: ['fail', 'var(--bad)'] } as const
@@ -50,7 +53,7 @@ function Field({ value, label, onCommit, placeholder, className }: { value: stri
   )
 }
 
-export function ExportPane({ tree, checks, printers, printer, onPrinter, slicers, slicer, onSlicer, onAddPrinter, onOps, preview, onPreview, onError }: Props) {
+export function ExportPane({ tree, checks, printers, printer, onPrinter, slicers, slicer, onSlicer, onAddPrinter, onOps, preview, onPreview, onError, onFixCheck, aiBusy, fixingCheckKey }: Props) {
   const why = tree.stale ? 'Update the model first' : tree.failed ? 'A feature failed: fix it first' : null
   const prof = printers.find((p) => p.id === printer)
   const slots = prof ? prof.nozzles.reduce((n, z) => n + z.slots, 0) : 4
@@ -194,13 +197,36 @@ export function ExportPane({ tree, checks, printers, printer, onPrinter, slicers
 
       <h2>Print checks</h2>
       {checks?.stale && <p className="note">These are for the last update.</p>}
-      <ul className="checks">
-        {(checks?.part ?? []).map((f, i) => (
-          <li key={i}>
-            <Icon name={MARK[f.status][0]} size={14} color={MARK[f.status][1]} width={2} />
-            <div><b>{f.title}</b><div className="nm">{f.detail}</div></div>
-          </li>
-        ))}
+      <ul className="checks" role="list">
+        {(checks?.part ?? []).map((f, i) => {
+          const needsFix = f.status !== 'ok'
+          const key = `${f.code}:${f.title}`
+          const isFixing = Boolean(aiBusy && fixingCheckKey === key)
+          return (
+            <li key={`${f.code}-${i}`} className={`check-item ${f.status}`}>
+              <Icon name={MARK[f.status][0]} size={14} color={MARK[f.status][1]} width={2} />
+              <div className="check-body">
+                <div className="check-head">
+                  <b>{f.title}</b>
+                  {needsFix && onFixCheck && (
+                    <button
+                      type="button"
+                      className={`btn sm fix-check-btn ${f.status}`}
+                      disabled={Boolean(aiBusy)}
+                      aria-label={`Fix It: ${f.title}`}
+                      title={aiBusy ? 'AI is currently working…' : `Prompt AI to fix ${f.title}`}
+                      onClick={() => onFixCheck(f)}
+                    >
+                      {isFixing ? <Spinner size={11} decorative /> : <Icon name="wrench" size={11} width={2} />}
+                      <span>{isFixing ? 'Fixing…' : 'Fix It'}</span>
+                    </button>
+                  )}
+                </div>
+                <div className="nm">{f.detail}</div>
+              </div>
+            </li>
+          )
+        })}
         {!checks?.part.length && <li className="nm">Nothing built yet.</li>}
       </ul>
 

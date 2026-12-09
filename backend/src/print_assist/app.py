@@ -441,7 +441,7 @@ async def events(request: Request, once: bool = False) -> StreamingResponse:
             else:
                 w = ws()
                 state = {"slug": w.project.slug, "rev": w.rev, "built_rev": w.built_rev, "building": w._building,
-                         "activity": len(w.activity), "dirty": w.dirty}
+                         "activity": len(w.activity), "dirty": w.dirty, "design_hash": w.current_design_hash()}
             if state != last:
                 yield f"data: {json.dumps(state)}\n\n"
                 last = state
@@ -1203,7 +1203,32 @@ def revert_ai(x_actor: str = Header(USER)) -> dict:
         msg = ws().revert_last_ai(x_actor)
     except ChangeRefused as exc:
         raise HTTPException(409, str(exc)) from exc
-    return {"reverted": msg, "tree": ws().tree()}
+    chat().notify_rollback(msg, "before")
+    return {
+        "reverted": msg,
+        "tree": ws().tree(),
+        "design_hash": ws().current_design_hash(),
+        "active_seq": ws().active_checkpoint_seq,
+    }
+
+
+@app.get("/api/checkpoints")
+def get_checkpoints() -> dict:
+    return ws().checkpoint_state()
+
+
+class CheckpointRestoreIn(BaseModel):
+    target: Literal["before", "after"] = "before"
+
+
+@app.post("/api/checkpoints/{cp_id}/restore")
+def restore_checkpoint(cp_id: str, body: CheckpointRestoreIn = CheckpointRestoreIn(), x_actor: str = Header(USER)) -> dict:
+    try:
+        res = ws().restore_checkpoint(cp_id, target=body.target, actor=x_actor)
+    except ChangeRefused as exc:
+        raise HTTPException(409, str(exc)) from exc
+    chat().notify_rollback(res["label"], body.target)
+    return res
 
 
 @app.get("/api/fonts")
@@ -2100,7 +2125,10 @@ def chat():
     if c is None:
         from .ai.chat import Chat
 
-        c = Chat(storage_path=w.project.root / "chat.json")
+        c = Chat(
+            storage_path=w.project.root / "chat.json",
+            get_workspace=lambda s=slug: _ws if (_ws is not None and _ws.project.slug == s) else None,
+        )
         _chats[slug] = c
     return c
 
@@ -2140,6 +2168,7 @@ def ai_status(refresh: bool = False) -> dict:
         }
     model = ai.model_name(s.ai_model or None, provider_override=active_provider)
     has_key = ai.has_api_key(active_provider)
+    w = ws()
     m_state = ai.models_refresh_state()
     return {
         "model": model,
@@ -2155,6 +2184,8 @@ def ai_status(refresh: bool = False) -> dict:
         "models_refreshing": m_state["refreshing"],
         "models_refreshed_at": m_state["refreshed_at"],
         "ml_job": ml_job_status(),
+        "design_hash": w.current_design_hash(),
+        "active_checkpoint_seq": w.active_checkpoint_seq,
         "chat": chat().to_dict(),
     }
 

@@ -362,9 +362,27 @@ export interface Finding {
 
 export interface Checks { part: Finding[]; counts: Record<'ok' | 'warn' | 'fail', number>; stale: boolean }
 
-export interface Activity { actor: string; text: string; at: number; ok: boolean }
+export interface CheckpointSummary {
+  undo_id: string
+  restore_id: string
+  before_hash: string
+  after_hash: string
+  first_seq: number
+  last_seq: number
+  label: string
+  changes?: { id: string; label: string; seq: number }[]
+}
 
-export interface ChatEntry { role: 'user' | 'assistant' | 'tool' | 'error'; text: string; tool: string | null; ok: boolean; at: number }
+export interface Activity { actor: string; text: string; at: number; ok: boolean; checkpoint?: CheckpointSummary | null }
+
+export interface ChatEntry {
+  role: 'user' | 'assistant' | 'tool' | 'error'
+  text: string
+  tool: string | null
+  ok: boolean
+  at: number
+  checkpoint?: CheckpointSummary | null
+}
 
 export interface ModelOption { id: string; label: string }
 
@@ -382,6 +400,8 @@ export interface AiStatus {
   models_refreshing?: boolean
   models_refreshed_at?: number | null
   ml_job?: MlJob
+  design_hash?: string
+  active_checkpoint_seq?: number | null
   chat: {
     running: boolean
     log: ChatEntry[]
@@ -595,7 +615,13 @@ export const api = {
     const name = /filename="([^"]+)"/.exec(r.headers.get('Content-Disposition') ?? '')?.[1] ?? 'designs.zip'
     return { blob: await r.blob(), name, saved: r.headers.get('X-Saved-Path') ?? '' }
   },
-  revertAi: () => send<{ reverted: string; tree: Tree }>('POST', '/revert-ai'),
+  revertAi: () => send<{ reverted: string; tree: Tree; design_hash?: string; active_seq?: number | null }>('POST', '/revert-ai'),
+  restoreCheckpoint: (cpId: string, target: 'before' | 'after' = 'before') =>
+    send<{ checkpoint_id: string; target: 'before' | 'after'; label: string; restored: string; design_hash: string; active_seq: number | null; tree: Tree }>(
+      'POST',
+      `/checkpoints/${encodeURIComponent(cpId)}/restore`,
+      { target },
+    ),
 
   aiStatus: (refresh?: boolean) => get<AiStatus>(refresh ? '/ai/status?refresh=true' : '/ai/status'),
   chat: (message: string) => send<AiStatus['chat']>('POST', '/ai/chat', { message }),

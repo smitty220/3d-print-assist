@@ -2,7 +2,7 @@
 // print checks along the bottom. The backend owns the model; this keeps a copy of its tree and last good part, refreshed
 // whenever the server says something changed (server-sent events), whoever changed it — you, Claude Code or the chat.
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { api, type Activity, type AiStatus, type Checks, type Concept, type CreationMode, type DesignInfo, type FeatureSpec, type FileState, type FontInfo, type ImageInfo, type MlStatus, type Op, type PartState, type PlateMesh, type Printer, type Project, type SlicerInfo, type Tree } from './api'
+import { api, type Activity, type AiStatus, type Checks, type Concept, type CreationMode, type DesignInfo, type FeatureSpec, type FileState, type Finding, type FontInfo, type ImageInfo, type MlStatus, type Op, type PartState, type PlateMesh, type Printer, type Project, type SlicerInfo, type Tree } from './api'
 import { AiPanel } from './ai/AiPanel'
 import { ConceptView } from './ai/ConceptView'
 import { PhotoView } from './ai/PhotoView'
@@ -69,6 +69,8 @@ export default function App() {
   const [face, setFace] = useState<ViewPick | null>(null)
   const [updating, setUpdating] = useState(false)
   const [recovering, setRecovering] = useState<'restore' | 'discard' | null>(null)
+  const [fixingCheckKey, setFixingCheckKey] = useState<string | null>(null)
+  const [restoringKey, setRestoringKey] = useState<string | null>(null)
   const [busyLabel, setBusyLabel] = useState<string | null>(null)
   const busyStack = useRef<Array<{ id: number; label: string }>>([])
   const busySeq = useRef(0)
@@ -82,7 +84,7 @@ export default function App() {
   }, [toast])
   const [toolbarHost, setToolbarHost] = useState<HTMLDivElement | null>(null)
   const [treeHost, setTreeHost] = useState<HTMLDivElement | null>(null)
-  const seen = useRef({ slug: '', rev: -1, built: -1, activity: -1 })
+  const seen = useRef({ slug: '', rev: -1, built: -1, activity: -1, hash: '' })
 
   const syncBusy = useCallback(() => {
     setBusyLabel(busyStack.current.at(-1)?.label ?? null)
@@ -121,7 +123,7 @@ export default function App() {
     if (!fs.open) {
       setTree(null); setPart(null); setProject(null)
       setDesigns(await api.projects())
-      seen.current = { slug: '', rev: -1, built: -1, activity: -1 }
+      seen.current = { slug: '', rev: -1, built: -1, activity: -1, hash: '' }
       return
     }
     const [p, c, f, pr, sl, t, pt, ch, a, act] = await Promise.all([api.project(), api.catalog(), api.fonts(), api.printers(),
@@ -129,7 +131,7 @@ export default function App() {
     setProject(p); setCatalog(c); setFonts(f); setPrinters(pr); setSlicers(sl); setTree(t); setPart(pt); setChecks(ch); setAi(a); setActivity(act)
     api.concepts().then(setConcepts).catch(() => {})
     api.images().then(setImages).catch(() => {})
-    seen.current = { slug: p.slug, rev: t.rev, built: t.built_rev, activity: act.length }
+    seen.current = { slug: p.slug, rev: t.rev, built: t.built_rev, activity: act.length, hash: a.design_hash ?? '' }
   }, [])
 
   useEffect(() => { run(loadAll) }, [run, loadAll])
@@ -150,26 +152,26 @@ export default function App() {
         retry = setTimeout(connect, 2000)
       }
       es.onmessage = (ev) => {
-        const s = JSON.parse(ev.data) as { slug: string | null; rev: number; built_rev: number; building?: boolean; activity: number }
+        const s = JSON.parse(ev.data) as { slug: string | null; rev: number; built_rev: number; building?: boolean; activity: number; design_hash?: string }
         const k = seen.current
         if ((k.slug || s.slug) && (s.slug ?? '') !== k.slug) { run(loadAll); return }
         if (!s.slug) return
-        if (s.rev !== k.rev || s.built_rev !== k.built) {
+        const hashChanged = Boolean(s.design_hash && s.design_hash !== k.hash)
+        if (s.rev !== k.rev || s.built_rev !== k.built || hashChanged) {
           api.tree().then(setTree).catch(() => {})
           api.file().then(setFile).catch(() => {})
+          api.aiStatus().then(setAi).catch(() => {})
         }
-        if (s.built_rev !== k.built || s.building === false) {
-          if (s.built_rev !== k.built) {
-            api.part().then(setPart).catch(() => {})
-            api.checks().then(setChecks).catch(() => {})
-          }
+        if (s.built_rev !== k.built || hashChanged) {
+          api.part().then(setPart).catch(() => {})
+          api.checks().then(setChecks).catch(() => {})
         }
         if (s.activity !== k.activity) {
           api.activity().then(setActivity).catch(() => {})
           api.concepts().then(setConcepts).catch(() => {}) // a concept proposed or answered is logged as activity
           api.images().then(setImages).catch(() => {})
         }
-        seen.current = { slug: s.slug ?? '', rev: s.rev, built: s.built_rev, activity: s.activity }
+        seen.current = { slug: s.slug ?? '', rev: s.rev, built: s.built_rev, activity: s.activity, hash: s.design_hash ?? k.hash }
       }
     }
     connect()
@@ -181,6 +183,7 @@ export default function App() {
   useEffect(() => {
     const running = !!ai?.chat.running
     if (wasChatRunning.current && !running) {
+      setFixingCheckKey(null)
       api.tree().then(setTree).catch(() => {})
       api.part().then(setPart).catch(() => {})
       api.checks().then(setChecks).catch(() => {})
@@ -318,6 +321,7 @@ export default function App() {
     setSelected(null); setDialog(null); setMode('part'); setSketchId(null); setPicking(null)
     setConcepts([]); setConceptOpen(null); setConceptHidden(null)
     setImages([]); setPhotoOpen(null); setActivity([]); setChecks(null); setAi(null)
+    setFixingCheckKey(null); setRestoringKey(null)
     await run(loadAll)
   }
   const openSlug = async (slug: string) => {
@@ -411,8 +415,88 @@ export default function App() {
     else await doSave(name)
   }
 
-  const undo = () => run(api.undo, 'Undoing…').then(changed)
-  const redo = () => run(api.redo, 'Redoing…').then(changed)
+  const refreshAfterModelChange = useCallback((nextTree?: Tree) => {
+    if (nextTree) setTree(nextTree)
+    else api.tree().then(setTree).catch(() => {})
+    api.part().then(setPart).catch(() => {})
+    api.checks().then(setChecks).catch(() => {})
+    api.file().then(setFile).catch(() => {})
+    api.aiStatus().then(setAi).catch(() => {})
+    api.activity().then(setActivity).catch(() => {})
+  }, [])
+
+  const buildFixCheckPrompt = (f: Finding): string => {
+    const statusLabel = f.status === 'fail' ? 'failed' : 'warning'
+    const hasSculpts = (tree?.sculpts?.length ?? 0) > 0
+    if (hasSculpts || creationMode === 'character') {
+      const sculptIds = tree?.sculpts?.map((s) => s.id).join(', ') || 'M1'
+      if (f.code === 'overhang') {
+        return `Fix print check "${f.title}" (${statusLabel}): ${f.detail}. Inspect the current 3D model (${sculptIds}) with render_preview(view="sheet") and inspect_sculpt_anatomy, reduce or eliminate the steep >45° overhangs (adjust orientation/prep with update_mesh_prep or refine/tuck the overhanging areas with build_blender_character while keeping the character's design intact), then verify with render_preview(view="sheet") and run_checks.`
+      }
+      if (f.code === 'bed_contact') {
+        return `Fix print check "${f.title}" (${statusLabel}): ${f.detail}. Inspect the current 3D model (${sculptIds}) with render_preview(view="sheet"), seat every part/segment flat on the Z=0 build plate with solid first-layer contact (e.g. increase flatten_bottom_mm or add a flat base via update_mesh_prep, or re-seat floating segments at Z=0 in build_blender_character), then verify with render_preview(view="sheet") and run_checks so bed_contact is ok.`
+      }
+      if (f.code === 'manifold') {
+        return `Fix print check "${f.title}" (${statusLabel}): ${f.detail}. Repair the mesh (${sculptIds}) so it is a closed, watertight solid with zero non-manifold edges, then verify with render_preview(view="sheet") and run_checks.`
+      }
+      if (f.code === 'bed') {
+        return `Fix print check "${f.title}" (${statusLabel}): ${f.detail}. Scale or re-orient ${sculptIds} via update_mesh_prep so it fits comfortably on the printer bed, then verify with run_checks.`
+      }
+      return `Fix print check "${f.title}" (${statusLabel}): ${f.detail}. Inspect the current 3D model (${sculptIds}) with get_model and render_preview(view="sheet"), correct this print check issue, and verify with run_checks.`
+    }
+    const refsNote = f.refs?.length ? ` Affected: ${f.refs.join(', ')}.` : ''
+    return `Fix print check "${f.title}" (${statusLabel}): ${f.detail}.${refsNote} Inspect the model with get_model, render_preview(view="sheet"), and run_checks, fix the issue cleanly with apply_changes without breaking existing features, and re-run run_checks to confirm it passes.`
+  }
+
+  const sendFixPrompt = (prompt: string, key: string) => {
+    if (rightPanel.collapsed) rightPanel.setCollapsed(false)
+    setFixingCheckKey(key)
+    run(async () => {
+      if (ai?.mode !== 'api') await api.settings({ ai_mode: 'api' })
+      await api.chat(prompt)
+      const st = await api.aiStatus()
+      setAi(st)
+      return true
+    }).then((ok) => {
+      if (!ok) setFixingCheckKey(null)
+    })
+  }
+
+  const fixCheck = (f: Finding) => {
+    sendFixPrompt(buildFixCheckPrompt(f), `${f.code}:${f.title}`)
+  }
+
+  const fixPlateProblem = (problem: string) => {
+    const prompt = `Fix print plate layout problem: ${problem}. Inspect the layout with print_layout and get_model, adjust the plate arrangement or part dimensions/orientation so every plate is ready to slice with zero problems, and verify with print_layout and run_checks.`
+    sendFixPrompt(prompt, `plate:${problem}`)
+  }
+
+  const restoreCheckpoint = (cpId: string, target: 'before' | 'after', label: string) => {
+    const key = `${cpId}:${target}`
+    setRestoringKey(key)
+    const verb = target === 'before' ? `Rolling back “${label}”…` : `Restoring “${label}”…`
+    run(() => api.restoreCheckpoint(cpId, target), verb)
+      .then((r) => {
+        if (r) {
+          refreshAfterModelChange(r.tree)
+          say(target === 'before' ? `Rolled back: ${label}` : `Restored: ${label}`)
+        }
+      })
+      .finally(() => setRestoringKey(null))
+  }
+
+  const undo = () => run(api.undo, 'Undoing…').then((r) => {
+    if (r) {
+      refreshAfterModelChange(r.tree)
+      say(`Undid: ${r.undone}`)
+    }
+  })
+  const redo = () => run(api.redo, 'Redoing…').then((r) => {
+    if (r) {
+      refreshAfterModelChange(r.tree)
+      say(`Redid: ${r.redone}`)
+    }
+  })
 
   const update = useCallback(() => {
     setUpdating(true)
@@ -726,7 +810,8 @@ export default function App() {
               onToggleRef={(id, visible) => onOps([{ op: 'set_reference', id, visible }], `${visible ? 'Show' : 'Hide'} ${id}`)}
               onRollback={(i) => { run(() => api.rollback(i), 'Rebuilding to feature…').then(changed) }} />}
             {mode === 'sketch' && <div ref={setTreeHost} />}
-            {mode === 'plates' && <PlatesPane tree={tree} plate={plateNo} onPlate={setPlateNo} slicers={slicers} slicer={activeSlicer} onError={setError} />}
+            {mode === 'plates' && <PlatesPane tree={tree} plate={plateNo} onPlate={setPlateNo} slicers={slicers} slicer={activeSlicer} onError={setError}
+              onFixProblem={fixPlateProblem} aiBusy={Boolean(ai?.chat.running || fixingCheckKey)} />}
             {mode === 'export' && <ExportPane tree={tree} checks={checks} printers={printers} printer={activePrinter}
               onPrinter={onPrinter} slicers={slicers} slicer={activeSlicer} onSlicer={onSlicer}
               onAddPrinter={async (p) => {
@@ -735,7 +820,8 @@ export default function App() {
                 await api.settings({ printer: created.id })
                 await Promise.all([api.printers().then(setPrinters), api.project().then(setProject), api.checks().then(setChecks), api.tree().then(setTree)])
               }}
-              onOps={onOps} preview={preview} onPreview={setPreview} onError={setError} />}
+              onOps={onOps} preview={preview} onPreview={setPreview} onError={setError}
+              onFixCheck={fixCheck} aiBusy={Boolean(ai?.chat.running || fixingCheckKey)} fixingCheckKey={fixingCheckKey} />}
             {mode === 'part' && (
               <div className="legend">
                 <span><Icon name="bolt" size={12} color="var(--stale)" fill="var(--stale)" /> needs update</span>
@@ -907,15 +993,39 @@ export default function App() {
           }}
           onSend={(t) => { run(() => api.chat(t)).then(() => api.aiStatus().then(setAi)) }}
           onCancel={() => { run(api.chatCancel) }} onReset={() => { run(api.chatReset).then(() => api.aiStatus().then(setAi)) }}
-          onRevert={() => { run(api.revertAi, 'Reverting last AI change…').then((r) => { if (r) { setTree(r.tree); api.part().then(setPart).catch(() => {}) } }) }} />
+          onRevert={() => {
+            run(api.revertAi, 'Reverting last AI change…').then((r) => {
+              if (r) {
+                refreshAfterModelChange(r.tree)
+                say(`Reverted ${r.reverted}`)
+              }
+            })
+          }}
+          onRestoreCheckpoint={restoreCheckpoint}
+          restoringKey={restoringKey} />
       </main>
 
       <footer className="foot" aria-label="Print checks">
         <span className="lbl">Print checks</span>
         {(checks?.part ?? []).filter((f) => f.code !== 'rules').slice(0, 5).map((f, i) => (
-          <span key={i} className={`ck ${f.status}`} title={f.detail}>
-            <Icon name={f.status === 'ok' ? 'ok' : f.status === 'warn' ? 'warn' : 'fail'} size={12} width={2.4} />{f.title}
-          </span>
+          f.status !== 'ok' ? (
+            <button
+              key={i}
+              type="button"
+              className={`ck ck-btn ${f.status}`}
+              title={`${f.detail} — click to open Print Checks & Fix It`}
+              onClick={() => {
+                setMode('export')
+                if (leftPanel.collapsed) leftPanel.setCollapsed(false)
+              }}
+            >
+              <Icon name={f.status === 'warn' ? 'warn' : 'fail'} size={12} width={2.4} />{f.title}
+            </button>
+          ) : (
+            <span key={i} className={`ck ${f.status}`} title={f.detail}>
+              <Icon name="ok" size={12} width={2.4} />{f.title}
+            </span>
+          )
         ))}
         {checks?.stale && <span className="nm">(last update)</span>}
         <span className="spacer" />

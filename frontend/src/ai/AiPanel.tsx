@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react'
 import DOMPurify from 'dompurify'
 import { marked } from 'marked'
-import { api, type Activity, type AiStatus, type Concept, type CreationMode, type ImageInfo, type MlStatus } from '../api'
+import { api, type Activity, type AiStatus, type CheckpointSummary, type Concept, type CreationMode, type ImageInfo, type MlStatus } from '../api'
 import { Icon } from '../ui/icons'
 import { CopyButton, copyTextToClipboard } from '../ui/CopyButton'
 import { Spinner } from '../ui/Spinner'
@@ -37,6 +37,8 @@ interface Props {
   onCancel: () => void
   onReset: () => void
   onRevert: () => void
+  onRestoreCheckpoint?: (cpId: string, target: 'before' | 'after', label: string) => void
+  restoringKey?: string | null
 }
 
 const time = (t: number) => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
@@ -81,7 +83,100 @@ const TOOL_LABELS: Record<string, string> = {
   fetch_url: 'reading webpage',
 }
 
-export function AiPanel({ status, activity, images, mlStatus, creationMode = 'engineer', directBuild = false, context, concept, conceptOpen, onAnswerConcept, onBuildConcept, layout, zIndex, onFocusPanel, onOpenConcept, onOpenPhoto, onUploadImage, onDeleteImage, onSetupMl, onRefreshModels, onSettings, onSend, onCancel, onReset, onRevert }: Props) {
+function StageRollbackBar({
+  cp,
+  designHash,
+  activeSeq,
+  disabled,
+  restoringKey,
+  onRestore,
+  compact = false,
+}: {
+  cp: CheckpointSummary
+  designHash?: string
+  activeSeq?: number | null
+  disabled: boolean
+  restoringKey?: string | null
+  onRestore?: (cpId: string, target: 'before' | 'after', label: string) => void
+  compact?: boolean
+}) {
+  if (!onRestore) return null
+  const isCurrent = Boolean(designHash && designHash === cp.after_hash)
+  const isJustUndone = Boolean(!isCurrent && designHash && designHash === cp.before_hash)
+  const isRolledBack = Boolean(!isCurrent && (isJustUndone || (activeSeq != null && cp.last_seq > activeSeq)))
+  const changeList = cp.changes && cp.changes.length > 1
+    ? cp.changes.map((c) => c.label).join(' → ')
+    : cp.label
+  const undoKey = `${cp.undo_id}:before`
+  const restoreKey = `${cp.restore_id}:after`
+  const busyUndo = restoringKey === undoKey
+  const busyRestore = restoringKey === restoreKey
+  const anyBusy = Boolean(disabled || restoringKey)
+
+  return (
+    <div className={`stage-bar${compact ? ' compact' : ''}${isRolledBack ? ' undone' : ''}`}>
+      <span className={`stage-dot${isCurrent ? ' current' : isRolledBack ? ' undone' : ' applied'}`} aria-hidden="true" />
+      <span className="stage-label" title={changeList}>
+        {isRolledBack ? (isJustUndone ? 'Undone' : 'Rolled back') : 'Altered'}: {cp.label}
+      </span>
+      <span className="spacer" />
+      <div className="stage-actions">
+        {isCurrent ? (
+          <button
+            type="button"
+            className="btn sm stage-btn undo"
+            disabled={anyBusy}
+            aria-label={`Undo ${cp.label}`}
+            title="Undo this change and restore the model to just before it"
+            onClick={() => onRestore(cp.undo_id, 'before', cp.label)}
+          >
+            {busyUndo ? <Spinner size={11} decorative /> : <Icon name="undo" size={11} width={2.1} />}
+            <span>{busyUndo ? 'Undoing…' : 'Undo'}</span>
+          </button>
+        ) : isRolledBack ? (
+          <button
+            type="button"
+            className="btn sm stage-btn restore"
+            disabled={anyBusy}
+            aria-label={`Restore ${cp.label}`}
+            title="Re-apply the model changes from this stage"
+            onClick={() => onRestore(cp.restore_id, 'after', cp.label)}
+          >
+            {busyRestore ? <Spinner size={11} decorative /> : <Icon name="redo" size={11} width={2.1} />}
+            <span>{busyRestore ? 'Restoring…' : 'Restore'}</span>
+          </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="btn sm stage-btn rollback"
+              disabled={anyBusy}
+              aria-label={`Roll back here: ${cp.label}`}
+              title="Roll back the model to the end of this stage (discarding later changes)"
+              onClick={() => onRestore(cp.restore_id, 'after', cp.label)}
+            >
+              {busyRestore ? <Spinner size={11} decorative /> : <Icon name="undo" size={11} width={2.1} />}
+              <span>{busyRestore ? 'Rolling back…' : 'Roll back here'}</span>
+            </button>
+            <button
+              type="button"
+              className="btn sm stage-btn undo"
+              disabled={anyBusy}
+              aria-label={`Undo ${cp.label}`}
+              title="Undo this stage and all later changes (restore model to just before this stage)"
+              onClick={() => onRestore(cp.undo_id, 'before', cp.label)}
+            >
+              {busyUndo ? <Spinner size={11} decorative /> : null}
+              <span>{busyUndo ? 'Undoing…' : 'Undo'}</span>
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  )
+}
+
+export function AiPanel({ status, activity, images, mlStatus, creationMode = 'engineer', directBuild = false, context, concept, conceptOpen, onAnswerConcept, onBuildConcept, layout, zIndex, onFocusPanel, onOpenConcept, onOpenPhoto, onUploadImage, onDeleteImage, onSetupMl, onRefreshModels, onSettings, onSend, onCancel, onReset, onRevert, onRestoreCheckpoint, restoringKey }: Props) {
   const mode = status?.mode ?? 'mcp'
   const pendingConcept = concept?.status === 'pending' && mode !== 'mcp' && Boolean(onAnswerConcept) ? concept : null
   const [text, setText] = useState('')
@@ -455,8 +550,21 @@ export function AiPanel({ status, activity, images, mlStatus, creationMode = 'en
               </details>
               {ai.map((a, i) => (
                 <div key={i} className={`entry ${a.ok ? 'tool' : 'error'}`}>
-                  <span className="who">{a.actor}</span><span className="when">{time(a.at)}</span>
-                  <div>{a.text}</div>
+                  <div>
+                    <span className="who">{a.actor}</span><span className="when">{time(a.at)}</span>
+                    <div>{a.text}</div>
+                  </div>
+                  {a.checkpoint && (
+                    <StageRollbackBar
+                      cp={a.checkpoint}
+                      designHash={status?.design_hash}
+                      activeSeq={status?.active_checkpoint_seq}
+                      disabled={false}
+                      restoringKey={restoringKey}
+                      onRestore={onRestoreCheckpoint}
+                      compact
+                    />
+                  )}
                 </div>
               ))}
               <div ref={end} />
@@ -486,22 +594,59 @@ export function AiPanel({ status, activity, images, mlStatus, creationMode = 'en
               </div>
             )}
             {(chat?.log ?? []).filter((e) => rawTools || e.role !== 'tool' || !e.ok).map((e, i) => (
-              <div key={i} className={`entry ${e.role}${e.ok ? '' : ' error'}${e.role === 'user' || e.role === 'assistant' ? ' copyable' : ''}`}>
-                {e.role === 'tool'
-                  ? <><span className="who">{e.tool}</span><div className="toolout">{e.text}</div></>
-                  : e.role === 'assistant'
-                    ? (
-                      <>
-                        <div className="md" dangerouslySetInnerHTML={{ __html: renderMarkdown(e.text) }} />
-                        <CopyButton text={e.text} label="Copy assistant message" />
-                      </>
-                    )
-                    : (
-                      <>
-                        <div className="user-text">{e.text}</div>
-                        <CopyButton text={e.text} label="Copy your message" />
-                      </>
+              <div key={i} className={`entry ${e.role}${e.ok ? '' : ' error'}${e.role === 'user' || e.role === 'assistant' ? ' copyable' : ''}${e.checkpoint ? ' has-stage' : ''}`}>
+                {e.role === 'tool' ? (
+                  <>
+                    <div><span className="who">{e.tool}</span><div className="toolout">{e.text}</div></div>
+                    {e.checkpoint && (
+                      <StageRollbackBar
+                        cp={e.checkpoint}
+                        designHash={status?.design_hash}
+                        activeSeq={status?.active_checkpoint_seq}
+                        disabled={Boolean(chat?.running)}
+                        restoringKey={restoringKey}
+                        onRestore={onRestoreCheckpoint}
+                        compact
+                      />
                     )}
+                  </>
+                ) : e.role === 'assistant' ? (
+                  <>
+                    <div className="entry-main">
+                      <div className="md" dangerouslySetInnerHTML={{ __html: renderMarkdown(e.text) }} />
+                      <CopyButton text={e.text} label="Copy assistant message" />
+                    </div>
+                    {e.checkpoint && (
+                      <StageRollbackBar
+                        cp={e.checkpoint}
+                        designHash={status?.design_hash}
+                        activeSeq={status?.active_checkpoint_seq}
+                        disabled={Boolean(chat?.running)}
+                        restoringKey={restoringKey}
+                        onRestore={onRestoreCheckpoint}
+                      />
+                    )}
+                  </>
+                ) : e.role === 'user' ? (
+                  <div className="entry-main">
+                    <div className="user-text">{e.text}</div>
+                    <CopyButton text={e.text} label="Copy your message" />
+                  </div>
+                ) : (
+                  <>
+                    <div className="user-text">{e.text}</div>
+                    {e.checkpoint && (
+                      <StageRollbackBar
+                        cp={e.checkpoint}
+                        designHash={status?.design_hash}
+                        activeSeq={status?.active_checkpoint_seq}
+                        disabled={Boolean(chat?.running)}
+                        restoringKey={restoringKey}
+                        onRestore={onRestoreCheckpoint}
+                      />
+                    )}
+                  </>
+                )}
               </div>
             ))}
             {concept && (

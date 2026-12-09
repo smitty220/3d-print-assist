@@ -641,3 +641,153 @@ def test_list_agy_and_anthropic_models_and_startup_refresh(monkeypatch):
     assert "claude-opus-6-0" in [m["id"] for m in all_m["anthropic"]]
     st = ai_client.models_refresh_state()
     assert st["refreshing"] is False and st["refreshed_at"] is not None
+
+
+def test_checkpoints_per_stage_chat_and_rollback_persistence(tmp_path, monkeypatch):
+    """Per-stage alteration checkpoints attach to chat stages, survive reload, and roll back cleanly."""
+    from fastapi.testclient import TestClient
+    from print_assist import app as app_mod
+    from print_assist.build.workspace import Workspace
+    from print_assist.project import Projects
+
+    monkeypatch.setenv("PRINT_ASSIST_DATA", str(tmp_path))
+    app_mod._projects = None
+    app_mod._ws = None
+    app_mod._closed = False
+    app_mod._chats.clear()
+
+    client = TestClient(app_mod.app)
+    r_new = client.post("/api/projects", json={"name": "Rollback Demo"})
+    assert r_new.status_code == 200
+    slug = r_new.json()["slug"]
+
+    # Fake Claude client executing 3 turns:
+    # Turn 1: alters model (adds parameter w = 40)
+    # Turn 2: read-only (no model alteration -> must NOT attach a checkpoint)
+    # Turn 3: alters model (updates parameter w = 75)
+    turns = iter([
+        [
+            NS(
+                content=[
+                    NS(type="tool_use", id="tu1", name="apply_changes", input={
+                        "ops": [{"op": "set_parameter", "name": "w", "expr": "40"}],
+                        "message": "Set width 40 mm",
+                    }),
+                ],
+                stop_reason="tool_use",
+                usage=NS(input_tokens=10, output_tokens=5, cache_read_input_tokens=0),
+            ),
+            NS(
+                content=[NS(type="text", text="Set width to 40 mm.")],
+                stop_reason="end_turn",
+                usage=NS(input_tokens=10, output_tokens=5, cache_read_input_tokens=0),
+            ),
+        ],
+        [
+            NS(
+                content=[NS(type="text", text="Width is currently 40 mm — no edits made.")],
+                stop_reason="end_turn",
+                usage=NS(input_tokens=10, output_tokens=5, cache_read_input_tokens=0),
+            ),
+        ],
+        [
+            NS(
+                content=[
+                    NS(type="tool_use", id="tu2", name="apply_changes", input={
+                        "ops": [{"op": "set_parameter", "name": "w", "expr": "75"}],
+                        "message": "Set width 75 mm",
+                    }),
+                ],
+                stop_reason="tool_use",
+                usage=NS(input_tokens=10, output_tokens=5, cache_read_input_tokens=0),
+            ),
+            NS(
+                content=[NS(type="text", text="Updated width to 75 mm.")],
+                stop_reason="end_turn",
+                usage=NS(input_tokens=10, output_tokens=5, cache_read_input_tokens=0),
+            ),
+        ],
+    ])
+    recorded_prompts: list[str] = []
+
+    class FakeClaude:
+        def __init__(self):
+            self._queue: list = []
+
+        def create(self, **kw):
+            msgs = kw.get("messages") or []
+            if msgs and isinstance(msgs[-1].get("content"), str):
+                recorded_prompts.append(msgs[-1]["content"])
+            if not self._queue:
+                self._queue = list(next(turns))
+            return self._queue.pop(0)
+
+    fake = FakeClaude()
+    ch = app_mod.chat()
+    ch.send("Make width 40mm", fake, model="claude-test", wait=True)
+    ch.send("What is the width?", fake, model="claude-test", wait=True)
+    ch.send("Change width to 75mm", fake, model="claude-test", wait=True)
+
+    assistants = [e for e in ch.log if e.role == "assistant"]
+    assert len(assistants) == 3
+    assert assistants[0].checkpoint is not None
+    assert assistants[0].checkpoint["label"] == "Set width 40 mm"
+    assert assistants[1].checkpoint is None  # read-only turn must NOT have rollback bar
+    assert assistants[2].checkpoint is not None
+    assert assistants[2].checkpoint["label"] == "Set width 75 mm"
+
+    cp1 = assistants[0].checkpoint
+    cp2 = assistants[2].checkpoint
+    st = client.get("/api/ai/status").json()
+    assert st["design_hash"] == cp2["after_hash"]
+    assert st["active_checkpoint_seq"] == cp2["last_seq"]
+
+    # Roll back stage 3 ("before" cp2) -> should restore width to 40 mm!
+    r_rb = client.post(f"/api/checkpoints/{cp2['undo_id']}/restore", json={"target": "before"})
+    assert r_rb.status_code == 200
+    body = r_rb.json()
+    assert body["design_hash"] == cp1["after_hash"] == cp2["before_hash"]
+    params = {p["name"]: p["expr"] for p in body["tree"]["params"]}
+    assert params["w"] == "40"
+
+    # Verify standard Undo reverses the rollback itself back to 75!
+    r_undo = client.post("/api/undo")
+    assert r_undo.status_code == 200
+    params_after_undo = {p["name"]: p["expr"] for p in r_undo.json()["tree"]["params"]}
+    assert params_after_undo["w"] == "75"
+
+    # Roll back to end of stage 1 via target="after" on cp1 -> restores 40 mm!
+    r_rb1 = client.post(f"/api/checkpoints/{cp1['restore_id']}/restore", json={"target": "after"})
+    assert r_rb1.status_code == 200
+    assert r_rb1.json()["design_hash"] == cp1["after_hash"]
+
+    # Next AI prompt receives the rollback context note while keeping user chat bubble clean
+    turns_extra = [[
+        NS(content=[NS(type="text", text="Acknowledged.")], stop_reason="end_turn",
+           usage=NS(input_tokens=5, output_tokens=5, cache_read_input_tokens=0)),
+    ]]
+    turns = iter(turns_extra)
+    ch.send("Try 50mm instead", fake, model="claude-test", wait=True)
+    assert ch.log[-2].role == "user" and ch.log[-2].text == "Try 50mm instead"
+    assert "rolled back" in recorded_prompts[-1].lower() or "restored" in recorded_prompts[-1].lower()
+
+    # Checkpoints and chat log persist across workspace reload (app restart)
+    reloaded = Workspace(Projects(tmp_path).open(slug))
+    assert reloaded.latest_checkpoint_seq() == cp2["last_seq"]
+    restored_zero = reloaded.restore_checkpoint(cp1["undo_id"], target="before")
+    assert restored_zero["tree"]["params"] == []
+
+    # Sculpt replacement filenames never collide even after rev resets to 0 on reload
+    import trimesh
+    box_bytes = trimesh.creation.box(extents=(20, 20, 20)).export(file_type="glb")
+    sm1 = reloaded.add_sculpt("claude", "Cube A", box_bytes, ext=".glb")
+    sm2 = reloaded.add_sculpt("claude", "Cube B", box_bytes, ext=".glb", replace_id=sm1.id)
+    assert sm2.source_file != sm1.source_file
+    reloaded.save("Save sculpts")
+    reloaded2 = Workspace(Projects(tmp_path).open(slug))
+    assert reloaded2.rev == 0
+    sm3 = reloaded2.add_sculpt("claude", "Cube C", box_bytes, ext=".glb", replace_id=sm1.id)
+    assert sm3.source_file not in (sm1.source_file, sm2.source_file)
+    assert (reloaded2.sculpts_dir / sm1.source_file).is_file()
+    assert (reloaded2.sculpts_dir / sm2.source_file).is_file()
+    assert (reloaded2.sculpts_dir / sm3.source_file).is_file()
