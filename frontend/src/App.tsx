@@ -431,7 +431,7 @@ export default function App() {
     if (hasSculpts || creationMode === 'character') {
       const sculptIds = tree?.sculpts?.map((s) => s.id).join(', ') || 'M1'
       if (f.code === 'overhang') {
-        return `Fix print check "${f.title}" (${statusLabel}): ${f.detail}. Inspect the current 3D model (${sculptIds}) with render_preview(view="sheet") and inspect_sculpt_anatomy, reduce or eliminate the steep >45° overhangs (adjust orientation/prep with update_mesh_prep or refine/tuck the overhanging areas with build_blender_character while keeping the character's design intact), then verify with render_preview(view="sheet") and run_checks.`
+        return `Fix print check "${f.title}" (${statusLabel}): ${f.detail}. Inspect the current 3D model (${sculptIds}) with render_preview(view="sheet") and inspect_sculpt_anatomy, run print-ready spike/surface cleanup via update_mesh_prep(id="${tree?.sculpts?.[0]?.id || 'M1'}", print_cleanup="strong") and reduce or eliminate steep >45° overhangs (adjust orientation/base with update_mesh_prep, or revise into a compact tucked vinyl-toy pose if limbs/props overhang heavily), then verify with render_preview(view="sheet") and run_checks.`
       }
       if (f.code === 'bed_contact') {
         return `Fix print check "${f.title}" (${statusLabel}): ${f.detail}. Inspect the current 3D model (${sculptIds}) with render_preview(view="sheet"), seat every part/segment flat on the Z=0 build plate with solid first-layer contact (e.g. increase flatten_bottom_mm or add a flat base via update_mesh_prep, or re-seat floating segments at Z=0 in build_blender_character), then verify with render_preview(view="sheet") and run_checks so bed_contact is ok.`

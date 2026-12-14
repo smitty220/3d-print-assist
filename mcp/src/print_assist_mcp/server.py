@@ -346,6 +346,7 @@ def sculpt_character(
     multicolor: bool = False,
     max_colors: int = 0,
     color_mode: str = "auto",
+    print_cleanup: str = "auto",
 ) -> str:
     """PREFERRED Character Mode 3D Sculptor + Real 3D Texture Painter (`Hunyuan3D-Paint`) + Flexi-Factory Engine:
     molds an authentic Pixar/organic watertight 3D mesh directly from an approved Character Design File (`concept_id`,
@@ -391,6 +392,7 @@ def sculpt_character(
             "multicolor": multicolor,
             "max_colors": max_colors,
             "color_mode": color_mode,
+            "print_cleanup": print_cleanup,
             "wait_s": 40,
         },
         headers=ACTOR,
@@ -539,9 +541,12 @@ def update_mesh_prep(
     rotate_z: float | None = None,
     max_colors: int | None = None,
     color_mode: str | None = None,
+    print_cleanup: str | None = None,
 ) -> str:
     """Instantly adjust hybrid CAD print-engineering & finishing on an existing Character Mode sculpt (`id`, e.g. "M1")
     in < 1s without re-running the 3D AI sculptor:
+    - Print-Ready Surface Cleanup (`print_cleanup`): `"auto"` (default OpenVDB spike/fuzz removal + smoothing),
+      `"strong"` (heavier smoothing & thicker minimum feature size for fuzzy/spiky sculpts), `"gentle"`, or `"off"`.
     - Fin-Safe Print-in-Place Flexi Articulation: set `flexi_segments` (auto-solves fin-free cut zones so pectoral fins,
       dorsal fins, limbs, and tail fins are never cut in half, with tail-safe bed seating) or pass `flexi_cuts_pct`
       (e.g. `[35.5, 60.1, 74.9]`, pass `[]` to use auto fin-safe solver) for explicit cut positions along the spine.
@@ -574,6 +579,7 @@ def update_mesh_prep(
         "rotate_z": rotate_z,
         "max_colors": max_colors,
         "color_mode": color_mode,
+        "print_cleanup": print_cleanup,
     }.items() if v is not None}
     return _text(_call("POST", f"/api/sculpts/{id}/prep", json=body, headers=ACTOR))
 

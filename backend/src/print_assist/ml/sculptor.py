@@ -60,10 +60,22 @@ if device == "mps" and len(views_in) > 1:
     best_k = "left" if "left" in views_in else ("front" if "front" in views_in else next(iter(views_in)))
     views_in = {"front": views_in[best_k]}
 
+from PIL import Image, ImageFilter
+
 prepared = {}
 for k, vpath in views_in.items():
     im = Image.open(vpath).convert("RGBA")
     im = rembg(im)
+    # Strip isolated 1-2 px fuzzy hair/fur fringe halos from alpha so Marching Cubes never turns wisps into needles
+    try:
+        alpha = im.split()[3]
+        solid = alpha.point(lambda a: 255 if a >= 150 else 0)
+        opened = solid.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MaxFilter(3))
+        # Preserve interior details while cleaning wispy outer fringe pixels
+        cleaned_a = Image.composite(alpha, opened, opened)
+        im.putalpha(cleaned_a)
+    except Exception:
+        pass
     prepared[k] = im
 del rembg
 import gc
@@ -101,17 +113,35 @@ import numpy as np
 import trimesh
 # Convert standard glTF Y-up output from Hunyuan3D into Z-up 3D-printing orientation (+90° about X)
 mesh.apply_transform(trimesh.transformations.rotation_matrix(np.pi / 2.0, [1.0, 0.0, 0.0]))
-# Quadric decimation to ~40k faces keeps full organic detail while making viewport & flexi CSG instant
+# Drop disconnected micro-fragments (floating fur/ribbon confetti crumbs from neural SDF marching cubes)
 try:
-    max_faces = int(cfg.get("max_faces", 40000))
-    if len(mesh.faces) > max_faces:
-        import pymeshlab
-        ms = pymeshlab.MeshSet()
-        ms.add_mesh(pymeshlab.Mesh(mesh.vertices, mesh.faces))
+    comps = mesh.split(only_watertight=False)
+    if len(comps) > 1:
+        max_f = max(len(c.faces) for c in comps)
+        kept = [c for c in comps if len(c.faces) >= max(80, int(max_f * 0.015))]
+        if not kept:
+            kept = [max(comps, key=lambda c: len(c.faces))]
+        mesh = trimesh.util.concatenate(kept) if len(kept) > 1 else kept[0]
+except Exception:
+    pass
+# Volume-preserving Taubin fairing + quadric decimation keeps crisp detail while erasing marching-cubes roughness
+try:
+    import pymeshlab
+    ms = pymeshlab.MeshSet()
+    ms.add_mesh(pymeshlab.Mesh(mesh.vertices, mesh.faces))
+    try:
+        ms.apply_filter("meshing_remove_duplicate_vertices")
+        ms.apply_filter("meshing_remove_duplicate_faces")
+        ms.apply_filter("meshing_remove_unreferenced_vertices")
+        ms.apply_filter("apply_coord_taubin_smoothing", lambda_=0.45, mu=-0.47, stepsmoothnum=4)
+    except Exception:
+        pass
+    max_faces = int(cfg.get("max_faces", 65000))
+    if ms.current_mesh().face_number() > max_faces:
         ms.apply_filter("meshing_decimation_quadric_edge_collapse", targetfacenum=max_faces, preserveboundary=True)
-        cm = ms.current_mesh()
-        if cm.face_number() > 100:
-            mesh = trimesh.Trimesh(vertices=cm.vertex_matrix(), faces=cm.face_matrix(), process=False)
+    cm = ms.current_mesh()
+    if cm.face_number() > 100:
+        mesh = trimesh.Trimesh(vertices=cm.vertex_matrix(), faces=cm.face_matrix(), process=False)
 except Exception:
     pass
 emit("Finishing for 3D printing", 94, "Saving 3D mesh…")
@@ -202,7 +232,7 @@ def _split_turnaround(image_path: Path, out_dir: Path, views: list[str]) -> dict
 def sculpt_mesh_from_image(
     image_path: Path,
     views: list[str] | None = None,
-    steps: int = 16,
+    steps: int = 0,
     on_progress: Callable[[str], None] | None = None,
     root: Path | None = None,
 ) -> bytes:
@@ -219,6 +249,11 @@ def sculpt_mesh_from_image(
     hw = detect_hardware()
     repo_dir = r / "Hunyuan3D-2"
 
+    # Hardware-adaptive quality defaults: high-tier Apple Silicon (32GB+) & high-VRAM CUDA run sharper 256³ SDF & 28 steps
+    eff_steps = int(steps) if int(steps) > 0 else (28 if hw.tier == "high" else (22 if hw.tier == "balanced" else 16))
+    eff_octree = 256 if hw.tier == "high" else (224 if hw.tier == "balanced" else 176)
+    eff_faces = 70000 if hw.tier == "high" else (50000 if hw.tier == "balanced" else 40000)
+
     with gpu_job("sculpting", "Sculpting 3D model", "Warming up GPU…"):
         with tempfile.TemporaryDirectory(prefix="pa_sculpt_") as td:
             td_path = Path(td)
@@ -234,13 +269,10 @@ def sculpt_mesh_from_image(
                 "accelerator": hw.accelerator,
                 "views": view_files,
                 "out_path": str(out_glb),
-                "steps": max(10, min(int(steps), 50)),
-                "octree_resolution": (
-                    192 if hw.accelerator == "mps"
-                    else (224 if hw.tier == "high" else (192 if hw.tier == "balanced" else 160))
-                ),
-                "num_chunks": 10000 if hw.accelerator == "mps" else 20000,
-                "max_faces": 50000 if hw.tier == "high" else 40000,
+                "steps": max(10, min(eff_steps, 50)),
+                "octree_resolution": eff_octree,
+                "num_chunks": 12000 if hw.accelerator == "mps" else 20000,
+                "max_faces": eff_faces,
             }
             env = os.environ.copy()
             env["HY3DGEN_MODELS"] = str(r / "models" / "sculptor")

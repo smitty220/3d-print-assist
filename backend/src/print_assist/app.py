@@ -1333,6 +1333,7 @@ class CharacterSculptIn(BaseModel):
     multicolor: bool = False
     max_colors: int = 0  # 0 = auto (up to 5 when multicolor + 3D paint, or 2 clean sweeping belly)
     color_mode: Literal["auto", "single", "multicolor"] = "auto"
+    print_cleanup: Literal["auto", "off", "gentle", "strong"] = "auto"
     color: str | None = "#b8c2cc"
     wait_s: float = -1.0
 
@@ -1365,6 +1366,7 @@ class SculptPrepPatch(BaseModel):
     rotate_z: float | None = None
     max_colors: int | None = None
     color_mode: Literal["auto", "single", "multicolor"] | None = None
+    print_cleanup: Literal["auto", "off", "gentle", "strong"] | None = None
     color: str | None = None
     filament: int | None = None
 
@@ -1474,6 +1476,7 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
                     flexi_segments=0,
                     color_mode="auto",
                     max_colors=4,
+                    print_cleanup="off",
                 )
                 flat_res = prepare_print_mesh(flat_p, prep_d, name=body.title)
                 pr_info = analyze_sculpt_printability(flat_res.parts)
@@ -1721,6 +1724,7 @@ def create_character_sculpt(body: CharacterSculptIn, x_actor: str = Header(defau
             )
         ),
         color_mode=eff_color_mode,
+        print_cleanup="off" if has_draft_glb else body.print_cleanup,
     )
 
     def _work() -> dict:
@@ -1888,6 +1892,7 @@ def create_blender_character(body: CharacterBlenderIn, x_actor: str = Header(def
         hollow_wall_mm=body.hollow_wall_mm,
         max_colors=5 if body.color_mode != "single" else 1,
         color_mode=body.color_mode,
+        print_cleanup="off",
     )
     try:
         sm = w.add_sculpt(

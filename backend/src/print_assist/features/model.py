@@ -156,6 +156,7 @@ class SculptPrep(BaseModel):
     rotate_z: float = 0.0
     max_colors: int = Field(default=1, ge=1, le=8)
     color_mode: Literal["auto", "single", "multicolor"] = "auto"
+    print_cleanup: Literal["auto", "off", "gentle", "strong"] = "auto"
 
 
 class SculptMesh(BaseModel):

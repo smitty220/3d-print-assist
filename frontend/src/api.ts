@@ -147,6 +147,8 @@ export interface SculptPrep {
   rotate_y: number
   rotate_z: number
   max_colors: number
+  color_mode?: 'auto' | 'single' | 'multicolor'
+  print_cleanup?: 'auto' | 'off' | 'gentle' | 'strong'
 }
 
 export interface SculptPaintState {

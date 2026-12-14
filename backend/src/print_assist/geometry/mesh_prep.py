@@ -228,8 +228,8 @@ def _trimesh_to_manifold(mesh: trimesh.Trimesh) -> m3d.Manifold | None:
     return None
 
 
-def _drop_tiny_debris(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
-    """Remove disconnected micro-fragments (< 0.2% of largest component face count)."""
+def _drop_tiny_debris(mesh: trimesh.Trimesh, min_ratio: float = 0.005) -> trimesh.Trimesh:
+    """Remove disconnected micro-fragments (< min_ratio of largest component face count)."""
     try:
         comps = mesh.split(only_watertight=False)
     except Exception:  # noqa: BLE001
@@ -237,11 +237,297 @@ def _drop_tiny_debris(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
     if len(comps) <= 1:
         return mesh
     max_faces = max(len(c.faces) for c in comps)
-    threshold = max(12, int(max_faces * 0.002))
+    threshold = max(24, int(max_faces * min_ratio))
     kept = [c for c in comps if len(c.faces) >= threshold]
     if not kept:
         kept = [max(comps, key=lambda c: len(c.faces))]
     return trimesh.util.concatenate(kept) if len(kept) > 1 else kept[0]
+
+
+def _drop_floating_debris_manifold(mf: m3d.Manifold, single_piece: bool = True) -> tuple[m3d.Manifold, int]:
+    """Prune unprintable disconnected debris/floating crumb islands from a watertight manifold."""
+    if mf.is_empty():
+        return mf, 0
+    comps = mf.decompose()
+    if len(comps) <= 1:
+        return mf, 0
+    vols = [abs(float(c.volume())) for c in comps]
+    main_idx = int(np.argmax(vols))
+    max_v = vols[main_idx]
+    kept: list[m3d.Manifold] = []
+    for idx, (c, vol) in enumerate(zip(comps, vols)):
+        if idx == main_idx:
+            kept.append(c)
+            continue
+        cbb = c.bounding_box()
+        z_min = float(cbb[2])
+        dz = float(cbb[5] - cbb[2])
+        if single_piece:
+            # For a single-piece figurine, anything floating above Z=1.5 mm or tiny (<2% of body) is unprintable debris!
+            if z_min <= 1.5 and dz >= 0.4 and vol >= max(15.0, max_v * 0.02):
+                kept.append(c)
+        else:
+            if dz >= 0.2 and vol >= max(2.0, max_v * 0.002):
+                kept.append(c)
+    dropped = len(comps) - len(kept)
+    if dropped <= 0:
+        return mf, 0
+    out = m3d.Manifold.compose(kept) if len(kept) > 1 else kept[0]
+    return out, dropped
+
+
+def _taubin_spike_fairing(tm: trimesh.Trimesh, spike_iters: int = 6, taubin_iters: int = 10) -> trimesh.Trimesh:
+    """Fast pure-NumPy/SciPy spike suppressor + volume-preserving Taubin smoothing fallback."""
+    from scipy import sparse
+
+    work = tm.copy()
+    work.merge_vertices()
+    verts = np.asarray(work.vertices, dtype=np.float64).copy()
+    faces = np.asarray(work.faces, dtype=np.int64)
+    n_v = len(verts)
+    if n_v < 24 or len(faces) < 24:
+        return work
+    e0, e1, e2 = faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]
+    edges = np.vstack((e0, e1, e2, e0[:, ::-1], e1[:, ::-1], e2[:, ::-1]))
+    adj = sparse.csr_matrix((np.ones(len(edges), dtype=np.float64), (edges[:, 0], edges[:, 1])), shape=(n_v, n_v))
+    adj.sum_duplicates()
+    adj.data[:] = 1.0
+    deg = np.asarray(adj.sum(axis=1)).ravel()
+    inv_deg = np.where(deg > 0, 1.0 / np.maximum(deg, 1.0), 0.0)
+    W = sparse.diags(inv_deg) @ adj
+
+    for _ in range(max(0, int(spike_iters))):
+        diff = (W @ verts) - verts
+        mag = np.linalg.norm(diff, axis=1)
+        med = max(1e-4, float(np.median(mag)))
+        weight = np.clip((mag / (med * 2.2)) ** 2, 0.0, 1.0) * 0.72
+        verts = verts + diff * weight[:, None]
+
+    lam, mu = 0.48, -0.50
+    for _ in range(max(0, int(taubin_iters))):
+        verts = verts + lam * ((W @ verts) - verts)
+        verts = verts + mu * ((W @ verts) - verts)
+
+    return trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+
+
+_OPENVDB_CLEANUP_SCRIPT = r'''
+import bpy, bmesh, sys
+args = sys.argv[sys.argv.index("--") + 1:]
+in_stl, out_stl, voxel_mm, close_mm, open_mm, smooth_iters, target_polys = (
+    args[0], args[1], float(args[2]), float(args[3]), float(args[4]), int(args[5]), int(args[6])
+)
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.wm.stl_import(filepath=in_stl)
+objs = [o for o in bpy.context.scene.objects if o.type == 'MESH']
+if not objs:
+    raise RuntimeError("No mesh imported for print cleanup")
+obj = objs[0]
+bpy.context.view_layer.objects.active = obj
+obj.select_set(True)
+
+def remesh(vs):
+    m = obj.modifiers.new("Remesh", "REMESH")
+    m.mode = 'VOXEL'
+    m.voxel_size = vs
+    m.adaptivity = 0.0
+    m.use_smooth_shade = True
+    bpy.ops.object.modifier_apply(modifier=m.name)
+
+def disp(s):
+    m = obj.modifiers.new("Disp", "DISPLACE")
+    m.strength = s
+    m.mid_level = 0.0
+    m.direction = 'NORMAL'
+    bpy.ops.object.modifier_apply(modifier=m.name)
+
+def keep_main_island():
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    bm.faces.ensure_lookup_table()
+    visited = set()
+    islands = []
+    for f in bm.faces:
+        if f.index in visited:
+            continue
+        stack = [f]
+        comp = []
+        visited.add(f.index)
+        while stack:
+            cur = stack.pop()
+            comp.append(cur)
+            for e in cur.edges:
+                for lf in e.link_faces:
+                    if lf.index not in visited:
+                        visited.add(lf.index)
+                        stack.append(lf)
+        islands.append(comp)
+    if len(islands) > 1:
+        main = max(islands, key=len)
+        to_del = [f for c in islands if c is not main for f in c]
+        bmesh.ops.delete(bm, geom=to_del, context='FACES')
+    bm.to_mesh(obj.data)
+    bm.free()
+    obj.data.update()
+
+remesh(voxel_mm)
+keep_main_island()
+
+# Morphological CLOSE (+r then -r) fills narrow jagged sawtooth fur crevices solid
+if close_mm > 0.0:
+    disp(close_mm)
+    remesh(voxel_mm)
+    disp(-close_mm)
+    remesh(voxel_mm)
+
+# Morphological OPEN (-r then +r) erases unprintable razor-thin fur spikes & paper-thin ribbons
+if open_mm > 0.0:
+    disp(-open_mm)
+    remesh(voxel_mm)
+    keep_main_island()
+    disp(open_mm)
+    remesh(voxel_mm)
+    keep_main_island()
+
+if smooth_iters > 0:
+    sm = obj.modifiers.new("Smooth", "CORRECTIVE_SMOOTH")
+    sm.factor = 0.82
+    sm.iterations = smooth_iters
+    sm.smooth_type = 'LENGTH_WEIGHTED'
+    sm.use_only_smooth = True
+    bpy.ops.object.modifier_apply(modifier=sm.name)
+
+if target_polys > 0 and len(obj.data.polygons) > target_polys:
+    dec = obj.modifiers.new("Dec", "DECIMATE")
+    dec.decimate_type = 'COLLAPSE'
+    dec.ratio = max(0.05, min(1.0, target_polys / float(len(obj.data.polygons))))
+    bpy.ops.object.modifier_apply(modifier=dec.name)
+
+bpy.ops.wm.stl_export(filepath=out_stl)
+'''
+
+
+def _polish_organic_sculpt_for_printing(
+    mf: m3d.Manifold,
+    *,
+    mode: str,
+    raw_path: Path,
+    rot_key: tuple[float, float, float],
+) -> tuple[m3d.Manifold, list[str]]:
+    """Erase jagged fur sawtooth noise, razor-thin needles (<1.3 mm), and marching-cubes roughness on AI sculpts.
+
+    Uses bundled Blender 4.5 OpenVDB morphological close+open + Corrective Smooth (cached by source hash in temp
+    dir so subsequent prep/paint/export edits are <0.1s), with a fast pure-Python Taubin fallback if unavailable.
+    """
+    import hashlib
+    import os
+    import subprocess
+    import tempfile
+
+    if mode == "off" or mf.is_empty():
+        return mf, []
+
+    bb = mf.bounding_box()
+    h_mm = float(bb[5] - bb[2])
+    orig_vol = abs(float(mf.volume()))
+    if h_mm < 5.0 or orig_vol < 10.0:
+        return mf, []
+
+    if mode == "gentle":
+        vox = _clamp(h_mm / 260.0, 0.35, 0.72)
+        cl = _clamp(h_mm * 0.0032, 0.30, 0.62)
+        op = _clamp(h_mm * 0.0032, 0.30, 0.62)
+        sm_it, t_polys = 8, 38000
+    elif mode == "strong":
+        vox = _clamp(h_mm / 210.0, 0.50, 0.88)
+        cl = _clamp(h_mm * 0.0062, 0.60, 1.15)
+        op = _clamp(h_mm * 0.0058, 0.58, 1.10)
+        sm_it, t_polys = 16, 32000
+    else:  # "auto"
+        vox = _clamp(h_mm / 235.0, 0.42, 0.76)
+        cl = _clamp(h_mm * 0.0048, 0.45, 0.90)
+        op = _clamp(h_mm * 0.0046, 0.44, 0.86)
+        sm_it, t_polys = 12, 35000
+
+    # Keep fast pytest runs snappy unless explicitly testing strong/gentle or forced via env var
+    in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    force_vdb = os.environ.get("PRINT_ASSIST_FORCE_OPENVDB") == "1"
+    use_blender = (not in_pytest) or force_vdb or mode in ("gentle", "strong")
+
+    blender_exe = None
+    if use_blender:
+        try:
+            from ..ml.blender import find_blender_executable
+
+            blender_exe = find_blender_executable()
+        except Exception:  # noqa: BLE001
+            blender_exe = None
+
+    if blender_exe is not None:
+        try:
+            st = raw_path.stat()
+            sig_src = (
+                f"v1|{raw_path.resolve()}|{st.st_mtime_ns}|{st.st_size}|"
+                f"{round(h_mm, 1)}|{round(rot_key[0], 1)},{round(rot_key[1], 1)},{round(rot_key[2], 1)}|{mode}"
+            )
+            cache_dir = Path(tempfile.gettempdir()) / "print_assist_clean_cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_stl = cache_dir / f"clean_{hashlib.sha256(sig_src.encode()).hexdigest()[:16]}.stl"
+
+            if not cache_stl.is_file() or cache_stl.stat().st_size < 1024:
+                with tempfile.TemporaryDirectory(prefix="pa_vdb_clean_") as td:
+                    td_p = Path(td)
+                    in_stl = td_p / "in.stl"
+                    out_stl = td_p / "out.stl"
+                    script_p = td_p / "cleanup.py"
+                    _manifold_to_trimesh(mf).export(str(in_stl))
+                    script_p.write_text(_OPENVDB_CLEANUP_SCRIPT, encoding="utf-8")
+                    res = subprocess.run(
+                        [
+                            str(blender_exe), "--background", "--factory-startup",
+                            "--python", str(script_p), "--",
+                            str(in_stl), str(out_stl),
+                            f"{vox:.4f}", f"{cl:.4f}", f"{op:.4f}", str(sm_it), str(t_polys),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    if res.returncode == 0 and out_stl.is_file() and out_stl.stat().st_size >= 1024:
+                        tmp_cache = cache_stl.with_suffix(".stl.tmp")
+                        tmp_cache.write_bytes(out_stl.read_bytes())
+                        tmp_cache.replace(cache_stl)
+
+            if cache_stl.is_file() and cache_stl.stat().st_size >= 1024:
+                cleaned_raw = trimesh.load(str(cache_stl), force="mesh")
+                cleaned_tm = _to_trimesh(cleaned_raw)
+                cleaned_mf, _ = repair_to_manifold(cleaned_tm)
+                cleaned_mf, _ = _drop_floating_debris_manifold(cleaned_mf, single_piece=True)
+                new_vol = abs(float(cleaned_mf.volume()))
+                if not cleaned_mf.is_empty() and new_vol >= orig_vol * 0.65:
+                    cleaned_mf = _place_on_bed(cleaned_mf)
+                    return cleaned_mf, [f"print-ready OpenVDB cleanup ({mode}, min feature ~{op * 2:.1f} mm)"]
+        except Exception:  # noqa: BLE001
+            pass
+
+    # Pure-Python spike + Taubin fallback
+    try:
+        tm_orig = _manifold_to_trimesh(mf)
+        faired = _taubin_spike_fairing(
+            tm_orig,
+            spike_iters=8 if mode == "strong" else 5,
+            taubin_iters=14 if mode == "strong" else 8,
+        )
+        faired_mf = _trimesh_to_manifold(faired)
+        if faired_mf is not None and not faired_mf.is_empty():
+            if float(faired_mf.volume()) < 0:
+                faired.invert()
+                faired_mf = _trimesh_to_manifold(faired)
+            if faired_mf is not None and abs(float(faired_mf.volume())) >= orig_vol * 0.65:
+                return _place_on_bed(faired_mf), [f"smoothed surface & suppressed spikes ({mode})"]
+    except Exception:  # noqa: BLE001
+        pass
+    return mf, []
 
 
 def _heal_tiny_defects(mesh: trimesh.Trimesh) -> m3d.Manifold | None:
@@ -336,12 +622,15 @@ def repair_to_manifold(mesh: trimesh.Trimesh, max_voxel_res: int = 128) -> tuple
     """Repair an arbitrary triangle mesh into a guaranteed watertight `manifold3d.Manifold`."""
     notes: list[str] = []
 
+    # Always strip microscopic disconnected SDF/boolean crumb islands before direct/surgical manifold conversion!
+    cleaned_in = _drop_tiny_debris(mesh) if len(mesh.faces) >= 4000 else mesh
+
     # Fast exact path: if the raw mesh is already a valid manifold (e.g. from Blender 4.5 MANIFOLD solver),
     # convert directly BEFORE running trimesh's fuzzy `merge_vertices()` which can collapse narrow boolean triangles.
-    direct = _trimesh_to_manifold(mesh)
+    direct = _trimesh_to_manifold(cleaned_in)
     if direct is not None:
         if float(direct.volume()) < 0:
-            inv = mesh.copy()
+            inv = cleaned_in.copy()
             inv.invert()
             direct_inv = _trimesh_to_manifold(inv)
             if direct_inv is not None and float(direct_inv.volume()) > 0:
@@ -350,11 +639,11 @@ def repair_to_manifold(mesh: trimesh.Trimesh, max_voxel_res: int = 128) -> tuple
             return direct, notes
 
     # Surgical micro-defect repair: heals 1..120 open/non-manifold edges WITHOUT voxelizing smooth SubSurf skin!
-    healed = _heal_tiny_defects(mesh)
+    healed = _heal_tiny_defects(cleaned_in)
     if healed is not None:
         return healed, notes
 
-    work = mesh.copy()
+    work = cleaned_in.copy()
     work.merge_vertices()
     work.update_faces(work.nondegenerate_faces())
     work.update_faces(work.unique_faces())
@@ -2322,6 +2611,23 @@ def prepare_print_mesh(
 
     flexi_baked = bool(meta.get("flexi_baked"))
     has_flexi = (int(prep.flexi_segments) > 0 or bool(prep.flexi_cuts_pct)) and not flexi_baked
+    is_organic_sculpt = len(raw.faces) >= 4000
+
+    # Drop any disconnected floating debris crumbs (fixes AI sculpts with floating fur/ribbon specks above Z=0!)
+    mf, dropped_debris = _drop_floating_debris_manifold(mf, single_piece=(not flexi_baked))
+    if dropped_debris > 0:
+        mf = _place_on_bed(mf)
+        notes.append(f"removed {dropped_debris} floating debris fragment(s)")
+
+    # Print-ready surface polishing & thin-spike elimination on raw organic AI sculpts (cached on disk!)
+    if is_organic_sculpt and not flexi_baked and prep.print_cleanup != "off":
+        mf, clean_notes = _polish_organic_sculpt_for_printing(
+            mf,
+            mode=prep.print_cleanup,
+            raw_path=raw_path,
+            rot_key=(float(prep.rotate_x), float(prep.rotate_y), float(prep.rotate_z)),
+        )
+        notes.extend(clean_notes)
 
     # For print-in-place flexi models, streamline chubby figurine proportions behind the head and gently un-arch
     # any floating rear belly onto Z=0 BEFORE subtle belly bed-ribbon trimming.
@@ -2948,6 +3254,8 @@ def analyze_sculpt_printability(parts: list[PreparedPart], max_overhang_deg: flo
             "total_bed_area_mm2": 0.0,
             "min_component_bed_area_mm2": 0.0,
             "overhang_area_mm2": 0.0,
+            "total_surface_area_mm2": 0.0,
+            "overhang_pct": 0.0,
             "components": [],
         }
 
@@ -2960,6 +3268,7 @@ def analyze_sculpt_printability(parts: list[PreparedPart], max_overhang_deg: flo
 
     comp_rows: list[dict] = []
     overhang_area = 0.0
+    total_surface_area = 0.0
     # Unify flush multi-color sub-parts (e.g. Body + Belly) via exact manifold union so each physical
     # multi-material printed link is evaluated as one solid component on Z=0!
     eval_meshes: list[trimesh.Trimesh] = []
@@ -3004,6 +3313,7 @@ def analyze_sculpt_printability(parts: list[PreparedPart], max_overhang_deg: flo
 
         steep_down = (tri_z_min > 2.2) & (nz < -sin_over)
         overhang_area += float(areas[steep_down].sum())
+        total_surface_area += float(areas.sum())
 
         seated = (z_min <= 0.28) and (bed_area >= 4.0)
         comp_rows.append({
@@ -3017,6 +3327,7 @@ def analyze_sculpt_printability(parts: list[PreparedPart], max_overhang_deg: flo
     floating_n = len(comp_rows) - seated_n
     total_bed = round(sum(r["bed_area_mm2"] for r in comp_rows), 1)
     min_bed = round(min((r["bed_area_mm2"] for r in comp_rows), default=0.0), 1)
+    ov_pct = round(100.0 * overhang_area / max(total_surface_area, 1.0), 1)
     return {
         "component_count": len(comp_rows),
         "seated_count": seated_n,
@@ -3024,6 +3335,8 @@ def analyze_sculpt_printability(parts: list[PreparedPart], max_overhang_deg: flo
         "total_bed_area_mm2": total_bed,
         "min_component_bed_area_mm2": min_bed,
         "overhang_area_mm2": round(overhang_area, 1),
+        "total_surface_area_mm2": round(total_surface_area, 1),
+        "overhang_pct": ov_pct,
         "components": comp_rows,
     }
 

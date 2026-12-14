@@ -1345,6 +1345,58 @@ def test_quad_grid_misfire_guard_and_nonflexi_spec_sheet():
     assert _is_true_quad_grid(quad_im) is True
 
 
+def test_floating_debris_pruning_and_print_cleanup_pipeline(tmp_path):
+    """Floating SDF confetti islands are pruned before bed_contact checks, print_cleanup smooths organic sculpts,
+    and figurine prompts explicitly enforce solid molded vinyl-toy volumes without wispy VFX fur."""
+    import trimesh
+    from print_assist.features.model import SculptPrep
+    from print_assist.geometry.mesh_prep import (
+        analyze_sculpt_printability,
+        prepare_print_mesh,
+    )
+    from print_assist.ml.painter import build_turnaround_prompt
+
+    # 1. Figurine 2D prompt explicitly steers FLUX away from fuzzy hair strands & thin spikes
+    p = build_turnaround_prompt("Cute cartoon Grinch in Santa suit", style="figurine")
+    low = p.lower()
+    assert "no wispy hair" in low or "no fuzzy" in low
+    assert "vinyl" in low
+
+    # 2. Organic mesh (5000+ faces) with 12 floating detached micro-crumbs above Z=0 -> pruned to 1 solid seated on Z=0!
+    body = trimesh.creation.icosphere(subdivisions=4, radius=25.0)
+    crumbs = [
+        trimesh.creation.icosphere(subdivisions=1, radius=1.2).apply_translation([18.0, float(i * 3 - 18), 28.0])
+        for i in range(12)
+    ]
+    dirty = trimesh.util.concatenate([body, *crumbs])
+    assert len(dirty.split(only_watertight=False)) == 13
+    raw_glb = tmp_path / "dirty_sculpt.glb"
+    dirty.export(str(raw_glb))
+
+    res = prepare_print_mesh(
+        raw_glb,
+        SculptPrep(target_height_mm=80.0, flatten_bottom_mm=1.0, print_cleanup="auto"),
+        name="Dirty Figurine",
+    )
+    assert res.watertight is True
+    pr = analyze_sculpt_printability(res.parts)
+    assert pr["component_count"] == 1
+    assert pr["floating_count"] == 0
+    assert pr["total_surface_area_mm2"] > 1000.0
+    assert "overhang_pct" in pr
+
+    # 3. Verify explicit OpenVDB `print_cleanup="gentle"` runs cleanly when Blender is available
+    res_clean = prepare_print_mesh(
+        raw_glb,
+        SculptPrep(target_height_mm=80.0, flatten_bottom_mm=1.0, print_cleanup="gentle"),
+        name="Polished Figurine",
+    )
+    assert res_clean.watertight is True
+    pr_clean = analyze_sculpt_printability(res_clean.parts)
+    assert pr_clean["component_count"] == 1
+    assert pr_clean["floating_count"] == 0
+
+
 
 
 

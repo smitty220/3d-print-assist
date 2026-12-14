@@ -1117,9 +1117,10 @@ class Workspace:
                         )
 
                     ov_area = pr["overhang_area_mm2"]
-                    ov_status = "warn" if ov_area > 180.0 else "ok"
+                    ov_pct = float(pr.get("overhang_pct") or 0.0)
+                    ov_status = "warn" if (ov_area > 180.0 and ov_pct >= 2.0) or ov_area > 400.0 else "ok"
                     ov_detail = (
-                        f"{ov_area:.0f} mm² steeper than {max_ov:.0f}° from vertical (check jaw/chin/limbs or enable supports)"
+                        f"{ov_area:.0f} mm² ({ov_pct:.1f}% of surface) steeper than {max_ov:.0f}° — enable Organic/Tree supports in slicer, or click Fix It to clean spikes / adjust pose"
                         if ov_status == "warn"
                         else f"Self-supporting (< {max_ov:.0f}° overhang budget)"
                     )

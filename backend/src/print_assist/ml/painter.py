@@ -144,34 +144,41 @@ _STYLE_SUFFIXES: dict[str, str] = {
         "around head, fins, and tail, plain solid light-gray background, matte vinyl finish, no text, no watermarks."
     ),
     "bust": (
-        "3D printable sculpted character bust from chest up resting on a clean flat bottom edge, centered "
-        "three-quarter portrait view with generous margin around all edges, crisp facial features and hair volumes "
-        "suitable for 3D printing, plain solid light-gray background, matte clay sculpt finish, no text, no watermarks."
+        "3D printable solid molded vinyl character bust from chest up resting on a clean flat bottom edge, centered "
+        "three-quarter portrait view with generous margin around all edges, crisp facial features and chunky rounded "
+        "sculpted hair/fur volumes (NO photorealistic fuzzy hair fibers, NO wispy strands or paper-thin spikes), "
+        "plain solid light-gray background, smooth matte vinyl maquette finish, no text, no watermarks."
     ),
     "keychain": (
-        "3D printable chunky pocket keychain charm sculpt, compact sturdy silhouette with thick features and no "
-        "fragile thin overhangs, centered front three-quarter view with generous margin, plain solid light-gray "
-        "background, smooth matte vinyl toy finish, no metal chains or rings drawn, no text, no watermarks."
+        "3D printable chunky pocket keychain charm sculpt, compact sturdy silhouette with thick rounded features, "
+        "chunky sculpted hair/fur volumes (NO fuzzy hair strands, NO fragile thin overhangs or thin ribbons), "
+        "centered front three-quarter view with generous margin, plain solid light-gray background, smooth matte "
+        "vinyl toy finish, no metal chains or rings drawn, no text, no watermarks."
     ),
     "magnet": (
-        "3D printable chunky fridge magnet character sculpt with a clean flat back surface and bold sculpted front "
-        "details, centered front three-quarter view with generous margin, plain solid light-gray background, smooth "
-        "matte vinyl finish, no text, no watermarks."
+        "3D printable chunky fridge magnet character sculpt with a clean flat back surface and bold rounded sculpted "
+        "front volumes (NO wispy fur strands, NO fragile thin spikes), centered front three-quarter view with generous "
+        "margin, plain solid light-gray background, smooth matte vinyl finish, no text, no watermarks."
     ),
     "planter": (
         "3D printable cute character planter pot with a sturdy wide flat bottom and rounded hollow-ready body, "
-        "centered three-quarter studio product photo with generous margin, plain solid light-gray background, smooth "
-        "ceramic matte sculpt finish, empty interior with no soil or plants, no text, no watermarks."
+        "smooth solid molded ceramic/vinyl volumes (NO fuzzy hair fibers or fragile overhangs), centered three-quarter "
+        "studio product photo with generous margin, plain solid light-gray background, smooth matte ceramic sculpt "
+        "finish, empty interior with no soil or plants, no text, no watermarks."
     ),
     "scene": (
-        "3D printable miniature character scene resting together on a single unified ground base, complete uncropped "
-        "three-quarter studio product photo with generous margin around all edges, sturdy connected forms suitable "
-        "for 3D printing, plain solid light-gray background, smooth matte sculpted finish, no text, no watermarks."
+        "3D printable miniature character scene resting together on a single unified solid ground base, complete "
+        "uncropped three-quarter studio product photo with generous margin around all edges, sturdy connected chunky "
+        "molded vinyl volumes (NO fuzzy hair strands, NO paper-thin ribbons or floating wisps), plain solid light-gray "
+        "background, smooth matte sculpted finish, no text, no watermarks."
     ),
     "figurine": (
-        "3D printable figurine studio product photo, complete uncropped centered hero three-quarter view standing "
-        "stably with generous margin around all edges so the entire silhouette is fully visible, clean studio lighting, "
-        "plain solid light-gray background, smooth sculpted vinyl toy finish suitable for 3D printing, no text, no watermarks."
+        "3D printable solid molded matte-vinyl collectible figurine (Pixar/Kidrobot PVC toy sculpture style, NOT "
+        "photorealistic fuzzy fur), chunky smooth rounded sculpted hair and fur clumps with NO wispy hair strands, "
+        "NO fuzzy fur fringes, NO paper-thin ribbons or spikes, compact support-friendly pose with arms, props, and "
+        "drooping hat tips/tails tucked snugly against the body, thick sturdy fingers, broad flat-bottomed boots "
+        "planted squarely on the ground plane, complete uncropped centered three-quarter studio view with generous "
+        "margin around all edges, plain solid light-gray background, clean studio lighting, no text, no watermarks."
     ),
 }
 # Keep legacy alias for any external caller importing `_STYLE_PREFIXES`
