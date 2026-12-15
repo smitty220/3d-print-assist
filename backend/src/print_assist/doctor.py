@@ -209,6 +209,20 @@ def diagnose_workspace(w: Any) -> dict[str, Any]:
         sculpts_prepared = w._prepared_sculpts()
         has_cad = bool(w.last_good and w.last_good.parts)
         concepts_count = len(w.concepts.items)
+        source_cid = ""
+        for sm, _ in sculpts_prepared:
+            if sm.concept_id:
+                source_cid = sm.concept_id
+                break
+        if not source_cid and w.concepts.items:
+            latest_char = next((c for c in reversed(w.concepts.items) if c.mode == "character"), None)
+            if latest_char is not None:
+                source_cid = latest_char.id
+        source_c = w.concepts.get(source_cid) if source_cid else None
+        source_is_3d_draft = bool(source_c is not None and w.concepts.draft_glb_path(source_c.id))
+        source_has_4view_2d = bool(
+            source_c is not None and not source_is_3d_draft and w.concepts.has_multiview(source_c.id)
+        )
 
     checks_rep = w.checks()
     part_findings: list[dict[str, Any]] = list(checks_rep.get("part") or [])
@@ -221,6 +235,10 @@ def diagnose_workspace(w: Any) -> dict[str, Any]:
         "printer_slots": int(printer.slots),
         "sculpt_count": len(sculpts_prepared),
         "cad_body_count": len(d.bodies) if has_cad else 0,
+        "source_concept_id": source_cid,
+        "source_concept_title": source_c.title if source_c is not None else "",
+        "source_concept_has_4view_2d": source_has_4view_2d,
+        "source_concept_is_3d_draft": source_is_3d_draft,
     }
 
     has_geometry = bool(sculpts_prepared or has_cad)
@@ -247,17 +265,51 @@ def diagnose_workspace(w: Any) -> dict[str, Any]:
             "needle_vertices": int(rough["needle_vertices"]),
         })
 
-        # Always recommend inspecting the 8-view turnaround verification sheet in 1 click!
+        # If this sculpt came from a single-view 2D concept (pre-4-view upgrade), recommend upgrading to a 4-view 2D
+        # Design Document (Front/Back/Left/Right 2D renders) so Hunyuan3D-2mv sculpts true to every side!
+        if source_c is not None and not source_is_3d_draft and not source_has_4view_2d:
+            first_sid = sculpts_prepared[0][0].id
+            short_desc = (source_c.summary or source_c.title).replace('"', "'")[:240]
+            advisor.append(
+                ToolRecommendation(
+                    id=f"adv_upgrade_4view_2d:{source_c.id}",
+                    title="Upgrade to 4-View 2D Design Document",
+                    reason=(
+                        f"{source_c.id} only has a single Front 2D render. Generate Back, Left & Right 2D renders first "
+                        "so multi-view 3D sculpting (Hunyuan3D-2mv) matches every side of your design."
+                    ),
+                    category="workflow",
+                    action=DoctorAction(
+                        id="upgrade_4view_2d",
+                        label="Upgrade 2D Design",
+                        summary=f"Synthesize Back, Left & Right 2D renders from {source_c.id} into an 8-view 2D Design Document.",
+                        kind="ai",
+                        tool="propose_character_design",
+                        target_id=source_c.id,
+                        params={"from_concept_id": source_c.id, "repaint": False, "turnaround": True},
+                        ai_prompt=(
+                            f'Upgrade concept {source_c.id} ("{source_c.title}") into a full 8-view 2D Design Document '
+                            f'(Front, Back, Left Side, Right Side 2D renders + Z=0 engineering views) by calling '
+                            f'propose_character_design(title="{source_c.title} (4-View 2D)", prompt="{short_desc}", '
+                            f'from_concept_id="{source_c.id}", repaint=False, turnaround=True). Wait via wait_for_character_job '
+                            f'until done, visually inspect all 4 2D sides with look_at_concept, and wait for my approval '
+                            f'before rebuilding {first_sid} with all 4 2D views!'
+                        ),
+                    ),
+                )
+            )
+
+        # Always recommend inspecting the 3D Model 8-View Check (and comparing against the 2D Design Document!)
         advisor.append(
             ToolRecommendation(
                 id="adv_8view_sheet",
-                title="Inspect 8-View Turnaround Sheet",
-                reason="Check Front, Back, Left, Right, 3/4 Hero, Top, Bottom Z=0 Bed Contact, and Printability Specs side by side.",
+                title="Inspect 3D Model 8-View Check",
+                reason="Compare Front, Back, Left, Right, 3/4 Hero, Top, Bottom Z=0 Bed Contact, and Printability Specs of the 3D sculpt against your 2D Design Document.",
                 category="inspect",
                 action=DoctorAction(
                     id="open_8view_sheet",
-                    label="Open 8-View Sheet",
-                    summary="Render and inspect all 8 studio verification views of the current 3D model.",
+                    label="Open 3D Check",
+                    summary="Open the 3D Model 8-View Check (with 1-click toggle to compare against the 2D Design Document).",
                     kind="view",
                     tool="render_preview",
                     params={"view": "sheet", "size": 1200},

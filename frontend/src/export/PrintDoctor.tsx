@@ -52,10 +52,12 @@ export function PrintDoctor({
   const dialogTitleId = useId()
   const dialogRef = useRef<HTMLDialogElement>(null)
   const [sheetOpen, setSheetOpen] = useState(false)
+  const [sheetTab, setSheetTab] = useState<'2d' | '3d'>('3d')
   const [sheetLoading, setSheetLoading] = useState(false)
   const [sheetNonce, setSheetNonce] = useState(0)
 
-  const openSheet = () => {
+  const openSheet = (tab: '2d' | '3d' = '3d') => {
+    setSheetTab(tab)
     setSheetNonce((n) => n + 1)
     setSheetLoading(true)
     setSheetOpen(true)
@@ -85,14 +87,23 @@ export function PrintDoctor({
   const meta = GRADE_META[doctor.grade]
   const anyBusy = Boolean(busyActionId)
   const hasSculpts = Number(doctor.metrics?.sculpt_count ?? 0) > 0
+  const sourceConceptId = typeof doctor.metrics?.source_concept_id === 'string' ? doctor.metrics.source_concept_id : ''
+  const sourceConceptIs3dDraft = Boolean(doctor.metrics?.source_concept_is_3d_draft)
+  const sourceConceptHas4View2d = Boolean(doctor.metrics?.source_concept_has_4view_2d)
 
   const handleAction = (act: DoctorAction) => {
     if (act.kind === 'view') {
-      openSheet()
+      openSheet(act.params?.tab === '2d' && sourceConceptId ? '2d' : '3d')
       return
     }
     onRunFix(act)
   }
+
+  const effectiveTab: '2d' | '3d' = sheetTab === '2d' && sourceConceptId ? '2d' : '3d'
+  const sheetSrc =
+    effectiveTab === '2d' && sourceConceptId
+      ? `${api.conceptPictureUrl(sourceConceptId)}?t=${rev}-${sheetNonce}`
+      : api.renderUrl('sheet', 1200, `${rev}-${sheetNonce}`)
 
   return (
     <section className={`doctor-card grade-${meta.cls}`} aria-labelledby={headingId}>
@@ -105,15 +116,30 @@ export function PrintDoctor({
           </span>
         </div>
         <div className="doctor-head-acts">
+          {sourceConceptId && (
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => openSheet('2d')}
+              title={
+                sourceConceptHas4View2d
+                  ? `View 4-View 2D Design Document (${sourceConceptId}) used to guide multi-view 3D sculpting`
+                  : `View Design Document (${sourceConceptId})`
+              }
+            >
+              <Icon name="eye" size={12} width={2} />
+              <span>{sourceConceptIs3dDraft ? 'Design Doc' : '2D Design'}</span>
+            </button>
+          )}
           {hasSculpts && (
             <button
               type="button"
               className="btn sm"
-              onClick={openSheet}
-              title="Inspect Front, Back, Left, Right + 3/4 Hero, Top, Bottom Z=0 & Printability Spec"
+              onClick={() => openSheet('3d')}
+              title="Inspect 3D Model 8-View Check (Front, Back, Left, Right + 3/4 Hero, Top, Bottom Z=0 & Printability Spec)"
             >
               <Icon name="eye" size={12} width={2} />
-              <span>8-View Sheet</span>
+              <span>3D Check</span>
             </button>
           )}
           <button
@@ -278,15 +304,51 @@ export function PrintDoctor({
         }}
       >
         <div className="sheet-dialog-head">
-          <h2 id={dialogTitleId}>8-View Verification Sheet (Front · Back · Left · Right · Hero · Top · Bottom · Spec)</h2>
-          <button
-            type="button"
-            className="btn sm"
-            onClick={() => setSheetOpen(false)}
-            aria-label="Close 8-View Sheet"
-          >
-            ✕ Close
-          </button>
+          <h2 id={dialogTitleId}>
+            {effectiveTab === '2d' && sourceConceptId
+              ? `${sourceConceptIs3dDraft ? '3D-Backed' : '2D'} Design Document (${sourceConceptId})${sourceConceptHas4View2d ? ' · 4-View Multi-View Sculpt Reference' : ''}`
+              : '3D Model 8-View Check (Front · Back · Left · Right · Hero · Top · Bottom · Spec)'}
+          </h2>
+          <div className="sheet-dialog-acts">
+            {sourceConceptId && hasSculpts && (
+              <div className="sheet-seg" role="group" aria-label="Switch between 2D Design Document and 3D Model Check">
+                <button
+                  type="button"
+                  className={`btn sm${effectiveTab === '2d' ? ' primary' : ''}`}
+                  aria-pressed={effectiveTab === '2d'}
+                  onClick={() => {
+                    if (effectiveTab !== '2d') {
+                      setSheetLoading(true)
+                      setSheetTab('2d')
+                    }
+                  }}
+                >
+                  {sourceConceptIs3dDraft ? `Design (${sourceConceptId})` : `2D Design (${sourceConceptId})`}
+                </button>
+                <button
+                  type="button"
+                  className={`btn sm${effectiveTab === '3d' ? ' primary' : ''}`}
+                  aria-pressed={effectiveTab === '3d'}
+                  onClick={() => {
+                    if (effectiveTab !== '3d') {
+                      setSheetLoading(true)
+                      setSheetTab('3d')
+                    }
+                  }}
+                >
+                  3D Model Check
+                </button>
+              </div>
+            )}
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => setSheetOpen(false)}
+              aria-label="Close inspection dialog"
+            >
+              ✕ Close
+            </button>
+          </div>
         </div>
         <div className="sheet-dialog-body">
           {sheetOpen && (
@@ -294,12 +356,21 @@ export function PrintDoctor({
               {sheetLoading && (
                 <div className="sheet-dialog-loading" role="status">
                   <Spinner size={18} decorative />
-                  <span>Rendering 8-view studio verification sheet…</span>
+                  <span>
+                    {effectiveTab === '2d'
+                      ? `Loading 2D Design Document ${sourceConceptId}…`
+                      : 'Rendering 3D model 8-view verification check…'}
+                  </span>
                 </div>
               )}
               <img
-                src={api.renderUrl('sheet', 1200, `${rev}-${sheetNonce}`)}
-                alt="8-view 3D verification sheet showing Front, Back, Left Side, Right Side, 3/4 Hero, Top, Bottom Z=0 Bed Contact, and Printability Summary"
+                key={`${effectiveTab}-${rev}-${sheetNonce}`}
+                src={sheetSrc}
+                alt={
+                  effectiveTab === '2d'
+                    ? `2D Design Document ${sourceConceptId} showing 2D rendered views and printability specs`
+                    : '3D model 8-view verification sheet showing Front, Back, Left Side, Right Side, 3/4 Hero, Top, Bottom Z=0 Bed Contact, and Printability Summary'
+                }
                 onLoad={() => setSheetLoading(false)}
                 onError={() => setSheetLoading(false)}
               />

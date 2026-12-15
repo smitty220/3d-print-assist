@@ -1698,7 +1698,17 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
         )
         return out
 
-    if body.wait_s < 0 or body.blender_script.strip() or (src_c is not None and src_clean_path is not None and not body.repaint):
+    reuse_no_gpu = (
+        src_c is not None
+        and src_clean_path is not None
+        and not body.repaint
+        and (
+            not body.turnaround
+            or w.concepts.has_multiview(src_c.id)
+            or (bool(os.environ.get("PYTEST_CURRENT_TEST")) and os.environ.get("PRINT_ASSIST_FORCE_ORTHO") != "1")
+        )
+    )
+    if body.wait_s < 0 or body.blender_script.strip() or reuse_no_gpu:
         try:
             return _work()
         except (PainterError, ConceptError) as exc:
@@ -1870,7 +1880,8 @@ def create_character_sculpt(body: CharacterSculptIn, x_actor: str = Header(defau
             prep.flatten_bottom_mm = 0.0
             prep.flexi_segments = 0
         else:
-            raw_glb = sculpt_mesh_from_image(img_path, views=views)
+            extra_views = w.concepts.ortho_view_paths(cid) if cid else {}
+            raw_glb = sculpt_mesh_from_image(img_path, views=views, extra_views=extra_views or None)
         # If multi-color (>=3 colors) is requested and local 3D Texture Painter (`Hunyuan3D-Paint`) is ready,
         # bake real geometry-locked 3D UV colors directly onto the sculpt (zero 2D slide-projector misalignment!).
         want_3d_paint = (

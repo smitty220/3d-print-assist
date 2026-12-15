@@ -151,6 +151,22 @@ class Concepts:
         alt = self.folder / f"{c.id}_draft.glb"
         return alt if alt.is_file() else None
 
+    def ortho_view_paths(self, cid: str) -> dict[str, Path]:
+        """Return existing 2D orthographic view PNGs beside `K#` (`back`, `left`, `right`)."""
+        c = self.get(cid)
+        if c is None:
+            return {}
+        out: dict[str, Path] = {}
+        for side in ("back", "left", "right"):
+            p = self.folder / f"{c.id}_{side}.png"
+            if p.is_file():
+                out[side] = p
+        return out
+
+    def has_multiview(self, cid: str) -> bool:
+        """True when all 3 cardinal orthographic 2D views (`back`, `left`, `right`) exist beside `K#_clean.png`."""
+        return len(self.ortho_view_paths(cid)) >= 3
+
     def propose(self, title: str, svg: str = "", summary: str = "", assumptions: list[str] | None = None,
                 questions: list[str] | None = None, actor: str = "claude-code",
                 mode: Literal["engineer", "character"] = "engineer",

@@ -306,6 +306,7 @@ export interface Concept {
   svg: string
   mode?: CreationMode
   image_file?: string
+  draft_glb_file?: string
   reference_photos?: string[]
   views?: string[]
   assumptions: string[]

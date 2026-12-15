@@ -802,8 +802,10 @@ select, input, textarea { background: var(--bg); border: 1px solid var(--line); 
 .sheet-dialog { width: min(96vw, 1480px); max-height: 92vh; padding: 0; border: 1px solid var(--line); border-radius: 10px; background: #161a21; color: var(--fg); box-shadow: 0 24px 60px #000b; overflow: hidden; }
 .sheet-dialog[open] { display: flex; flex-direction: column; }
 .sheet-dialog::backdrop { background: rgba(10, 13, 18, 0.78); backdrop-filter: blur(3px); }
-.sheet-dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; background: var(--panel); border-bottom: 1px solid var(--line-2); }
+.sheet-dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; background: var(--panel); border-bottom: 1px solid var(--line-2); flex-wrap: wrap; }
 .sheet-dialog-head h2 { margin: 0; font-size: 13.5px; font-weight: 600; }
+.sheet-dialog-acts { display: flex; align-items: center; gap: 8px; }
+.sheet-seg { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-2); }
 .sheet-dialog-body { position: relative; flex: 1; min-height: 260px; display: flex; align-items: center; justify-content: center; padding: 10px; overflow: auto; background: #12151b; }
 .sheet-dialog-body img { max-width: 100%; max-height: calc(92vh - 70px); object-fit: contain; border-radius: 4px; }
 .sheet-dialog-loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 10px; background: rgba(18, 21, 27, 0.85); color: var(--fg-2); font-size: 13px; }

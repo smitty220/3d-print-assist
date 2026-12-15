@@ -131,3 +131,53 @@ def test_doctor_engineer_mode_and_mcp_tool(tmp_path: Path):
         fixed2 = json.loads(mcp_server.print_doctor(fix_all_safe=True))
         assert "Assigned default filaments" in fixed2["applied"]
         assert fixed2["doctor"]["grade"] == "ready"
+
+
+def test_doctor_detects_single_view_concept_and_offers_4view_2d_upgrade(tmp_path: Path):
+    """When a Character Mode sculpt was built from an older 1-view 2D concept, Print Doctor surfaces its
+    source concept ID and recommends upgrading to a 4-view 2D Design Document for truer multi-view sculpting."""
+    import io
+    from PIL import Image
+
+    app_module.reset(tmp_path)
+    c = TestClient(app_module.app)
+    c.post("/api/projects", json={"name": "Upgrade Test", "creation_mode": "character"})
+
+    buf = io.BytesIO()
+    Image.new("RGB", (128, 128), (120, 180, 120)).save(buf, format="PNG")
+    png = buf.getvalue()
+
+    w = app_module.ws()
+    k1 = w.propose_concept(
+        "user",
+        title="Grinch Classic",
+        summary="Sneering Grinch figurine",
+        mode="character",
+        image_bytes=png,
+        clean_image_bytes=png,
+        views=["3/4 hero", "Z=0 elevation", "overhang check", "footprint"],
+        style="figurine",
+    )
+    w.answer_concept(k1.id, "approve", "")
+    glb_bytes = trimesh.creation.icosphere(subdivisions=2, radius=15.0).export(file_type="glb")
+    w.add_sculpt(
+        actor="user",
+        name="Grinch",
+        raw_bytes=glb_bytes,
+        ext=".glb",
+        concept_id=k1.id,
+        prep=SculptPrep(target_height_mm=80.0, flatten_bottom_mm=0.5, print_cleanup="auto"),
+    )
+
+    doc1 = c.get("/api/doctor").json()
+    assert doc1["metrics"]["source_concept_id"] == k1.id
+    assert doc1["metrics"]["source_concept_has_4view_2d"] is False
+    assert any(r["action"]["id"] == "upgrade_4view_2d" for r in doc1["advisor"])
+
+    # Once Back, Left, and Right 2D renders exist beside K1, Print Doctor recognizes 4-view 2D readiness!
+    for side in ("back", "left", "right"):
+        (w.concepts.folder / f"{k1.id}_{side}.png").write_bytes(png)
+    doc2 = c.get("/api/doctor").json()
+    assert doc2["metrics"]["source_concept_has_4view_2d"] is True
+    assert not any(r["action"]["id"] == "upgrade_4view_2d" for r in doc2["advisor"])
+

@@ -284,7 +284,7 @@ export default function App() {
     const extra = note.trim() ? ` Additional instructions: ${note.trim()}` : ''
     const isChar = c.mode === 'character' || Boolean(c.image_file)
     const msg = isChar
-      ? `Approve and build concept ${c.id} ("${c.title}"). Call sculpt_character(concept_id="${c.id}", replace_sculpt_id="M1" if updating, color_mode="single" unless multicolor was requested) — if ${c.id} is a 3D-backed Blender draft it installs instantly; otherwise if this is a multi-limb flexi without a 3D draft, call build_blender_character with pa_pip_chain_joint + pa_pip_limb_joint. Wait via wait_for_character_job if running, then inspect render_preview("sheet") and run_checks (verifying bed_contact == "ok" with 0 floating segments!) before replying.${extra}`
+      ? `Approve and build concept ${c.id} ("${c.title}"). Call sculpt_character(concept_id="${c.id}", replace_sculpt_id="M1" if updating, color_mode="single" unless multicolor was requested) — it automatically feeds all 4 approved 2D renders (Front, Back, Left, Right) from ${c.id} into Hunyuan3D-2mv so the 3D sculpt stays true to every side (or installs instantly if ${c.id} is a 3D-backed multi-limb flexi draft). Wait via wait_for_character_job if running, then inspect the 3D Model 8-View Check via render_preview("sheet") and run_checks (verifying bed_contact == "ok" with 0 floating segments!) before replying.${extra}`
       : `Build concept ${c.id} ("${c.title}"). Call look_at_concept(id="${c.id}") to inspect its 4-view drawing and build it now in 3D Print Assist, then inspect render_preview("sheet") and run_checks.${extra}`
     run(async () => {
       if (c.status === 'pending') {
@@ -311,7 +311,7 @@ export default function App() {
       if (note.trim() && (ai?.mode === 'api' || !ai?.chat.running)) {
         if (ai?.mode !== 'api') await api.settings({ ai_mode: 'api' })
         const toolHint = (c.mode === 'character' || Boolean(c.image_file))
-          ? `propose_character_design (keeping turnaround=True so the revised 8-view Character Design Document shows Front, Back, Left Side, and Right Side plus the engineering views; for multi-limb articulated flexis like scorpions/spiders/crabs/octopuses, pass blender_script + a short posed_script snippet using pa_pose_chain/pa_pose_limb; for 2D concepts, omit from_concept_id when regenerating a new silhouette and only pass from_concept_id="${c.id}" when keeping the same character likeness). Inspect all 8 views via look_at_concept before replying`
+          ? `propose_character_design (keeping turnaround=True so the revised 8-view 2D Design Document renders Front, Back, Left Side, and Right Side 2D views + engineering panels so multi-view 3D sculpting stays true to all 4 sides; omit blender_script unless building a multi-limb print-in-place flexi mechanism like a scorpion/spider/crab/octopus; omit from_concept_id when regenerating a new silhouette and only pass from_concept_id="${c.id}" when keeping the same character likeness). Inspect all 8 views via look_at_concept before replying`
           : 'propose_concept'
         await api.chat(`Revise concept ${c.id} ("${c.title}"): ${note.trim()}. Use ${toolHint}.`)
       }

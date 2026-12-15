@@ -393,7 +393,9 @@ def generate_character_orthographic_views(
     if cli is None:
         return {}
     pdir = painter_dir(r)
-    subj = (prompt or "character figurine").strip()
+    subj_raw = (prompt or "character figurine").strip()
+    # Keep subject hint concise so the strict 90°/180° camera directive ALWAYS lands inside CLIP-L's 77-token window!
+    subj = subj_raw[:120].rsplit(" ", 1)[0] if len(subj_raw) > 120 else subj_raw
     view_sz = 384
     if style == "flexi":
         w_v, h_v = 448, 320
@@ -417,8 +419,8 @@ def generate_character_orthographic_views(
                     "back",
                     ref_norm,
                     False,
-                    f"Exact same {subj} from the reference image, rotated 180 degrees to show pure straight-on BACK VIEW "
-                    f"from directly behind, matching colors, outfit, sculpted fur/fabric texture, hat/hair, and accessories "
+                    f"Pure 180-degree straight-on back view from directly behind of the exact same figurine in the "
+                    f"reference image ({subj}), matching outfit, colors, sculpted texture, hat/hair, and accessories "
                     f"from behind, standing squarely on flat ground, plain solid light-gray background, no text.",
                     "Painting back view (2/4)",
                     10,
@@ -428,9 +430,10 @@ def generate_character_orthographic_views(
                     "left",
                     ref_mirr,
                     True,
-                    f"Exact same {subj} from the reference image rotated 90 degrees into a pure orthographic side profile view "
-                    f"facing left, showing the full side silhouette, sculpted texture, outfit, and accessories consistent with "
-                    f"the reference, standing flat on the ground, plain solid light-gray background, no text.",
+                    f"Strict 90-degree orthographic side profile view facing directly left (single eye, nose pointing "
+                    f"horizontally left) of the exact same figurine in the reference image ({subj}), matching outfit, "
+                    f"colors, sculpted texture, and props in pure side profile, standing flat on ground, plain solid "
+                    f"light-gray background, no text.",
                     "Painting left side view (3/4)",
                     40,
                     68,
@@ -439,9 +442,10 @@ def generate_character_orthographic_views(
                     "right",
                     ref_norm,
                     False,
-                    f"Exact same {subj} from the reference image rotated 90 degrees into a pure orthographic side profile view "
-                    f"facing left, showing the full side silhouette, sculpted texture, outfit, and accessories consistent with "
-                    f"the reference, standing flat on the ground, plain solid light-gray background, no text.",
+                    f"Strict 90-degree orthographic side profile view facing directly left (single eye, nose pointing "
+                    f"horizontally left) of the exact same figurine in the reference image ({subj}), matching outfit, "
+                    f"colors, sculpted texture, and props in pure side profile, standing flat on ground, plain solid "
+                    f"light-gray background, no text.",
                     "Painting right side view (4/4)",
                     70,
                     96,
@@ -843,8 +847,8 @@ def _render_nonflexi_spec_panels(
     <text x="14" y="128" fill="{ovh_spec_col}" font-size="11" font-weight="700">{ovh_spec_line}</text>
     <text x="14" y="150" fill="#cbd5e1" font-size="10.4">{feat_lbl}  •  0.4 mm nozzle / 0.20 mm layers</text>
   </g>
-  <text x="16" y="{h - 22}" fill="#6ee7b7" font-family="Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700">8-VIEW 3D VERIFICATION (FRONT / BACK / LEFT / RIGHT / ISO / TOP / BOTTOM)</text>
-  <text x="16" y="{h - 8}" fill="#94a3b8" font-family="Helvetica, Arial, sans-serif" font-size="9.5">Sculpted from Panel 1 with texture-preserving cleanup &amp; Z=0 bed checks.</text>
+  <text x="16" y="{h - 23}" fill="#6ee7b7" font-family="Helvetica, Arial, sans-serif" font-size="9.6" font-weight="700">4-VIEW 2D TO 3D MULTI-VIEW SCULPT (FRONT / BACK / LEFT / RIGHT)</text>
+  <text x="16" y="{h - 9}" fill="#94a3b8" font-family="Helvetica, Arial, sans-serif" font-size="9.4">All 4 2D views feed Hunyuan3D-2mv so the 3D model matches every side.</text>
 </svg>'''
         return p3_im, _svg_to_pil(svg4, w, h).convert("RGB")
 

@@ -84,12 +84,18 @@ export function ConceptView({ concept: c, concepts, onSelectConcept, hideAnswerI
             className="chip"
             title={`${c.views.length} Views: ${c.views.join(' · ')}`}
           >
-            {c.views.length > 4
-              ? `${c.views.length} Views · ${c.views.slice(0, 4).join(' / ')} + ${c.views.length - 4} more`
-              : `${c.views.length} Views · ${c.views.join(' / ')}`}
+            {isCharacter
+              ? `${c.draft_glb_file ? '3D Flexi Draft' : '2D Design'} · ${
+                  c.views.length > 4
+                    ? `${c.views.length} Views (${c.views.slice(0, 4).join(' / ')})`
+                    : `${c.views.length} Views (${c.views.join(' / ')})`
+                }`
+              : c.views.length > 4
+                ? `${c.views.length} Views · ${c.views.slice(0, 4).join(' / ')} + ${c.views.length - 4} more`
+                : `${c.views.length} Views · ${c.views.join(' / ')}`}
           </span>
         ) : (
-          isCharacter && <span className="chip">Character Design</span>
+          isCharacter && <span className="chip">{c.draft_glb_file ? '3D Flexi Draft' : '2D Design Document'}</span>
         )}
         <span className="spacer" />
         <button className="btn" onClick={fullScreen} title="Show the drawing full screen (Esc to come back; or double-click the drawing)">⛶ Full screen</button>

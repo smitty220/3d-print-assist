@@ -313,10 +313,14 @@ def propose_character_design(
       Row 2 = 3/4 Hero (Flexed/Curled in Action), Top View (all joints & L×W footprint), Bottom Z=0 emerald bed pads, and 4:1
       vector hinge cutaways. Also returns live `printability` telemetry (`seated_count`, `floating_count`, `dimensions_mm`)!
       When approved, `sculpt_character(concept_id="K#")` installs that exact 3D model in < 1s!
-    - **For single-spine organic flexis / Pixar figurines / busts / keychains / magnets / planters**:
-      Omit `blender_script` (keeping `turnaround=True` default!) to generate a crisp 8-panel concept sheet with consistent
-      Front, Back, Left Side, and Right Side views + Z=0 width/depth elevation dims, overhang analysis, and footprint/hinge specs
-      (`K#_clean.png` preserved for sculpting).
+    - **DEFAULT FOR ALL FIGURINES, BUSTS, KEYCHAINS, MAGNETS, PLANTERS, AND SINGLE-SPINE FLEXIS**:
+      Omit `blender_script` (keeping `turnaround=True` default!) to generate a crisp **8-panel 2D Design Document**
+      with consistent **2D rendered Front, Back, Left Side, and Right Side views** across Row 1 + Z=0 width/depth
+      elevation dims, overhang analysis, and footprint/hinge specs across Row 2 (`K#_clean.png`, `K#_back.png`,
+      `K#_left.png`, `K#_right.png` are saved beside `K#` and ALL 4 2D renders automatically feed `Hunyuan3D-2mv`
+      during `sculpt_character(concept_id="K#")` so the 3D sculpt matches every side of the 2D design!).
+      To upgrade an older single-view 2D concept `K#` into a 4-view 2D Design Document while keeping its approved
+      Front render, pass `from_concept_id="K#", repaint=False, turnaround=True`.
     ALWAYS call `look_at_concept(id="K#")` after this finishes (or after `wait_for_character_job`) to visually verify all 8 panels!
     If this returns `status: "running"`, call `wait_for_character_job(wait_s=40)` until `status == "done"`."""
     out = _call(
@@ -380,8 +384,9 @@ def sculpt_character(
     """PREFERRED Character Mode 3D Sculptor + Real 3D Texture Painter (`Hunyuan3D-Paint`) + Flexi-Factory Engine:
     molds an authentic Pixar/organic watertight 3D mesh directly from an approved Character Design File (`concept_id`,
     e.g. "K2" or "K8") while AUTOMATICALLY combining ALL THREE:
-    1. Authentic Pixar 3D character sculpting (`Hunyuan3D-2mv`, smooth skin, zero voxels) matching the approved concept's
-       real cheeks, brow, smile, eyes, teeth, and silhouette.
+    1. Authentic Pixar multi-view 3D character sculpting (`Hunyuan3D-2mv`, smooth skin, zero voxels) automatically fed
+       ALL 4 approved 2D renders (`Front`, `Back`, `Left Side`, `Right Side`) from `concept_id` whenever present so the
+       3D geometry stays true to all 4 sides of the 2D Design Document!
     2. Optional geometry-locked 3D surface painting (`Hunyuan3D-Paint`): pass `color_mode="single"` (DEFAULT for fast,
        clean single-color prints) or `color_mode="multicolor"` (`max_colors=0` auto 5-color or `max_colors=2` clean
        Body + Belly) when multi-color MMU3/AMS painting is requested, exporting watertight smooth `slic3rpe:mmu_segmentation`!

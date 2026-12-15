@@ -1446,6 +1446,86 @@ def test_character_mode_8view_sheets_front_back_left_right():
         assert im.width > im.height * 1.9
 
 
+def test_character_sculpt_passes_all_four_2d_ortho_views_in_verified_hunyuan_order(monkeypatch, tmp_path: Path):
+    """Verify that Character Mode Design Documents persist all 4 2D views (front/back/left/right) and that
+    `POST /api/character/sculpt` + `_prepare_sculpt_views` map them to Hunyuan3D-2mv's verified orientation
+    convention (`front`=front, `back`=back, `left`=K#_right [facing LEFT <-], `right`=K#_left [facing RIGHT ->])."""
+    from print_assist.ml import painter, sculptor
+
+    app_module.reset(tmp_path)
+    c = TestClient(app_module.app)
+    c.post("/api/projects", json={"name": "MV Grinch", "creation_mode": "character"})
+
+    def _solid_png(rgb: tuple[int, int, int]) -> bytes:
+        im = Image.new("RGB", (128, 128), rgb)
+        b = io.BytesIO()
+        im.save(b, format="PNG")
+        return b.getvalue()
+
+    col_front = (220, 40, 40)
+    col_back = (40, 200, 60)
+    col_left = (40, 90, 220)   # CAD viewer-left (character facing RIGHT ->) -> Hunyuan "right"
+    col_right = (235, 210, 40) # CAD viewer-right (character facing LEFT <-) -> Hunyuan "left"
+
+    monkeypatch.setenv("PRINT_ASSIST_FORCE_ORTHO", "1")
+    monkeypatch.setattr(painter, "generate_character_design_image", lambda **kw: (_solid_png(col_front), ["front"]))
+    monkeypatch.setattr(
+        painter,
+        "generate_character_orthographic_views",
+        lambda *a, **kw: {
+            "back": _solid_png(col_back),
+            "left": _solid_png(col_left),
+            "right": _solid_png(col_right),
+        },
+    )
+
+    captured: dict = {}
+
+    def _mock_sculpt(image_path: Path, views=None, extra_views=None, **kw):
+        captured["image_path"] = Path(image_path)
+        captured["views"] = list(views or [])
+        captured["extra_views"] = {k: Path(v) for k, v in (extra_views or {}).items()}
+        return _glb_bytes()
+
+    monkeypatch.setattr(sculptor, "sculpt_mesh_from_image", _mock_sculpt)
+
+    res = c.post("/api/character/design", json={
+        "title": "Grinch Figurine",
+        "prompt": "Cartoon green Santa Grinch figurine",
+        "style": "figurine",
+        "turnaround": True,
+        "wait_s": -1,
+    })
+    assert res.status_code == 200
+    concept = res.json()
+    cid = concept["id"]
+    assert len(concept["views"]) == 8
+    assert concept["views"][:4] == ["front", "back", "left side", "right side"]
+
+    w = app_module.ws()
+    assert w.concepts.has_multiview(cid) is True
+    ortho = w.concepts.ortho_view_paths(cid)
+    assert set(ortho.keys()) == {"back", "left", "right"}
+
+    # Verify verified Hunyuan3D-2mv mapping in `_prepare_sculpt_views`
+    clean_p = w.concepts.clean_image_path(cid)
+    assert clean_p is not None
+    mapped = sculptor._prepare_sculpt_views(clean_p, tmp_path / "mv_out", concept["views"], extra_views=ortho)
+    assert set(mapped.keys()) == {"front", "left", "back", "right"}
+    assert Image.open(mapped["front"]).getpixel((64, 64)) == col_front
+    assert Image.open(mapped["back"]).getpixel((64, 64)) == col_back
+    assert Image.open(mapped["left"]).getpixel((64, 64)) == col_right   # facing LEFT <-
+    assert Image.open(mapped["right"]).getpixel((64, 64)) == col_left   # facing RIGHT ->
+
+    # Verify `/api/character/sculpt` passes all 3 sibling 2D renders via `extra_views`
+    assert c.post(f"/api/concepts/{cid}/answer", json={"decision": "approve", "note": ""}).status_code == 200
+    sc = c.post("/api/character/sculpt", json={"concept_id": cid, "wait_s": -1})
+    assert sc.status_code == 200
+    assert captured["image_path"] == clean_p
+    assert set(captured["extra_views"].keys()) == {"back", "left", "right"}
+
+
+
 
 
 
