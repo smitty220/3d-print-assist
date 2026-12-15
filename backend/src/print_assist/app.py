@@ -1165,6 +1165,40 @@ def export_batch(body: BatchIn) -> Response:
                     headers={"Content-Disposition": f'attachment; filename="{name}"', "X-Saved-Path": str(folder)})
 
 
+@app.get("/api/doctor")
+def get_print_doctor() -> dict:
+    """Built-in Print Doctor + Smart Tool Advisor: health score, deep printability diagnostics,
+    context-aware tool recommendations, and 1-click deterministic fix recipes."""
+    from .doctor import diagnose_workspace
+
+    return diagnose_workspace(ws())
+
+
+class DoctorFixIn(BaseModel):
+    action_id: str = ""
+    target_id: str = ""
+    params: dict[str, Any] = Field(default_factory=dict)
+    fix_all_safe: bool = False
+
+
+@app.post("/api/doctor/fix")
+def run_print_doctor_fix(body: DoctorFixIn, x_actor: str = Header(USER)) -> dict:
+    """Execute one or all safe deterministic Print Doctor fixes with full undo-checkpoint integration."""
+    from .doctor import apply_doctor_fix
+
+    try:
+        return apply_doctor_fix(
+            ws(),
+            x_actor,
+            action_id=body.action_id,
+            target_id=body.target_id,
+            params=body.params,
+            fix_all_safe=body.fix_all_safe,
+        )
+    except (ValueError, ChangeRefused) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 @app.get("/api/layout")
 def print_layout() -> dict:
     """The print layout as the export would lay it out: plates, their objects' boxes, problems, unplaced solids."""

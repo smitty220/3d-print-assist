@@ -118,6 +118,61 @@ export interface FileState {
   redo?: string | null
 }
 
+export interface DoctorAction {
+  id: string
+  label: string
+  summary: string
+  kind: 'instant' | 'ai' | 'view'
+  tool: string
+  target_id: string
+  params: Record<string, unknown>
+  safe_auto: boolean
+  ai_prompt: string
+}
+
+export interface DoctorIssue {
+  id: string
+  code: string
+  severity: 'warn' | 'fail'
+  title: string
+  detail: string
+  target_id: string
+  slicer_tip: string
+  actions: DoctorAction[]
+}
+
+export interface ToolRecommendation {
+  id: string
+  title: string
+  reason: string
+  category: 'repair' | 'finish' | 'inspect' | 'workflow'
+  action: DoctorAction
+}
+
+export interface DoctorReport {
+  score: number
+  grade: 'ready' | 'attention' | 'blocked'
+  summary: string
+  mode: CreationMode
+  has_geometry: boolean
+  can_auto_fix_count: number
+  issues: DoctorIssue[]
+  advisor: ToolRecommendation[]
+  metrics: Record<string, unknown>
+}
+
+export interface DoctorFixResult {
+  applied: string[]
+  message: string
+  score_before?: number
+  score_after?: number
+  can_undo?: boolean
+  undo_label?: string | null
+  tree: Tree
+  checks: Checks
+  doctor: DoctorReport
+}
+
 export interface DesignInfo { slug: string; name: string; modified: number; thumbnail: boolean; recovery: boolean }
 
 export interface Version { id: string; at: string; message: string }
@@ -594,6 +649,11 @@ export const api = {
     return { ...r, parts: r.parts.map((p) => ({ name: p.name, positions: decode(p.positions, Float32Array), indices: decode(p.indices, Uint32Array) })) }
   },
   layout: () => get<LayoutReport>('/layout'),
+  doctor: () => get<DoctorReport>('/doctor'),
+  doctorFix: (body: { action_id?: string; target_id?: string; params?: Record<string, unknown>; fix_all_safe?: boolean }) =>
+    send<DoctorFixResult>('POST', '/doctor/fix', body),
+  renderUrl: (view = 'sheet', size = 1200, bust?: string | number) =>
+    `/api/render?view=${encodeURIComponent(view)}&size=${size}${bust !== undefined ? `&t=${encodeURIComponent(String(bust))}` : ''}`,
   plateMesh: async (n: number): Promise<PlateMesh> => {
     type Raw = Omit<PlateMesh, 'objects'> & { objects: { id: string; name: string; copy: number; box: number[]; parts: { body: string; color: string | null; positions: string; indices: string }[] }[] }
     const r = await get<Raw>(`/layout/plates/${n}/mesh`)

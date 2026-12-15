@@ -2,7 +2,7 @@
 // print checks along the bottom. The backend owns the model; this keeps a copy of its tree and last good part, refreshed
 // whenever the server says something changed (server-sent events), whoever changed it — you, Claude Code or the chat.
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { api, type Activity, type AiStatus, type Checks, type Concept, type CreationMode, type DesignInfo, type FeatureSpec, type FileState, type Finding, type FontInfo, type ImageInfo, type MlStatus, type Op, type PartState, type PlateMesh, type Printer, type Project, type SlicerInfo, type Tree } from './api'
+import { api, type Activity, type AiStatus, type Checks, type Concept, type CreationMode, type DesignInfo, type DoctorAction, type DoctorReport, type FeatureSpec, type FileState, type Finding, type FontInfo, type ImageInfo, type MlStatus, type Op, type PartState, type PlateMesh, type Printer, type Project, type SlicerInfo, type Tree } from './api'
 import { AiPanel } from './ai/AiPanel'
 import { ConceptView } from './ai/ConceptView'
 import { PhotoView } from './ai/PhotoView'
@@ -45,6 +45,9 @@ export default function App() {
   const [printers, setPrinters] = useState<Printer[]>([])
   const [slicers, setSlicers] = useState<SlicerInfo[]>([])
   const [checks, setChecks] = useState<Checks | null>(null)
+  const [doctor, setDoctor] = useState<DoctorReport | null>(null)
+  const [doctorBusyId, setDoctorBusyId] = useState<string | null>(null)
+  const [doctorMessage, setDoctorMessage] = useState<string | null>(null)
   const [activity, setActivity] = useState<Activity[]>([])
   const [concepts, setConcepts] = useState<Concept[]>([])
   const [images, setImages] = useState<ImageInfo[]>([])
@@ -126,9 +129,9 @@ export default function App() {
       seen.current = { slug: '', rev: -1, built: -1, activity: -1, hash: '' }
       return
     }
-    const [p, c, f, pr, sl, t, pt, ch, a, act] = await Promise.all([api.project(), api.catalog(), api.fonts(), api.printers(),
-      api.slicers(), api.tree(), api.part(), api.checks(), api.aiStatus(), api.activity()])
-    setProject(p); setCatalog(c); setFonts(f); setPrinters(pr); setSlicers(sl); setTree(t); setPart(pt); setChecks(ch); setAi(a); setActivity(act)
+    const [p, c, f, pr, sl, t, pt, ch, doc, a, act] = await Promise.all([api.project(), api.catalog(), api.fonts(), api.printers(),
+      api.slicers(), api.tree(), api.part(), api.checks(), api.doctor().catch(() => null), api.aiStatus(), api.activity()])
+    setProject(p); setCatalog(c); setFonts(f); setPrinters(pr); setSlicers(sl); setTree(t); setPart(pt); setChecks(ch); setDoctor(doc); setAi(a); setActivity(act)
     api.concepts().then(setConcepts).catch(() => {})
     api.images().then(setImages).catch(() => {})
     seen.current = { slug: p.slug, rev: t.rev, built: t.built_rev, activity: act.length, hash: a.design_hash ?? '' }
@@ -165,6 +168,7 @@ export default function App() {
         if (s.built_rev !== k.built || hashChanged) {
           api.part().then(setPart).catch(() => {})
           api.checks().then(setChecks).catch(() => {})
+          api.doctor().then(setDoctor).catch(() => {})
         }
         if (s.activity !== k.activity) {
           api.activity().then(setActivity).catch(() => {})
@@ -187,6 +191,7 @@ export default function App() {
       api.tree().then(setTree).catch(() => {})
       api.part().then(setPart).catch(() => {})
       api.checks().then(setChecks).catch(() => {})
+      api.doctor().then(setDoctor).catch(() => {})
       api.activity().then(setActivity).catch(() => {})
       api.concepts().then(setConcepts).catch(() => {})
       api.file().then(setFile).catch(() => {})
@@ -420,10 +425,70 @@ export default function App() {
     else api.tree().then(setTree).catch(() => {})
     api.part().then(setPart).catch(() => {})
     api.checks().then(setChecks).catch(() => {})
+    api.doctor().then(setDoctor).catch(() => {})
     api.file().then(setFile).catch(() => {})
     api.aiStatus().then(setAi).catch(() => {})
     api.activity().then(setActivity).catch(() => {})
   }, [])
+
+  const runDoctorAction = useCallback(async (action: DoctorAction) => {
+    if (action.kind === 'ai') {
+      if (ai?.chat.running) return
+      if (rightPanel.collapsed) rightPanel.setCollapsed(false)
+      setFrontPanel('right')
+      const prompt = action.ai_prompt || action.summary || action.label
+      await run(async () => {
+        if (ai?.mode !== 'api') await api.settings({ ai_mode: 'api' })
+        await api.chat(prompt)
+      })
+      api.aiStatus().then(setAi).catch(() => {})
+      return
+    }
+    if (action.kind !== 'instant') return
+    const key = `${action.id}:${action.target_id}`
+    setDoctorBusyId(key)
+    setDoctorMessage(null)
+    try {
+      const res = await run(
+        () => api.doctorFix({ action_id: action.id, target_id: action.target_id, params: action.params }),
+        `Print Doctor: ${action.label}…`,
+      )
+      if (res) {
+        setTree(res.tree)
+        setChecks(res.checks)
+        setDoctor(res.doctor)
+        setDoctorMessage(res.message)
+        api.part().then(setPart).catch(() => {})
+        api.file().then(setFile).catch(() => {})
+        api.activity().then(setActivity).catch(() => {})
+        api.aiStatus().then(setAi).catch(() => {})
+        say(res.message)
+      }
+    } finally {
+      setDoctorBusyId(null)
+    }
+  }, [ai?.chat.running, ai?.mode, rightPanel, run, say])
+
+  const runDoctorFixAllSafe = useCallback(async () => {
+    setDoctorBusyId('__all__')
+    setDoctorMessage(null)
+    try {
+      const res = await run(() => api.doctorFix({ fix_all_safe: true }), 'Print Doctor: applying safe fixes…')
+      if (res) {
+        setTree(res.tree)
+        setChecks(res.checks)
+        setDoctor(res.doctor)
+        setDoctorMessage(res.message)
+        api.part().then(setPart).catch(() => {})
+        api.file().then(setFile).catch(() => {})
+        api.activity().then(setActivity).catch(() => {})
+        api.aiStatus().then(setAi).catch(() => {})
+        say(res.message)
+      }
+    } finally {
+      setDoctorBusyId(null)
+    }
+  }, [run, say])
 
   const buildFixCheckPrompt = (f: Finding): string => {
     const statusLabel = f.status === 'fail' ? 'failed' : 'warning'
@@ -735,7 +800,7 @@ export default function App() {
   const activePrinter = project?.settings.printer ?? ''
   const activeSlicer = project?.settings.slicer || slicers.find((s) => s.installed)?.id || slicers[0]?.id || 'prusaslicer'
   const onPrinter = (id: string) => {
-    run(() => api.settings({ printer: id })).then(() => Promise.all([api.project().then(setProject), api.checks().then(setChecks), api.tree().then(setTree)]))
+    run(() => api.settings({ printer: id })).then(() => Promise.all([api.project().then(setProject), api.checks().then(setChecks), api.doctor().then(setDoctor), api.tree().then(setTree)]))
   }
   const onSlicer = (id: string) => {
     run(() => api.settings({ slicer: id })).then(() => api.project().then(setProject))
@@ -812,13 +877,16 @@ export default function App() {
             {mode === 'sketch' && <div ref={setTreeHost} />}
             {mode === 'plates' && <PlatesPane tree={tree} plate={plateNo} onPlate={setPlateNo} slicers={slicers} slicer={activeSlicer} onError={setError}
               onFixProblem={fixPlateProblem} aiBusy={Boolean(ai?.chat.running || fixingCheckKey)} />}
-            {mode === 'export' && <ExportPane tree={tree} checks={checks} printers={printers} printer={activePrinter}
+            {mode === 'export' && <ExportPane tree={tree} checks={checks} doctor={doctor} doctorBusyId={doctorBusyId}
+              doctorMessage={doctorMessage} onRunDoctorAction={runDoctorAction} onFixAllSafe={runDoctorFixAllSafe}
+              onRefreshDoctor={() => { api.doctor().then(setDoctor).catch(() => {}); api.checks().then(setChecks).catch(() => {}) }}
+              onUndo={undo} printers={printers} printer={activePrinter}
               onPrinter={onPrinter} slicers={slicers} slicer={activeSlicer} onSlicer={onSlicer}
               onAddPrinter={async (p) => {
                 const created = await run(() => api.createPrinter(p))
                 if (!created) return
                 await api.settings({ printer: created.id })
-                await Promise.all([api.printers().then(setPrinters), api.project().then(setProject), api.checks().then(setChecks), api.tree().then(setTree)])
+                await Promise.all([api.printers().then(setPrinters), api.project().then(setProject), api.checks().then(setChecks), api.doctor().then(setDoctor), api.tree().then(setTree)])
               }}
               onOps={onOps} preview={preview} onPreview={setPreview} onError={setError}
               onFixCheck={fixCheck} aiBusy={Boolean(ai?.chat.running || fixingCheckKey)} fixingCheckKey={fixingCheckKey} />}
@@ -1006,7 +1074,22 @@ export default function App() {
       </main>
 
       <footer className="foot" aria-label="Print checks">
-        <span className="lbl">Print checks</span>
+        <button
+          type="button"
+          className={`ck ck-btn doctor-foot-btn ${doctor?.grade === 'blocked' ? 'fail' : doctor?.grade === 'attention' ? 'warn' : 'ok'}`}
+          title={doctor ? `Print Doctor (${doctor.score}/100): ${doctor.summary}` : 'Open Print Doctor & Smart Tool Advisor'}
+          onClick={() => {
+            setMode('export')
+            if (leftPanel.collapsed) leftPanel.setCollapsed(false)
+          }}
+        >
+          <Icon name={doctor?.grade === 'blocked' ? 'fail' : doctor?.grade === 'attention' ? 'warn' : 'bolt'} size={12} width={2.2} />
+          <span>
+            Print Doctor{doctor ? ` · ${doctor.score}` : ''}
+            {doctor && doctor.can_auto_fix_count > 0 ? ` (${doctor.can_auto_fix_count} fix${doctor.can_auto_fix_count === 1 ? '' : 'es'})` : ''}
+          </span>
+        </button>
+        <span className="lbl">Checks</span>
         {(checks?.part ?? []).filter((f) => f.code !== 'rules').slice(0, 5).map((f, i) => (
           f.status !== 'ok' ? (
             <button

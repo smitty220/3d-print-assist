@@ -145,6 +145,31 @@ def run_checks() -> str:
 
 
 @mcp.tool()
+def print_doctor(apply_fix_id: str = "", target_id: str = "", fix_all_safe: bool = False) -> str:
+    """Built-in Print Doctor & Smart Tool Advisor: diagnoses printability health (0-100 score), surface spike roughness,
+    Z=0 bed contact, overhang re-orientation opportunities, bed overflow, stale builds, and missing filaments, and lists
+    ranked 1-click deterministic fixes (`action_id`).
+    - Call with no arguments to inspect the full diagnosis & smart tool recommendations.
+    - Pass `apply_fix_id` (e.g. "surgical_spike_cleanup", "seat_flat_on_bed", "add_display_base", "fit_to_printer_bed",
+      "optimize_orientation", "rebuild_model", "assign_default_filaments") or `fix_all_safe=True` to execute instant,
+      undoable deterministic repairs immediately!"""
+    if fix_all_safe or apply_fix_id.strip():
+        return _text(
+            _call(
+                "POST",
+                "/api/doctor/fix",
+                json={
+                    "action_id": apply_fix_id.strip(),
+                    "target_id": target_id.strip(),
+                    "fix_all_safe": bool(fix_all_safe),
+                },
+                headers=ACTOR,
+            )
+        )
+    return _text(_call("GET", "/api/doctor"))
+
+
+@mcp.tool()
 def list_faces(body: str = "B1") -> str:
     """The faces of a body as built: index, name (e.g. F1.end, F1.side, F2.inner), type, centre, normal, area. Use an
     index with pick_face to target a face (shell openings, text, a sketch on a face)."""

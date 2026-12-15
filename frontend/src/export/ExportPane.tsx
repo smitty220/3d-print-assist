@@ -2,14 +2,22 @@
 // the variants table (sizes) and colorways (colour sets), the print checks, and the files: one now, or every
 // variant in every colorway in one zip.
 import { useEffect, useRef, useState } from 'react'
-import type { Checks, Colorway, Finding, Op, Printer, SlicerInfo, Tree, Variant } from '../api'
+import type { Checks, Colorway, DoctorAction, DoctorReport, Finding, Op, Printer, SlicerInfo, Tree, Variant } from '../api'
 import { api } from '../api'
 import { Icon } from '../ui/icons'
 import { Spinner } from '../ui/Spinner'
+import { PrintDoctor } from './PrintDoctor'
 
 interface Props {
   tree: Tree
   checks: Checks | null
+  doctor: DoctorReport | null
+  doctorBusyId: string | null
+  doctorMessage: string | null
+  onRunDoctorAction: (action: DoctorAction) => void
+  onFixAllSafe: () => void
+  onRefreshDoctor: () => void
+  onUndo?: () => void
   printers: Printer[]
   printer: string
   onPrinter: (id: string) => void
@@ -53,7 +61,31 @@ function Field({ value, label, onCommit, placeholder, className }: { value: stri
   )
 }
 
-export function ExportPane({ tree, checks, printers, printer, onPrinter, slicers, slicer, onSlicer, onAddPrinter, onOps, preview, onPreview, onError, onFixCheck, aiBusy, fixingCheckKey }: Props) {
+export function ExportPane({
+  tree,
+  checks,
+  doctor,
+  doctorBusyId,
+  doctorMessage,
+  onRunDoctorAction,
+  onFixAllSafe,
+  onRefreshDoctor,
+  onUndo,
+  printers,
+  printer,
+  onPrinter,
+  slicers,
+  slicer,
+  onSlicer,
+  onAddPrinter,
+  onOps,
+  preview,
+  onPreview,
+  onError,
+  onFixCheck,
+  aiBusy,
+  fixingCheckKey,
+}: Props) {
   const why = tree.stale ? 'Update the model first' : tree.failed ? 'A feature failed: fix it first' : null
   const prof = printers.find((p) => p.id === printer)
   const slots = prof ? prof.nozzles.reduce((n, z) => n + z.slots, 0) : 4
@@ -108,8 +140,32 @@ export function ExportPane({ tree, checks, printers, printer, onPrinter, slicers
     }
   }
 
+  const instantFixForCheck = (code: string): DoctorAction | null => {
+    if (!doctor) return null
+    for (const iss of doctor.issues) {
+      if (iss.code === code) {
+        const inst = iss.actions.find((a) => a.kind === 'instant')
+        if (inst) return inst
+      }
+    }
+    return null
+  }
+
   return (
     <div className="exportpane">
+      <PrintDoctor
+        doctor={doctor}
+        rev={tree.rev}
+        busyActionId={doctorBusyId}
+        lastMessage={doctorMessage}
+        canUndo={Boolean(tree.undo)}
+        aiBusy={aiBusy}
+        onRunFix={onRunDoctorAction}
+        onFixAllSafe={onFixAllSafe}
+        onUndo={onUndo}
+        onRefresh={onRefreshDoctor}
+      />
+
       <h2>Printer</h2>
       <div className="xfield">
         <select aria-label="Printer profile" value={printer} onChange={(e) => onPrinter(e.target.value)}>
@@ -202,24 +258,44 @@ export function ExportPane({ tree, checks, printers, printer, onPrinter, slicers
           const needsFix = f.status !== 'ok'
           const key = `${f.code}:${f.title}`
           const isFixing = Boolean(aiBusy && fixingCheckKey === key)
+          const instantFix = needsFix ? instantFixForCheck(f.code) : null
+          const instantKey = instantFix ? `${instantFix.id}:${instantFix.target_id}` : ''
+          const instantRunning = Boolean(instantFix && doctorBusyId === instantKey)
           return (
             <li key={`${f.code}-${i}`} className={`check-item ${f.status}`}>
               <Icon name={MARK[f.status][0]} size={14} color={MARK[f.status][1]} width={2} />
               <div className="check-body">
                 <div className="check-head">
                   <b>{f.title}</b>
-                  {needsFix && onFixCheck && (
-                    <button
-                      type="button"
-                      className={`btn sm fix-check-btn ${f.status}`}
-                      disabled={Boolean(aiBusy)}
-                      aria-label={`Fix It: ${f.title}`}
-                      title={aiBusy ? 'AI is currently working…' : `Prompt AI to fix ${f.title}`}
-                      onClick={() => onFixCheck(f)}
-                    >
-                      {isFixing ? <Spinner size={11} decorative /> : <Icon name="wrench" size={11} width={2} />}
-                      <span>{isFixing ? 'Fixing…' : 'Fix It'}</span>
-                    </button>
+                  {needsFix && (
+                    <span className="check-head-acts">
+                      {instantFix && (
+                        <button
+                          type="button"
+                          className="btn sm doctor-act-btn instant"
+                          disabled={Boolean(doctorBusyId)}
+                          aria-label={`${instantFix.label}: ${f.title}`}
+                          title={instantFix.summary}
+                          onClick={() => onRunDoctorAction(instantFix)}
+                        >
+                          {instantRunning ? <Spinner size={11} decorative /> : <Icon name="bolt" size={11} width={2.2} />}
+                          <span>{instantRunning ? 'Fixing…' : instantFix.label}</span>
+                        </button>
+                      )}
+                      {onFixCheck && (
+                        <button
+                          type="button"
+                          className={`btn sm fix-check-btn ${f.status}`}
+                          disabled={Boolean(aiBusy)}
+                          aria-label={`Ask AI to fix ${f.title}`}
+                          title={aiBusy ? 'AI is currently working…' : `Prompt AI to fix ${f.title}`}
+                          onClick={() => onFixCheck(f)}
+                        >
+                          {isFixing ? <Spinner size={11} decorative /> : <Icon name="wrench" size={11} width={2} />}
+                          <span>{isFixing ? 'Fixing…' : instantFix ? 'Ask AI' : 'Fix It'}</span>
+                        </button>
+                      )}
+                    </span>
                   )}
                 </div>
                 <div className="nm">{f.detail}</div>

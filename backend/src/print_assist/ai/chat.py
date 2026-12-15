@@ -50,7 +50,7 @@ _AGY_SYSTEM_PREAMBLE = (
     "You are the hybrid CAD & 3D-printing assistant inside 3D Print Assist.\n"
     "STRICT TOOL RULES:\n"
     "1. Call tools from the `3d-print-assist` MCP server (get_guide, get_model, get_feature_catalog, "
-    "apply_changes, update, render_preview, run_checks, print_layout, list_faces, pick_face, list_fonts, "
+    "apply_changes, update, render_preview, run_checks, print_doctor, print_layout, list_faces, pick_face, list_fonts, "
     "list_concepts, propose_concept, look_at_concept, set_creation_mode, propose_character_design, "
     "build_blender_character, sculpt_character, wait_for_character_job, inspect_sculpt_anatomy, update_mesh_prep, "
     "generate_image, list_images, look_at_image, list_references, look_at_reference, section_reference, add_reference, "
