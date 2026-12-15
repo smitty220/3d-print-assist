@@ -80,7 +80,14 @@ export function ConceptView({ concept: c, concepts, onSelectConcept, hideAnswerI
         )}
         <span className={`chip cstat ${c.status}`}>{STATUS[c.status]}</span>
         {(c.views && c.views.length > 0) ? (
-          <span className="chip">{`${c.views.length} Views · ${c.views.join(' / ')}`}</span>
+          <span
+            className="chip"
+            title={`${c.views.length} Views: ${c.views.join(' · ')}`}
+          >
+            {c.views.length > 4
+              ? `${c.views.length} Views · ${c.views.slice(0, 4).join(' / ')} + ${c.views.length - 4} more`
+              : `${c.views.length} Views · ${c.views.join(' / ')}`}
+          </span>
         ) : (
           isCharacter && <span className="chip">Character Design</span>
         )}

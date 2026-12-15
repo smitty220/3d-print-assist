@@ -118,9 +118,10 @@ def update() -> str:
 
 @mcp.tool()
 def render_preview(view: str = "sheet", size: int = 960) -> Image | str:
-    """A shaded picture of the last good build. Defaults to `view="sheet"` (a 2x2 4-view sheet showing 3/4 ISO, Side on
-    Z=0 build plate, Top, and Bottom Z=0 bed contact!). Individual views also supported: iso, front, back, left, right,
-    top, bottom, or a plate of the print layout ("plate1", "plate1-top", "plate1-bottom"). Look after every change."""
+    """A shaded picture of the last good build. Defaults to `view="sheet"`: in Character Mode renders an 8-view (4x2)
+    sheet showing Front, Back, Left Side, and Right Side on Z=0 + 3/4 ISO, Top, Bottom Z=0 emerald bed contact, and
+    Printability & Dimensions spec! Individual views also supported: iso, front, back, left, right, top, bottom, or a
+    plate of the print layout ("plate1", "plate1-top", "plate1-bottom"). Look after every change."""
     r = _call("GET", "/api/render", params={"view": view, "size": size})
     if isinstance(r, dict):
         return _text(r)
@@ -266,7 +267,9 @@ def propose_character_design(
     blender_script: str = "",
     posed_script: str = "",
 ) -> str:
-    """Character Mode Engineer-Grade 4-View Design Document (`K#.png`, shown in the Design tab, never in Photos):
+    """Character Mode Engineer-Grade 8-View Design Document (`K#.png`, shown in the Design tab, never in Photos) —
+    MANDATORY DIRECTIVE: ALWAYS shows Front, Back, Left Side, and Right Side across Row 1 plus the engineering/printability
+    views across Row 2!
     - **PREFERRED FOR MULTI-LIMB FLEXIS (scorpions, spiders, crabs, lobsters, octopuses, dragons, insects — ANY creature
       with individually jointed legs, claws/pincers, wings, or an upward-curling tail)**:
       Pass `blender_script` (flat Z=0 print-in-place Blender model; `bpy` and all `pa_blender_lib` helpers are
@@ -281,14 +284,15 @@ def propose_character_design(
         * `pa_assign_color(obj, part_name, hex_color, filament=1..5)`
         * `pa_pose_chain(objs, pivots_x, pitch_deg_each=26.0, yaw_deg_each=0.0, pivot_z=3.6)` (use in `posed_script`! Positive `pitch_deg_each` auto-curls the tail UPWARD over the back; `yaw_deg_each` swings side-to-side!)
         * `pa_pose_limb(objs, pivot_xy, yaw_deg=14.0)` (use in `posed_script` to spread claws/legs dynamically!)
-      Renders a real 3D 4-view blueprint: (1) 3/4 Hero — Flexed/Curled in Action, (2) Side on Z=0 + exact mm dims & motion
-      arrow, (3) Top View showing all print-in-place joints & L×W mm footprint, (4) Bottom Z=0 emerald bed pads + 4:1
+      Renders a real 3D 8-view blueprint: Row 1 = Front (Z=0), Back (Z=0), Left Side (Z=0 & mm dims + motion arc), Right Side (Z=0);
+      Row 2 = 3/4 Hero (Flexed/Curled in Action), Top View (all joints & L×W footprint), Bottom Z=0 emerald bed pads, and 4:1
       vector hinge cutaways. Also returns live `printability` telemetry (`seated_count`, `floating_count`, `dimensions_mm`)!
       When approved, `sculpt_character(concept_id="K#")` installs that exact 3D model in < 1s!
     - **For single-spine organic flexis / Pixar figurines / busts / keychains / magnets / planters**:
-      Omit `blender_script` to generate a crisp 4-panel concept sheet with clean shadow-free Z=0 profile, mm scale dims,
-      and 4:1 hinge/overhang specs (`K#_clean.png` preserved for sculpting).
-    ALWAYS call `look_at_concept(id="K#")` after this finishes (or after `wait_for_character_job`) to visually verify every panel!
+      Omit `blender_script` (keeping `turnaround=True` default!) to generate a crisp 8-panel concept sheet with consistent
+      Front, Back, Left Side, and Right Side views + Z=0 width/depth elevation dims, overhang analysis, and footprint/hinge specs
+      (`K#_clean.png` preserved for sculpting).
+    ALWAYS call `look_at_concept(id="K#")` after this finishes (or after `wait_for_character_job`) to visually verify all 8 panels!
     If this returns `status: "running"`, call `wait_for_character_job(wait_s=40)` until `status == "done"`."""
     out = _call(
         "POST",
@@ -463,7 +467,7 @@ def build_blender_character(
 
     Pass `replace_sculpt_id="M1"` when revising an existing character so the viewport updates cleanly in place!
     Leave `target_height_mm=0.0` to keep your exact mm script coordinates (or set e.g. `80.0` to rescale uniformly).
-    After calling this, ALWAYS call `render_preview(view="sheet")` + `run_checks` to visually inspect all 4 views!"""
+    After calling this, ALWAYS call `render_preview(view="sheet")` + `run_checks` to visually inspect all 8 views (Front, Back, Left, Right + ISO, Top, Bottom, Spec)!"""
     return _text(_call(
         "POST",
         "/api/character/blender",
@@ -545,8 +549,9 @@ def update_mesh_prep(
 ) -> str:
     """Instantly adjust hybrid CAD print-engineering & finishing on an existing Character Mode sculpt (`id`, e.g. "M1")
     in < 1s without re-running the 3D AI sculptor:
-    - Print-Ready Surface Cleanup (`print_cleanup`): `"auto"` (default OpenVDB spike/fuzz removal + smoothing),
-      `"strong"` (heavier smoothing & thicker minimum feature size for fuzzy/spiky sculpts), `"gentle"`, or `"off"`.
+    - Print-Ready Surface Cleanup (`print_cleanup`): `"auto"` (default texture-preserving surgical spike & jagged-noise
+      cleanup that keeps crisp sculpted details intact while eliminating floating debris & razor spikes), `"gentle"`
+      (lightest needle-only cleanup), `"strong"` (optional OpenVDB remesh for severely noisy meshes), or `"off"`.
     - Fin-Safe Print-in-Place Flexi Articulation: set `flexi_segments` (auto-solves fin-free cut zones so pectoral fins,
       dorsal fins, limbs, and tail fins are never cut in half, with tail-safe bed seating) or pass `flexi_cuts_pct`
       (e.g. `[35.5, 60.1, 74.9]`, pass `[]` to use auto fin-safe solver) for explicit cut positions along the spine.

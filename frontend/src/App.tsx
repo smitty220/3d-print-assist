@@ -306,7 +306,7 @@ export default function App() {
       if (note.trim() && (ai?.mode === 'api' || !ai?.chat.running)) {
         if (ai?.mode !== 'api') await api.settings({ ai_mode: 'api' })
         const toolHint = (c.mode === 'character' || Boolean(c.image_file))
-          ? `propose_character_design (for multi-limb articulated flexis like scorpions/spiders/crabs/octopuses, pass blender_script + a short posed_script snippet using pa_pose_chain/pa_pose_limb so the revised 4-view Design Document shows real 3D flexed motion & Z=0 printability; for 2D concepts, omit from_concept_id when regenerating a new silhouette and only pass from_concept_id="${c.id}" when keeping the same character likeness). Inspect via look_at_concept before replying`
+          ? `propose_character_design (keeping turnaround=True so the revised 8-view Character Design Document shows Front, Back, Left Side, and Right Side plus the engineering views; for multi-limb articulated flexis like scorpions/spiders/crabs/octopuses, pass blender_script + a short posed_script snippet using pa_pose_chain/pa_pose_limb; for 2D concepts, omit from_concept_id when regenerating a new silhouette and only pass from_concept_id="${c.id}" when keeping the same character likeness). Inspect all 8 views via look_at_concept before replying`
           : 'propose_concept'
         await api.chat(`Revise concept ${c.id} ("${c.title}"): ${note.trim()}. Use ${toolHint}.`)
       }
@@ -431,7 +431,7 @@ export default function App() {
     if (hasSculpts || creationMode === 'character') {
       const sculptIds = tree?.sculpts?.map((s) => s.id).join(', ') || 'M1'
       if (f.code === 'overhang') {
-        return `Fix print check "${f.title}" (${statusLabel}): ${f.detail}. Inspect the current 3D model (${sculptIds}) with render_preview(view="sheet") and inspect_sculpt_anatomy, run print-ready spike/surface cleanup via update_mesh_prep(id="${tree?.sculpts?.[0]?.id || 'M1'}", print_cleanup="strong") and reduce or eliminate steep >45° overhangs (adjust orientation/base with update_mesh_prep, or revise into a compact tucked vinyl-toy pose if limbs/props overhang heavily), then verify with render_preview(view="sheet") and run_checks.`
+        return `Fix print check "${f.title}" (${statusLabel}): ${f.detail}. Inspect all 8 views (Front, Back, Left, Right + ISO/Top/Bottom) of the current 3D model (${sculptIds}) with render_preview(view="sheet") and inspect_sculpt_anatomy, keep crisp sculpted texture intact (use texture-preserving print_cleanup="auto" rather than over-smoothing!), and reduce steep >45° overhangs (adjust orientation/base with update_mesh_prep, or revise into a compact tucked collectible pose if limbs/props overhang heavily), then verify with render_preview(view="sheet") and run_checks.`
       }
       if (f.code === 'bed_contact') {
         return `Fix print check "${f.title}" (${statusLabel}): ${f.detail}. Inspect the current 3D model (${sculptIds}) with render_preview(view="sheet"), seat every part/segment flat on the Z=0 build plate with solid first-layer contact (e.g. increase flatten_bottom_mm or add a flat base via update_mesh_prep, or re-seat floating segments at Z=0 in build_blender_character), then verify with render_preview(view="sheet") and run_checks so bed_contact is ok.`

@@ -133,7 +133,7 @@ try:
         ms.apply_filter("meshing_remove_duplicate_vertices")
         ms.apply_filter("meshing_remove_duplicate_faces")
         ms.apply_filter("meshing_remove_unreferenced_vertices")
-        ms.apply_filter("apply_coord_taubin_smoothing", lambda_=0.45, mu=-0.47, stepsmoothnum=4)
+        ms.apply_filter("apply_coord_taubin_smoothing", lambda_=0.32, mu=-0.34, stepsmoothnum=2)
     except Exception:
         pass
     max_faces = int(cfg.get("max_faces", 65000))

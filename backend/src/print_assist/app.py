@@ -1413,6 +1413,7 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
     from .ml.painter import (
         PainterError,
         generate_character_design_image,
+        generate_character_orthographic_views,
         prepare_quad_turnaround_sheet,
         render_flexi_concept_preview,
         resolve_character_style,
@@ -1507,7 +1508,16 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
                 draft_glb_bytes=draft_glb_bytes,
                 image_ext=".png",
                 reference_photos=body.reference_photos,
-                views=["3/4 hero (flexed)", "side (Z=0 & dims)", "top (all joints)", "bottom Z=0 + 4:1 hinge section"],
+                views=[
+                    "front (Z=0)",
+                    "back (Z=0)",
+                    "left side (Z=0 & dims)",
+                    "right side (Z=0)",
+                    "3/4 hero (flexed)",
+                    "top (all joints)",
+                    "bottom (Z=0 bed pads)",
+                    "4:1 hinge sections",
+                ],
                 style=resolved_style,
                 flexi_segments=max(int(pr_info.get("component_count", 0)), body.flexi_segments),
                 flexi_cuts_pct=[],
@@ -1526,8 +1536,8 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
                 warnings.append("Draft mesh has non-manifold edges; inspect and verify booleans.")
             if resolved_style == "flexi" and posed_parts is None and int(pr_info.get("component_count", 1)) > 1:
                 warnings.append(
-                    "No `posed_script` snippet provided — Panel 1 shows the flat print pose instead of flexed/curled "
-                    "motion. Pass a 2–5 line `posed_script` using `pa_pose_chain` / `pa_pose_limb` so Panel 1 proves motion!"
+                    "No `posed_script` snippet provided — Panel 5 shows the flat print pose instead of flexed/curled "
+                    "motion. Pass a 2–5 line `posed_script` using `pa_pose_chain` / `pa_pose_limb` so Panel 5 proves motion!"
                 )
             out = c.model_dump(exclude={"svg"})
             out["printability"] = {
@@ -1542,7 +1552,7 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
             if warnings:
                 out["warnings"] = warnings
             out["next"] = (
-                f"Call look_at_concept(id={c.id!r}) to inspect this 4-view Design Document visually. "
+                f"Call look_at_concept(id={c.id!r}) to inspect all 8 views (Front, Back, Left, Right + 3/4 Hero, Top, Bottom Z=0, 4:1 Hinges) visually. "
                 + (
                     "Fix the printability warnings above and re-propose before asking the user to approve."
                     if warnings
@@ -1551,15 +1561,20 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
             )
             return out
 
+        ortho_views: dict[str, bytes] = {}
         if src_c is not None and src_clean_path is not None and not body.repaint:
             raw_png_bytes = src_clean_path.read_bytes()
             raw_views = ["front"]
+            for side_k in ("back", "left", "right"):
+                sp = w.concepts.folder / f"{src_c.id}_{side_k}.png"
+                if sp.is_file():
+                    ortho_views[side_k] = sp.read_bytes()
         else:
             eff_refs = list(ref_paths)
             if not eff_refs and src_clean_path is not None:
                 eff_refs = [src_clean_path]
-            # Always generate ONE crisp centered 3/4 Studio Hero from FLUX (`turnaround=False`) so FLUX.1-Kontext
-            # never hallucinates an 8-character crowd; `prepare_quad_turnaround_sheet` builds the 4-panel Engineer-Grade sheet!
+            # Always generate ONE crisp centered Front/Hero from FLUX (`turnaround=False`) so FLUX.1-Kontext
+            # never hallucinates an 8-character crowd; then synthesize consistent Back, Left & Right orthographic views!
             raw_png_bytes, raw_views = generate_character_design_image(
                 prompt=body.prompt,
                 ref_paths=eff_refs or None,
@@ -1568,6 +1583,22 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
                 steps=body.steps,
                 seed=body.seed,
             )
+
+        # Synthesize consistent Back / Left Side / Right Side views when turnaround=True (Character Mode directive!)
+        want_ortho = bool(body.turnaround) and len(ortho_views) < 3
+        in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        force_ortho = os.environ.get("PRINT_ASSIST_FORCE_ORTHO") == "1"
+        if want_ortho and (not in_pytest or force_ortho):
+            try:
+                ortho_views = generate_character_orthographic_views(
+                    body.prompt or body.title,
+                    raw_png_bytes,
+                    style=resolved_style,
+                    steps=min(8, max(6, body.steps // 2)),
+                    seed=body.seed,
+                )
+            except Exception:  # noqa: BLE001
+                ortho_views = {}
 
         if resolved_style == "flexi":
             # Ensure clean_png_bytes is a single hero character (extract top-left if source happened to be a 4-grid)
@@ -1578,12 +1609,26 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
                 flexi_segments=eff_segs,
                 flexi_cuts_pct=body.flexi_cuts_pct or None,
                 subject=combined_text,
+                ortho_views=ortho_views or None,
             )
             final_segs = (len(cuts_pct) + 1) if cuts_pct else eff_segs
-            views = ["3/4 hero (flexi)", "side on Z=0 (ghosted hinges)", "hinge section 4:1", "swing / limb section"]
+            views = (
+                [
+                    "front",
+                    "back",
+                    "left side",
+                    "right side",
+                    "3/4 hero (flexi)",
+                    "side on Z=0 (hinges)",
+                    "hinge section 4:1",
+                    "swing / limb section",
+                ]
+                if len(ortho_views) >= 3
+                else ["3/4 hero (flexi)", "side on Z=0 (ghosted hinges)", "hinge section 4:1", "swing / limb section"]
+            )
         else:
             preview_png_bytes, clean_png_bytes, views = prepare_quad_turnaround_sheet(
-                raw_png_bytes, raw_views, style=resolved_style
+                raw_png_bytes, raw_views, style=resolved_style, ortho_views=ortho_views or None
             )
             cuts_pct = []
             final_segs = 0
@@ -1604,8 +1649,19 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
             flexi_segments=final_segs,
             flexi_cuts_pct=cuts_pct,
         )
+        # Persist synthesized cardinal side PNGs beside K# so future repaint=False tweaks reuse them instantly
+        for side_k in ("back", "left", "right"):
+            if ortho_views.get(side_k):
+                try:
+                    w.concepts.folder.mkdir(parents=True, exist_ok=True)
+                    (w.concepts.folder / f"{c.id}_{side_k}.png").write_bytes(ortho_views[side_k])
+                except OSError:
+                    pass
         out = c.model_dump(exclude={"svg"})
-        out["next"] = f"Call look_at_concept(id={c.id!r}) to inspect this 4-view Design Document visually before replying."
+        out["next"] = (
+            f"Call look_at_concept(id={c.id!r}) to inspect this {len(views)}-view Design Document "
+            "(Front, Back, Left, Right + engineering views) visually before replying."
+        )
         return out
 
     if body.wait_s < 0 or body.blender_script.strip() or (src_c is not None and src_clean_path is not None and not body.repaint):
@@ -1656,13 +1712,15 @@ def create_character_sculpt(body: CharacterSculptIn, x_actor: str = Header(defau
             raise HTTPException(404, f"No concept {cid!r}")
         if c.status == "pending" and x_actor != USER and not w.project.data.settings.direct_build:
             raise HTTPException(409, f"Concept {c.id} is still waiting for the user's approval")
+        # Always sculpt from the single clean hero (`K#_clean.png`) when available so 8-panel/4-panel
+        # engineering sheets are never fed directly into Hunyuan3D (preserve legacy 3-view strip compatibility).
         img_path = (
             w.concepts.image_path(c.id)
-            if (len(c.views) >= 4 and "back" in " ".join(v.lower() for v in c.views) and "bottom" not in " ".join(v.lower() for v in c.views))
+            if (len(c.views) == 3 and "back" in " ".join(v.lower() for v in c.views))
             else w.concepts.clean_image_path(c.id)
         )
         if img_path is None:
-            img_path = w.concepts.clean_image_path(c.id)
+            img_path = w.concepts.image_path(c.id)
         views = list(c.views)
         sculpt_name = sculpt_name or c.title
         if img_path is None:

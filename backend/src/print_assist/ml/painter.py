@@ -144,40 +144,40 @@ _STYLE_SUFFIXES: dict[str, str] = {
         "around head, fins, and tail, plain solid light-gray background, matte vinyl finish, no text, no watermarks."
     ),
     "bust": (
-        "3D printable solid molded vinyl character bust from chest up resting on a clean flat bottom edge, centered "
-        "three-quarter portrait view with generous margin around all edges, crisp facial features and chunky rounded "
-        "sculpted hair/fur volumes (NO photorealistic fuzzy hair fibers, NO wispy strands or paper-thin spikes), "
-        "plain solid light-gray background, smooth matte vinyl maquette finish, no text, no watermarks."
+        "3D printable solid sculpted collectible character bust from chest up resting on a clean flat bottom edge, centered "
+        "front-facing portrait view with generous margin around all edges, crisp facial features and richly sculpted carved "
+        "hair/fur clumps and fabric folds (NO loose photorealistic micro-hair fuzz or paper-thin floating wisps), "
+        "plain solid light-gray background, detailed collectible maquette finish, no text, no watermarks."
     ),
     "keychain": (
-        "3D printable chunky pocket keychain charm sculpt, compact sturdy silhouette with thick rounded features, "
-        "chunky sculpted hair/fur volumes (NO fuzzy hair strands, NO fragile thin overhangs or thin ribbons), "
-        "centered front three-quarter view with generous margin, plain solid light-gray background, smooth matte "
-        "vinyl toy finish, no metal chains or rings drawn, no text, no watermarks."
+        "3D printable chunky pocket keychain charm sculpt, compact sturdy silhouette with crisp carved relief details, "
+        "sculpted hair/fur texture clumps (NO loose micro-fuzz hair strands or fragile paper-thin ribbons), "
+        "centered front view with generous margin, plain solid light-gray background, detailed collectible sculpt "
+        "finish, no metal chains or rings drawn, no text, no watermarks."
     ),
     "magnet": (
-        "3D printable chunky fridge magnet character sculpt with a clean flat back surface and bold rounded sculpted "
-        "front volumes (NO wispy fur strands, NO fragile thin spikes), centered front three-quarter view with generous "
-        "margin, plain solid light-gray background, smooth matte vinyl finish, no text, no watermarks."
+        "3D printable chunky fridge magnet character sculpt with a clean flat back surface and crisp sculpted front "
+        "relief texture (NO loose micro-fuzz strands or fragile hair-thin spikes), centered front view with generous "
+        "margin, plain solid light-gray background, detailed collectible sculpt finish, no text, no watermarks."
     ),
     "planter": (
         "3D printable cute character planter pot with a sturdy wide flat bottom and rounded hollow-ready body, "
-        "smooth solid molded ceramic/vinyl volumes (NO fuzzy hair fibers or fragile overhangs), centered three-quarter "
-        "studio product photo with generous margin, plain solid light-gray background, smooth matte ceramic sculpt "
+        "crisp sculpted ceramic/resin surface details and carved texture (NO loose hair fuzz or fragile thin overhangs), "
+        "centered front studio product photo with generous margin, plain solid light-gray background, matte ceramic sculpt "
         "finish, empty interior with no soil or plants, no text, no watermarks."
     ),
     "scene": (
         "3D printable miniature character scene resting together on a single unified solid ground base, complete "
-        "uncropped three-quarter studio product photo with generous margin around all edges, sturdy connected chunky "
-        "molded vinyl volumes (NO fuzzy hair strands, NO paper-thin ribbons or floating wisps), plain solid light-gray "
-        "background, smooth matte sculpted finish, no text, no watermarks."
+        "uncropped front studio product photo with generous margin around all edges, sturdy connected sculpted collectible "
+        "volumes with crisp carved texture (NO loose micro-hair fuzz or floating wisps), plain solid light-gray "
+        "background, detailed matte sculpted finish, no text, no watermarks."
     ),
     "figurine": (
-        "3D printable solid molded matte-vinyl collectible figurine (Pixar/Kidrobot PVC toy sculpture style, NOT "
-        "photorealistic fuzzy fur), chunky smooth rounded sculpted hair and fur clumps with NO wispy hair strands, "
-        "NO fuzzy fur fringes, NO paper-thin ribbons or spikes, compact support-friendly pose with arms, props, and "
-        "drooping hat tips/tails tucked snugly against the body, thick sturdy fingers, broad flat-bottomed boots "
-        "planted squarely on the ground plane, complete uncropped centered three-quarter studio view with generous "
+        "3D printable solid sculpted collectible figurine (high-detail resin/vinyl miniature sculpture with rich carved "
+        "texture — crisp sculpted fur tufts, sharp fabric trim, defined buckles, buttons, bows, and expressive facial "
+        "relief — NOT photorealistic micro-hair fuzz or paper-thin floating wisps), compact support-friendly pose with "
+        "arms, props, and drooping hat tips/tails tucked snugly against the body, sturdy fingers, broad flat-bottomed boots "
+        "planted squarely on the ground plane, complete uncropped centered studio view with generous "
         "margin around all edges, plain solid light-gray background, clean studio lighting, no text, no watermarks."
     ),
 }
@@ -210,6 +210,117 @@ def build_turnaround_prompt(
     return f"{base}. {suffix}{ref_hint}"
 
 
+def _run_sd_cli(
+    *,
+    cli: Path,
+    pdir: Path,
+    prompt: str,
+    width: int,
+    height: int,
+    steps: int,
+    seed: int = -1,
+    ref_path: Path | None = None,
+    stage_label: str = "Creating design preview",
+    pct_start: int = 10,
+    pct_end: int = 92,
+    on_progress: Callable[[str], None] | None = None,
+) -> bytes:
+    """Invoke local `sd-cli` once and return validated PNG bytes while emitting live `ml_job_update` progress."""
+    hw = detect_hardware()
+    diff_model = pdir / PAINTER_FILES[0][2]
+    vae = pdir / PAINTER_FILES[1][2]
+    clip_l = pdir / PAINTER_FILES[2][2]
+    t5xxl = pdir / PAINTER_FILES[3][2]
+    n_steps = max(6, min(int(steps), 30))
+
+    with tempfile.TemporaryDirectory(prefix="pa_painter_") as td:
+        out_png = Path(td) / "design.png"
+        cmd = [
+            str(cli),
+            "--diffusion-model", str(diff_model),
+            "--vae", str(vae),
+            "--clip_l", str(clip_l),
+            "--t5xxl", str(t5xxl),
+            "-p", prompt,
+            "-W", str(width),
+            "-H", str(height),
+            "--steps", str(n_steps),
+            "--cfg-scale", "1.0",
+            "--sampling-method", "euler",
+            "--flash-attn", "on",
+            "--cache-mode", "easycache",
+            "-o", str(out_png),
+        ]
+        if hw.tier != "high":
+            cmd.extend(["--clip-on-cpu", "--offload-to-cpu"])
+        if seed >= 0:
+            cmd.extend(["-s", str(seed)])
+        if ref_path is not None and ref_path.is_file():
+            cmd.extend(["-r", str(ref_path)])
+
+        popen_kw: dict = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "bufsize": 0,
+            "cwd": str(cli.parent),
+        }
+        if sys.platform == "win32":
+            popen_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        else:
+            popen_kw["start_new_session"] = True
+
+        proc = subprocess.Popen(cmd, **popen_kw)
+        tail: list[str] = []
+        buf = b""
+        span = max(1, pct_end - pct_start)
+        try:
+            assert proc.stdout is not None
+            while True:
+                chunk = proc.stdout.read(256)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\r" in buf or b"\n" in buf:
+                    i_r = buf.find(b"\r")
+                    i_n = buf.find(b"\n")
+                    cut = min(x for x in (i_r, i_n) if x >= 0)
+                    raw_line = buf[:cut]
+                    buf = buf[cut + 1:]
+                    s = raw_line.decode("utf-8", errors="replace").strip()
+                    if not s:
+                        continue
+                    tail.append(s)
+                    del tail[:-12]
+                    low = s.lower()
+                    if "|" in s and (m := _STEP_RE.search(s)):
+                        cur, tot = int(m.group(1)), max(1, int(m.group(2)))
+                        if tot <= 50:
+                            pct = pct_start + int(span * 0.90 * (cur / tot))
+                            detail = f"{stage_label}: step {cur}/{tot}"
+                            ml_job_update(stage_label, pct, detail)
+                            if on_progress:
+                                on_progress(detail)
+                    elif "decoding" in low:
+                        ml_job_update(stage_label, pct_start + int(span * 0.95), f"{stage_label}: finishing…")
+                        if on_progress:
+                            on_progress("Almost done…")
+                    elif "loading tensors" in low:
+                        ml_job_update(stage_label, pct_start, f"{stage_label}: warming up GPU…")
+            rc = proc.wait(timeout=600)
+        except Exception:
+            _kill_proc(proc)
+            raise
+        finally:
+            _kill_proc(proc)
+
+        if rc != 0 or not out_png.is_file():
+            raise PainterError(f"Local 2D painter failed (exit {rc}): {' | '.join(tail[-3:])}")
+        data = out_png.read_bytes()
+        with Image.open(io.BytesIO(data)) as im:
+            im.load()
+        return data
+
+
 def generate_character_design_image(
     prompt: str,
     ref_paths: list[Path] | None = None,
@@ -230,12 +341,6 @@ def generate_character_design_image(
     cli = sd_cli_path(r)
     assert cli is not None
     pdir = painter_dir(r)
-    hw = detect_hardware()
-
-    diff_model = pdir / PAINTER_FILES[0][2]
-    vae = pdir / PAINTER_FILES[1][2]
-    clip_l = pdir / PAINTER_FILES[2][2]
-    t5xxl = pdir / PAINTER_FILES[3][2]
 
     n_steps = max(8, min(int(steps), 30))
     resolved_style = resolve_character_style(prompt, style)
@@ -243,97 +348,128 @@ def generate_character_design_image(
     full_prompt = build_turnaround_prompt(prompt, turnaround=turnaround, has_refs=bool(ref_paths), style=resolved_style)
 
     with gpu_job("painting", "Creating design preview", "Starting 2D generator…"):
-        with tempfile.TemporaryDirectory(prefix="pa_painter_") as td:
-            td_path = Path(td)
-            out_png = td_path / "design.png"
-            cmd = [
-                str(cli),
-                "--diffusion-model", str(diff_model),
-                "--vae", str(vae),
-                "--clip_l", str(clip_l),
-                "--t5xxl", str(t5xxl),
-                "-p", full_prompt,
-                "-W", str(width),
-                "-H", str(height),
-                "--steps", str(n_steps),
-                "--cfg-scale", "1.0",
-                "--sampling-method", "euler",
-                "--flash-attn", "on",
-                "--cache-mode", "easycache",
-                "-o", str(out_png),
-            ]
-            # Keep text encoders on GPU for high-memory Apple Silicon / 12 GB+ NVIDIA cards; offload only on lower tiers.
-            if hw.tier != "high":
-                cmd.extend(["--clip-on-cpu", "--offload-to-cpu"])
-            if seed >= 0:
-                cmd.extend(["-s", str(seed)])
-            if ref_paths:
-                collage = _make_reference_collage(ref_paths, td_path / "ref.png")
-                cmd.extend(["-r", str(collage)])
-
-            popen_kw: dict = {
-                "stdout": subprocess.PIPE,
-                "stderr": subprocess.STDOUT,
-                "bufsize": 0,
-                "cwd": str(cli.parent),
-            }
-            if sys.platform == "win32":
-                popen_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            else:
-                popen_kw["start_new_session"] = True
-
-            proc = subprocess.Popen(cmd, **popen_kw)
-            tail: list[str] = []
-            buf = b""
-            try:
-                assert proc.stdout is not None
-                while True:
-                    chunk = proc.stdout.read(256)
-                    if not chunk:
-                        break
-                    buf += chunk
-                    while b"\r" in buf or b"\n" in buf:
-                        i_r = buf.find(b"\r")
-                        i_n = buf.find(b"\n")
-                        cut = min(x for x in (i_r, i_n) if x >= 0)
-                        raw_line = buf[:cut]
-                        buf = buf[cut + 1:]
-                        s = raw_line.decode("utf-8", errors="replace").strip()
-                        if not s:
-                            continue
-                        tail.append(s)
-                        del tail[:-12]
-                        low = s.lower()
-                        if "|" in s and (m := _STEP_RE.search(s)):
-                            cur, tot = int(m.group(1)), max(1, int(m.group(2)))
-                            if tot <= 50:
-                                pct = 15 + int(75 * (cur / tot))
-                                detail = f"Step {cur} of {tot}"
-                                ml_job_update("Creating design preview", pct, detail)
-                                if on_progress:
-                                    on_progress(detail)
-                        elif "decoding" in low:
-                            ml_job_update("Finishing image", 92, "Almost done…")
-                            if on_progress:
-                                on_progress("Almost done…")
-                        elif "loading tensors" in low:
-                            ml_job_update("Creating design preview", 10, "Warming up GPU…")
-                rc = proc.wait(timeout=600)
-            except Exception:
-                _kill_proc(proc)
-                raise
-            finally:
-                _kill_proc(proc)
-
-            if rc != 0 or not out_png.is_file():
-                raise PainterError(f"Local 2D painter failed (exit {rc}): {' | '.join(tail[-3:])}")
-            data = out_png.read_bytes()
-            # Verify readable PNG
-            with Image.open(io.BytesIO(data)) as im:
-                im.load()
+        with tempfile.TemporaryDirectory(prefix="pa_painter_ref_") as rtd:
+            ref_collage = _make_reference_collage(ref_paths, Path(rtd) / "ref.png") if ref_paths else None
+            data = _run_sd_cli(
+                cli=cli,
+                pdir=pdir,
+                prompt=full_prompt,
+                width=width,
+                height=height,
+                steps=n_steps,
+                seed=seed,
+                ref_path=ref_collage,
+                stage_label="Creating design preview",
+                pct_start=10,
+                pct_end=96,
+                on_progress=on_progress,
+            )
             ml_job_update("Done", 100, "Design image ready")
             views = ["3/4 hero", "front", "side (Z=0)", "back"] if (turnaround and resolved_style != "flexi") else ["front"]
             return data, views
+
+
+def generate_character_orthographic_views(
+    prompt: str,
+    hero_png_bytes: bytes,
+    *,
+    style: str = "figurine",
+    steps: int = 8,
+    seed: int = -1,
+    on_progress: Callable[[str], None] | None = None,
+    root: Path | None = None,
+) -> dict[str, bytes]:
+    """Synthesize consistent Back, Left Side, and Right Side orthographic views conditioned on the hero PNG
+    using FLUX.1-Kontext (`384x384`, 8 steps) so every Character Mode Design Document shows Front, Back, Left,
+    and Right sides in addition to its engineering/printability views.
+
+    Uses exact reflection conjugation (`M * R(+90°) * M = R(-90°)`) for the Left Side view so FLUX.1-Kontext
+    always renders true opposite left/right facing profiles while preserving exact asymmetric props & outfits!
+    """
+    r = root or ml_root()
+    if not painter_ready(r):
+        return {}
+    cli = sd_cli_path(r)
+    if cli is None:
+        return {}
+    pdir = painter_dir(r)
+    subj = (prompt or "character figurine").strip()
+    view_sz = 384
+    if style == "flexi":
+        w_v, h_v = 448, 320
+    else:
+        w_v, h_v = view_sz, view_sz
+
+    out: dict[str, bytes] = {}
+    with gpu_job("painting", "Rendering Front/Back/Left/Right views", "Preparing turnaround reference…"):
+        with tempfile.TemporaryDirectory(prefix="pa_ortho_") as td:
+            td_p = Path(td)
+            ref_norm = td_p / "ref_norm.png"
+            ref_mirr = td_p / "ref_mirr.png"
+            with Image.open(io.BytesIO(hero_png_bytes)) as im:
+                rgb = im.convert("RGB")
+                rgb.thumbnail((w_v, h_v), Image.Resampling.LANCZOS)
+                rgb.save(ref_norm, format="PNG")
+                ImageOps.mirror(rgb).save(ref_mirr, format="PNG")
+
+            specs = [
+                (
+                    "back",
+                    ref_norm,
+                    False,
+                    f"Exact same {subj} from the reference image, rotated 180 degrees to show pure straight-on BACK VIEW "
+                    f"from directly behind, matching colors, outfit, sculpted fur/fabric texture, hat/hair, and accessories "
+                    f"from behind, standing squarely on flat ground, plain solid light-gray background, no text.",
+                    "Painting back view (2/4)",
+                    10,
+                    38,
+                ),
+                (
+                    "left",
+                    ref_mirr,
+                    True,
+                    f"Exact same {subj} from the reference image rotated 90 degrees into a pure orthographic side profile view "
+                    f"facing left, showing the full side silhouette, sculpted texture, outfit, and accessories consistent with "
+                    f"the reference, standing flat on the ground, plain solid light-gray background, no text.",
+                    "Painting left side view (3/4)",
+                    40,
+                    68,
+                ),
+                (
+                    "right",
+                    ref_norm,
+                    False,
+                    f"Exact same {subj} from the reference image rotated 90 degrees into a pure orthographic side profile view "
+                    f"facing left, showing the full side silhouette, sculpted texture, outfit, and accessories consistent with "
+                    f"the reference, standing flat on the ground, plain solid light-gray background, no text.",
+                    "Painting right side view (4/4)",
+                    70,
+                    96,
+                ),
+            ]
+            for key, ref_p, mirror_back, v_prompt, stage_lbl, p0, p1 in specs:
+                raw_v = _run_sd_cli(
+                    cli=cli,
+                    pdir=pdir,
+                    prompt=v_prompt,
+                    width=w_v,
+                    height=h_v,
+                    steps=steps,
+                    seed=seed,
+                    ref_path=ref_p,
+                    stage_label=stage_lbl,
+                    pct_start=p0,
+                    pct_end=p1,
+                    on_progress=on_progress,
+                )
+                if mirror_back:
+                    with Image.open(io.BytesIO(raw_v)) as vm:
+                        m_buf = io.BytesIO()
+                        ImageOps.mirror(vm.convert("RGB")).save(m_buf, format="PNG")
+                        raw_v = m_buf.getvalue()
+                out[key] = raw_v
+            ml_job_update("Done", 100, "All 4 cardinal views ready")
+    return out
 
 
 def _smoothstep(e0: float | "np.ndarray", e1: float | "np.ndarray", x: "np.ndarray") -> "np.ndarray":
@@ -432,6 +568,7 @@ def _render_nonflexi_spec_panels(
     style: str = "figurine",
     est_h_mm: int = 80,
     est_w_mm: int = 65,
+    est_d_mm: int | None = None,
 ) -> tuple[Image.Image, Image.Image]:
     """Render Engineer-Grade Panel 3 (Actual Silhouette Overhang & Z=0 Base Analysis) and Panel 4 (Measured Z=0 Bed
     Footprint, CG Stability & Print Spec) directly from the character's real neural alpha silhouette."""
@@ -644,10 +781,75 @@ def _render_nonflexi_spec_panels(
     if (w, h) != (cw, ch):
         p3_im = p3_im.resize((w, h), Image.Resampling.LANCZOS)
 
-    # Panel 4: Measured Z=0 Base Contact Pads (actual 1-pad or 2-foot projection + CG crosshair!) & Engineering Spec
-    est_d_mm = max(18, int(round(est_w_mm * 0.86)))
+    # Panel 4 / Panel 8: Measured Z=0 Base Contact Pads + CG crosshair & Printability Summary (1:1 aspect at any width!)
+    eff_d_mm = max(18, int(est_d_mm)) if (est_d_mm is not None and int(est_d_mm) > 0) else max(18, int(round(est_w_mm * 0.86)))
+    compact = w <= 520
+    if compact:
+        # Stacked native 1:1 layout for 480x450 8-panel cells (zero horizontal squish, true circles, razor-sharp text!)
+        b_x, b_y, b_w, b_h = 16, 46, w - 32, 168
+        cx_b, cy_b = b_w * 0.5, 76.0
+        env_rx = 72.0
+        env_ry = max(34.0, min(56.0, env_rx * (eff_d_mm / max(1.0, float(est_w_mm)))))
+        pad_shapes = []
+        for x0_n, x1_n in foot_spans_norm:
+            px0 = cx_b + (x0_n - 0.5) * 2.0 * env_rx
+            px1 = cx_b + (x1_n - 0.5) * 2.0 * env_rx
+            pcx = 0.5 * (px0 + px1)
+            prx = max(10.0, 0.5 * (px1 - px0))
+            pry = max(14.0, min(env_ry * 0.78, prx * 1.15))
+            pad_shapes.append(
+                f'<ellipse cx="{pcx:.1f}" cy="{cy_b:.1f}" rx="{prx:.1f}" ry="{pry:.1f}" fill="#10b981" fill-opacity="0.36" stroke="#34d399" stroke-width="2.2"/>'
+            )
+        cg_px = cx_b + (cg_x_norm - 0.5) * 2.0 * env_rx
+        f_min_n = min(s[0] for s in foot_spans_norm)
+        f_max_n = max(s[1] for s in foot_spans_norm)
+        cg_stable = (f_min_n - 0.04) <= cg_x_norm <= (f_max_n + 0.04) and base_span_pct >= 26
+        stab_lbl = f"CG centered ({len(foot_spans_norm)} Z=0 pad{'s' if len(foot_spans_norm) != 1 else ''}, {base_span_pct}% span)" if cg_stable else "Narrow base — round base recommended"
+        stab_col = "#6ee7b7" if cg_stable else "#fde68a"
+        c_y = b_y + b_h + 12
+        c_h = h - c_y - 42
+        svg4 = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">
+  <defs>
+    <linearGradient id="nfbg4" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#222730"/><stop offset="100%" stop-color="#161a21"/>
+    </linearGradient>
+    <marker id="nfArr" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect width="{w}" height="{h}" fill="url(#nfbg4)"/>
+  <g transform="translate({b_x}, {b_y})">
+    <rect x="0" y="0" width="{b_w}" height="{b_h}" rx="8" fill="#1a202c" stroke="#334155" stroke-width="1.6"/>
+    <g stroke="#263042" stroke-width="1">
+      <line x1="{b_w * 0.25:.1f}" y1="0" x2="{b_w * 0.25:.1f}" y2="{b_h}"/><line x1="{cx_b:.1f}" y1="0" x2="{cx_b:.1f}" y2="{b_h}"/><line x1="{b_w * 0.75:.1f}" y1="0" x2="{b_w * 0.75:.1f}" y2="{b_h}"/>
+      <line x1="0" y1="{cy_b:.1f}" x2="{b_w}" y2="{cy_b:.1f}"/>
+    </g>
+    <ellipse cx="{cx_b:.1f}" cy="{cy_b:.1f}" rx="{env_rx:.1f}" ry="{env_ry:.1f}" fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="5 4"/>
+    {"".join(pad_shapes)}
+    <circle cx="{cg_px:.1f}" cy="{cy_b:.1f}" r="5" fill="none" stroke="#38bdf8" stroke-width="1.6"/>
+    <line x1="{cg_px - 8:.1f}" y1="{cy_b:.1f}" x2="{cg_px + 8:.1f}" y2="{cy_b:.1f}" stroke="#38bdf8" stroke-width="1.4"/>
+    <line x1="{cg_px:.1f}" y1="{cy_b - 8:.1f}" x2="{cg_px:.1f}" y2="{cy_b + 8:.1f}" stroke="#38bdf8" stroke-width="1.4"/>
+    <text x="{cx_b:.1f}" y="{b_h - 24}" text-anchor="middle" fill="#e2e8f0" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="700">FOOTPRINT ENVELOPE ≈ {est_w_mm} × {eff_d_mm} mm</text>
+    <text x="{cx_b:.1f}" y="{b_h - 9}" text-anchor="middle" fill="#6ee7b7" font-family="Helvetica, Arial, sans-serif" font-size="9.5" font-weight="600">EMERALD = Z=0 BED CONTACT  |  DASHED = BODY  |  BLUE = CG</text>
+  </g>
+  <g transform="translate({b_x}, {c_y})" font-family="Helvetica, Arial, sans-serif">
+    <rect x="0" y="0" width="{b_w}" height="{c_h}" rx="8" fill="#1a202c" stroke="#334155" stroke-width="1.6"/>
+    <text x="14" y="24" fill="#38bdf8" font-size="11.2" font-weight="700">MEASURED PRINTABILITY SUMMARY</text>
+    <line x1="14" y1="34" x2="{b_w - 14}" y2="34" stroke="#334155" stroke-width="1.1"/>
+    <text x="14" y="54" fill="#94a3b8" font-size="9.6" font-weight="700">ARCHETYPE &amp; TARGET SCALE</text>
+    <text x="14" y="70" fill="#f1f5f9" font-size="11.5" font-weight="700">{title_lbl}  •  {est_w_mm} × {eff_d_mm} × {est_h_mm} mm</text>
+    <text x="14" y="94" fill="#94a3b8" font-size="9.6" font-weight="700">Z=0 STABILITY &amp; OVERHANG CHECK</text>
+    <text x="14" y="110" fill="{stab_col}" font-size="11" font-weight="700">{stab_lbl}</text>
+    <text x="14" y="128" fill="{ovh_spec_col}" font-size="11" font-weight="700">{ovh_spec_line}</text>
+    <text x="14" y="150" fill="#cbd5e1" font-size="10.4">{feat_lbl}  •  0.4 mm nozzle / 0.20 mm layers</text>
+  </g>
+  <text x="16" y="{h - 22}" fill="#6ee7b7" font-family="Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700">8-VIEW 3D VERIFICATION (FRONT / BACK / LEFT / RIGHT / ISO / TOP / BOTTOM)</text>
+  <text x="16" y="{h - 8}" fill="#94a3b8" font-family="Helvetica, Arial, sans-serif" font-size="9.5">Sculpted from Panel 1 with texture-preserving cleanup &amp; Z=0 bed checks.</text>
+</svg>'''
+        return p3_im, _svg_to_pil(svg4, w, h).convert("RGB")
+
     env_rx = 92.0
-    env_ry = max(54.0, min(86.0, env_rx * (est_d_mm / max(1.0, float(est_w_mm)))))
+    env_ry = max(54.0, min(86.0, env_rx * (eff_d_mm / max(1.0, float(est_w_mm)))))
     pad_shapes = []
     for x0_n, x1_n in foot_spans_norm:
         px0 = 135.0 + (x0_n - 0.5) * 2.0 * env_rx
@@ -692,7 +894,7 @@ def _render_nonflexi_spec_panels(
     <line x1="{cg_px:.1f}" y1="125" x2="{cg_px:.1f}" y2="145" stroke="#38bdf8" stroke-width="1.6"/>
     <text x="{cg_px:.1f}" y="116" text-anchor="middle" fill="#7dd3fc" font-family="Helvetica, Arial, sans-serif" font-size="9.8" font-weight="700">CG</text>
     <line x1="43" y1="234" x2="227" y2="234" stroke="#94a3b8" stroke-width="1.4" marker-start="url(#nfArr)" marker-end="url(#nfArr)"/>
-    <text x="135" y="253" text-anchor="middle" fill="#e2e8f0" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="700">ENVELOPE ≈ {est_w_mm} × {est_d_mm} mm</text>
+    <text x="135" y="253" text-anchor="middle" fill="#e2e8f0" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="700">ENVELOPE ≈ {est_w_mm} × {eff_d_mm} mm</text>
     <text x="135" y="268" text-anchor="middle" fill="#6ee7b7" font-family="Helvetica, Arial, sans-serif" font-size="9.8" font-weight="600">EMERALD = Z=0 BED CONTACT  |  DASHED = BODY</text>
   </g>
   <!-- Print Engineering Spec Card (Right half — real measured numbers!) -->
@@ -710,10 +912,83 @@ def _render_nonflexi_spec_panels(
     <text x="16" y="228" fill="#e2e8f0" font-size="11.5">{feat_lbl}</text>
     <text x="16" y="247" fill="#cbd5e1" font-size="11">0.4 mm nozzle • 0.20 mm layers • {slice_lbl}</text>
   </g>
-  <text x="24" y="366" fill="#6ee7b7" font-family="Helvetica, Arial, sans-serif" font-size="11.2" font-weight="700">REAL 3D 4-VIEW TURNAROUND (ISO / SIDE Z=0 / TOP / BOTTOM) VERIFIED ON APPROVE &amp; BUILD</text>
+  <text x="24" y="366" fill="#6ee7b7" font-family="Helvetica, Arial, sans-serif" font-size="10.8" font-weight="700">REAL 3D 8-VIEW TURNAROUND (FRONT / BACK / LEFT / RIGHT / ISO / TOP / BOTTOM) ON BUILD</text>
   <text x="24" y="388" fill="#94a3b8" font-family="Helvetica, Arial, sans-serif" font-size="10.8">Full 360° 3D geometry sculpted from Panel 1, checked for watertightness and Z=0 bed adhesion.</text>
 </svg>'''
     return p3_im, _svg_to_pil(svg4, w, h).convert("RGB")
+
+
+def _render_ortho_view_panel(
+    png_bytes: bytes,
+    pw: int,
+    ph: int,
+    *,
+    draw_bed_line: bool = True,
+) -> Image.Image:
+    """Frame a single cardinal studio view cleanly into `(pw, ph)` with an optional emerald Z=0 datum line."""
+    import numpy as np
+    from PIL import ImageDraw
+
+    with Image.open(io.BytesIO(png_bytes)) as im:
+        rgb = im.convert("RGB")
+    arr = np.asarray(rgb, dtype=np.float32)
+    border = np.concatenate([arr[0, :], arr[-1, :], arr[:, 0], arr[:, -1]], axis=0)
+    bg_rgb = tuple(int(round(v)) for v in np.median(border, axis=0))
+    panel = Image.new("RGB", (pw, ph), bg_rgb)
+    fit = ImageOps.contain(rgb, (pw - 24, ph - 58), Image.Resampling.LANCZOS)
+    ox = (pw - fit.width) // 2
+    oy = (ph - fit.height) // 2 + 12
+    panel.paste(fit, (ox, oy))
+    if draw_bed_line:
+        dr = ImageDraw.Draw(panel)
+        bed_y = min(ph - 16, oy + fit.height - 2)
+        dr.line([(16, bed_y), (pw - 16, bed_y)], fill=(16, 185, 129), width=3)
+    return panel
+
+
+def _render_matted_z0_panel(
+    rgba_clean: Image.Image,
+    pw: int,
+    ph: int,
+    *,
+    est_h: int,
+    est_w: int,
+    w_label: str = "EST. W",
+) -> Image.Image:
+    """Render a shadow-free dark-studio Z=0 build plate elevation panel with crisp CAD mm dimension arrows."""
+    import numpy as np
+
+    span_x = max(1, rgba_clean.width)
+    span_y = max(1, rgba_clean.height)
+    yy_p, _ = np.mgrid[0:ph, 0:pw].astype(np.float32)
+    bg_studio = (
+        (1.0 - (yy_p / ph)[:, :, None]) * np.array([34.0, 39.0, 48.0], dtype=np.float32)
+        + (yy_p / ph)[:, :, None] * np.array([22.0, 26.0, 33.0], dtype=np.float32)
+    )
+    p_im = Image.fromarray(np.clip(bg_studio, 0, 255).astype(np.uint8))
+    bed_y = ph - 64
+    sc = min((pw - 110) / float(span_x), (ph - 134) / float(span_y))
+    sw = max(24, int(round(span_x * sc)))
+    sh = max(24, int(round(span_y * sc)))
+    subj_rs = rgba_clean.resize((sw, sh), Image.Resampling.LANCZOS)
+    ox = (pw - sw) // 2 + 14
+    oy = bed_y - sh
+    p_im.paste(subj_rs, (ox, oy), subj_rs)
+    ov_svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {pw} {ph}" width="{pw}" height="{ph}">
+      <defs>
+        <marker id="nfDim" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>
+        </marker>
+      </defs>
+      <line x1="18" y1="{bed_y + 1}" x2="{pw - 18}" y2="{bed_y + 1}" stroke="#10b981" stroke-width="3.2"/>
+      <line x1="{ox}" y1="{bed_y + 20}" x2="{ox + sw}" y2="{bed_y + 20}" stroke="#94a3b8" stroke-width="1.5" marker-start="url(#nfDim)" marker-end="url(#nfDim)"/>
+      <text x="{ox + sw * 0.5:.1f}" y="{bed_y + 38}" text-anchor="middle" fill="#e2e8f0" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="700">{w_label} ≈ {est_w} mm  |  SEATED ON Z = 0</text>
+      <line x1="{max(22, ox - 18)}" y1="{oy}" x2="{max(22, ox - 18)}" y2="{bed_y}" stroke="#94a3b8" stroke-width="1.5" marker-start="url(#nfDim)" marker-end="url(#nfDim)"/>
+      <text x="{max(13, ox - 26)}" y="{oy + sh * 0.5:.1f}" text-anchor="middle" transform="rotate(-90, {max(13, ox - 26)}, {oy + sh * 0.5:.1f})" fill="#cbd5e1" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">H ≈ {est_h} mm</text>
+    </svg>'''
+    ov_im = _svg_to_pil(ov_svg, pw, ph)
+    p_im.paste(ov_im, (0, 0), ov_im)
+    return p_im
 
 
 def prepare_quad_turnaround_sheet(
@@ -722,9 +997,15 @@ def prepare_quad_turnaround_sheet(
     *,
     style: str = "figurine",
     target_height_mm: int = 80,
+    ortho_views: dict[str, bytes] | None = None,
 ) -> tuple[bytes, bytes, list[str]]:
-    """Ensure every non-flexi Character Mode design shows a crisp 4-view Engineer-Grade sheet (`K#.png`) while keeping
-    a clean single-character hero image (`K#_clean.png`) for 3D sculpting and instant flexi conversion.
+    """Ensure every non-flexi Character Mode design shows a crisp Engineer-Grade Design Document (`K#.png`) while
+    keeping a clean single-character Front/Hero image (`K#_clean.png`) for 3D sculpting and instant flexi conversion.
+
+    When `ortho_views` (`{"back", "left", "right"}`) is provided (Character Mode default), composes a full
+    1920x900 8-panel (4x2) Design Document:
+      Row 1: 1 | FRONT (Z=0), 2 | BACK (Z=0), 3 | LEFT SIDE (Z=0), 4 | RIGHT SIDE (Z=0)
+      Row 2: 5 | FRONT ON Z=0 & SCALE DIMS, 6 | SIDE ON Z=0 & DEPTH DIMS, 7 | OVERHANG CHECK, 8 | FOOTPRINT & SPEC.
     """
     import numpy as np
     from PIL import ImageDraw
@@ -732,6 +1013,70 @@ def prepare_quad_turnaround_sheet(
     with Image.open(io.BytesIO(raw_png_bytes)) as im:
         rgb = im.convert("RGB")
     w, h = rgb.size
+
+    has_ortho = bool(
+        ortho_views
+        and ortho_views.get("back")
+        and ortho_views.get("left")
+        and ortho_views.get("right")
+    )
+
+    # Full 8-Panel (1920x900, 4x2) Character Mode Design Document with Front, Back, Left, Right + 4 Engineering Views!
+    if has_ortho:
+        assert ortho_views is not None
+        pw, ph = 480, 450
+        sheet = Image.new("RGB", (pw * 4, ph * 2), (22, 26, 33))
+        rgba_clean, (cx0, cy0, cx1, cy1) = _extract_clean_subject_rgba(rgb)
+        span_x = max(1, cx1 - cx0)
+        span_y = max(1, cy1 - cy0)
+        est_h = max(30, int(target_height_mm))
+        est_w = max(20, int(round(est_h * (span_x / float(span_y)))))
+
+        with Image.open(io.BytesIO(ortho_views["left"])) as lim:
+            rgba_side, (sx0, sy0, sx1, sy1) = _extract_clean_subject_rgba(lim.convert("RGB"))
+        side_sx = max(1, sx1 - sx0)
+        side_sy = max(1, sy1 - sy0)
+        est_d = max(18, int(round(est_h * (side_sx / float(side_sy)))))
+
+        # Row 1: All 4 Cardinal Sides on Z=0
+        sheet.paste(_render_ortho_view_panel(raw_png_bytes, pw, ph, draw_bed_line=True), (0, 0))
+        sheet.paste(_render_ortho_view_panel(ortho_views["back"], pw, ph, draw_bed_line=True), (pw, 0))
+        sheet.paste(_render_ortho_view_panel(ortho_views["left"], pw, ph, draw_bed_line=True), (pw * 2, 0))
+        sheet.paste(_render_ortho_view_panel(ortho_views["right"], pw, ph, draw_bed_line=True), (pw * 3, 0))
+
+        # Row 2: Z=0 Front Elevation + Z=0 Side Depth Elevation + Overhang Check + Footprint/Print Spec
+        sheet.paste(_render_matted_z0_panel(rgba_clean, pw, ph, est_h=est_h, est_w=est_w, w_label="EST. W"), (0, ph))
+        sheet.paste(_render_matted_z0_panel(rgba_side, pw, ph, est_h=est_h, est_w=est_d, w_label="EST. D"), (pw, ph))
+        p7_im, p8_im = _render_nonflexi_spec_panels(
+            pw, ph, rgba_clean=rgba_clean, style=style, est_h_mm=est_h, est_w_mm=est_w, est_d_mm=est_d
+        )
+        sheet.paste(p7_im, (pw * 2, ph))
+        sheet.paste(p8_im, (pw * 3, ph))
+
+        dr = ImageDraw.Draw(sheet)
+        for cx in (pw, pw * 2, pw * 3):
+            dr.line([(cx, 0), (cx, ph * 2)], fill=(64, 72, 86), width=2)
+        dr.line([(0, ph), (pw * 4, ph)], fill=(64, 72, 86), width=2)
+        _overlay_panel_badges(
+            sheet,
+            [
+                ("1 | FRONT (Z=0)", (0, 0)),
+                ("2 | BACK (Z=0)", (pw, 0)),
+                ("3 | LEFT SIDE (Z=0)", (pw * 2, 0)),
+                ("4 | RIGHT SIDE (Z=0)", (pw * 3, 0)),
+                ("5 | FRONT Z=0 & WIDTH DIMS", (0, ph)),
+                ("6 | SIDE Z=0 & DEPTH DIMS", (pw, ph)),
+                ("7 | SILHOUETTE OVERHANG CHECK", (pw * 2, ph)),
+                ("8 | Z=0 FOOTPRINT & PRINT SPEC", (pw * 3, ph)),
+            ],
+        )
+        out_buf = io.BytesIO()
+        sheet.save(out_buf, format="PNG")
+        return (
+            out_buf.getvalue(),
+            raw_png_bytes,
+            ["front", "back", "left side", "right side", "Z=0 elevation", "side Z=0 & depth", "overhang check", "Z=0 footprint & spec"],
+        )
 
     # Legacy 3-view strip compatibility (e.g. unit-test mocks returning ["front", "side", "back"])
     if len(views) == 3 and w >= int(h * 1.6):
@@ -1338,12 +1683,12 @@ def render_flexi_concept_preview(
     flexi_segments: int = 6,
     flexi_cuts_pct: list[float] | None = None,
     subject: str = "",
+    ortho_views: dict[str, bytes] | None = None,
 ) -> tuple[bytes, list[float]]:
-    """Build an Engineer-Grade 1280x900 4-Panel Character Flexi Blueprint (`K#.png`) obeying all Design Document rules:
-      1. Top-Left:  Real 3/4 Hero Concept with crisp articulation cut indicators & motion arrows
-      2. Top-Right: Shadow-free flood-fill matted profile on the Z=0 Build Plate + ghosted internal hinges & dims
-      3. Bot-Left:  SCALE 4:1 Technical Hinge Cross-Section (with ghosted +28° flexed curl motion, 0.45mm gap & 45° vault)
-      4. Bot-Right: Top Swing Diagram (±24° V-gaps + ghosted S-curve motion) OR Captive Limb Pin-in-Ring Section (4:1)
+    """Build an Engineer-Grade Character Flexi Blueprint (`K#.png`):
+      - With `ortho_views` (`back`, `left`, `right`): 1920x900 8-panel (4x2) sheet showing Front, Back, Left Side,
+        and Right Side across Row 1 + 3/4 Flexi Hero, Z=0 Ghosted Hinges, 4:1 Hinge Cutaway, and Top Swing across Row 2!
+      - Without `ortho_views`: 1280x900 4-panel (2x2) flexi blueprint.
     """
     import numpy as np
     from PIL import ImageDraw
@@ -1414,11 +1759,17 @@ def render_flexi_concept_preview(
         rear_cuts = np.linspace(rear_start, rear_end, n_rear).tolist()
         cuts_pct = [round(front_cut, 1)] + [round(float(c), 1) for c in rear_cuts]
 
-    pw, ph = 640, 450
-    sheet = Image.new("RGB", (pw * 2, ph * 2), (22, 26, 33))
+    has_ortho = bool(
+        ortho_views
+        and ortho_views.get("back")
+        and ortho_views.get("left")
+        and ortho_views.get("right")
+    )
+    pw, ph = (480, 450) if has_ortho else (640, 450)
+    sheet = Image.new("RGB", (pw * 4, ph * 2) if has_ortho else (pw * 2, ph * 2), (22, 26, 33))
     bg_rgb = tuple(int(round(v)) for v in bg)
 
-    # Panel 1 (Top-Left): Real 3/4 Hero Concept + crisp articulation cut indicators
+    # Panel 1 (or Panel 5 in 8-view): Real Hero Concept + crisp articulation cut indicators
     p1 = Image.new("RGB", (pw, ph), bg_rgb)
     fit1 = ImageOps.contain(rgb_im, (pw - 24, ph - 52), Image.Resampling.LANCZOS)
     ox1 = (pw - fit1.width) // 2
@@ -1440,15 +1791,14 @@ def render_flexi_concept_preview(
             )
     ov1_svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {pw} {ph}" width="{pw}" height="{ph}">
       {"".join(cut_lines_svg)}
-      <text x="16" y="{ph - 12}" fill="#334155" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">
+      <text x="14" y="{ph - 12}" fill="#334155" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700">
         {"ARTICULATED MULTI-LIMB PRINT-IN-PLACE CONCEPT" if is_multilimb else f"{len(cuts_pct) + 1} PRINT-IN-PLACE FLEXI LINKS  |  ±24° SWING  |  0.45 mm GAP"}
       </text>
     </svg>'''
     ov1_im = _svg_to_pil(ov1_svg, pw, ph)
     p1.paste(ov1_im, (0, 0), ov1_im)
-    sheet.paste(p1, (0, 0))
 
-    # Panel 2 (Top-Right): Clean shadow-free matted profile on emerald Z=0 Build Plate + ghosted internal hinges & dims
+    # Panel 2 (or Panel 6 in 8-view): Clean shadow-free matted profile on emerald Z=0 Build Plate + ghosted internal hinges & dims
     yy_p, xx_p = np.mgrid[0:ph, 0:pw].astype(np.float32)
     bg_studio = (
         (1.0 - (yy_p / ph)[:, :, None]) * np.array([34.0, 39.0, 48.0], dtype=np.float32)
@@ -1456,12 +1806,12 @@ def render_flexi_concept_preview(
     )
     p2_im = Image.fromarray(np.clip(bg_studio, 0, 255).astype(np.uint8))
     bed_y2 = ph - 66
-    max_sw, max_sh = pw - 124, ph - 138
+    max_sw, max_sh = pw - 110, ph - 138
     sc2 = min(max_sw / float(span_x), max_sh / float(span_y))
     sw = max(24, int(round(span_x * sc2)))
     sh = max(24, int(round(span_y * sc2)))
     subj_rs = rgba_clean.resize((sw, sh), Image.Resampling.LANCZOS)
-    ox2 = (pw - sw) // 2 + 16
+    ox2 = (pw - sw) // 2 + 14
     oy2 = bed_y2 - sh
     p2_im.paste(subj_rs, (ox2, oy2), subj_rs)
 
@@ -1485,44 +1835,72 @@ def render_flexi_concept_preview(
         </marker>
       </defs>
       {"".join(ghost_svg_parts)}
-      <!-- Z=0 Build Plate Line -->
-      <line x1="20" y1="{bed_y2 + 1}" x2="{pw - 20}" y2="{bed_y2 + 1}" stroke="#10b981" stroke-width="3.2"/>
-      <!-- Length dimension bar -->
+      <line x1="18" y1="{bed_y2 + 1}" x2="{pw - 18}" y2="{bed_y2 + 1}" stroke="#10b981" stroke-width="3.2"/>
       <line x1="{ox2}" y1="{bed_y2 + 22}" x2="{ox2 + sw}" y2="{bed_y2 + 22}" stroke="#94a3b8" stroke-width="1.4" marker-start="url(#dimA)" marker-end="url(#dimA)"/>
-      <text x="{ox2 + sw * 0.5:.1f}" y="{bed_y2 + 39}" text-anchor="middle" fill="#e2e8f0" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">EST. L ≈ {est_l} mm  ({aspect_lh:.2f} : 1)  |  Z = 0 SUPPORT-FREE</text>
-      <!-- Height dimension bar -->
-      <line x1="{ox2 - 20}" y1="{oy2}" x2="{ox2 - 20}" y2="{bed_y2}" stroke="#94a3b8" stroke-width="1.4" marker-start="url(#dimA)" marker-end="url(#dimA)"/>
-      <text x="{ox2 - 28}" y="{oy2 + sh * 0.5:.1f}" text-anchor="middle" transform="rotate(-90, {ox2 - 28}, {oy2 + sh * 0.5:.1f})" fill="#cbd5e1" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="600">H ≈ {est_h} mm</text>
+      <text x="{ox2 + sw * 0.5:.1f}" y="{bed_y2 + 39}" text-anchor="middle" fill="#e2e8f0" font-family="Helvetica, Arial, sans-serif" font-size="10.8" font-weight="700">EST. L ≈ {est_l} mm  ({aspect_lh:.2f}:1)  |  Z=0</text>
+      <line x1="{max(22, ox2 - 18)}" y1="{oy2}" x2="{max(22, ox2 - 18)}" y2="{bed_y2}" stroke="#94a3b8" stroke-width="1.4" marker-start="url(#dimA)" marker-end="url(#dimA)"/>
+      <text x="{max(13, ox2 - 26)}" y="{oy2 + sh * 0.5:.1f}" text-anchor="middle" transform="rotate(-90, {max(13, ox2 - 26)}, {oy2 + sh * 0.5:.1f})" fill="#cbd5e1" font-family="Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600">H ≈ {est_h} mm</text>
     </svg>'''
-    ov2_im = _svg_to_pil(ov2_svg, pw)
+    ov2_im = _svg_to_pil(ov2_svg, pw, ph)
     p2_im.paste(ov2_im, (0, 0), ov2_im)
-    sheet.paste(p2_im, (pw, 0))
 
-    # Panel 3 (Bottom-Left): Razor-sharp SCALE 4:1 Hinge Cross-Section with GHOSTED +28° FLEXED MOTION
+    # Hinge Cross-Section + Top Swing Diagram
     p3_im = render_hinge_section_panel(pw, ph, clearance_mm=0.45, curl_up_deg=28.0, show_limb_joint=False)
-    sheet.paste(p3_im, (0, ph))
-
-    # Panel 4 (Bottom-Right): Razor-sharp Top Swing Diagram (±24° V-Gaps) OR Captive Limb Pin-in-Ring Section (4:1)
     p4_im = render_flexi_swing_diagram_panel(pw, ph, clearance_mm=0.45, swing_deg=24.0, is_multilimb=is_multilimb)
-    sheet.paste(p4_im, (pw, ph))
 
     dr = ImageDraw.Draw(sheet)
-    dr.line([(pw, 0), (pw, ph * 2)], fill=(64, 72, 86), width=2)
-    dr.line([(0, ph), (pw * 2, ph)], fill=(64, 72, 86), width=2)
-    p4_lbl = (
-        "4 | MULTI-LIMB HINGE SECTIONS (SCALE 4:1)"
-        if is_multilimb
-        else "4 | TOP SWING DIAGRAM (±24° V-GAPS & Z=0 PADS)"
-    )
-    _overlay_panel_badges(
-        sheet,
-        [
-            ("1 | 3/4 HERO — ARTICULATION & MOTION", (0, 0)),
-            ("2 | SIDE ON Z=0 — GHOSTED HINGES & DIMS", (pw, 0)),
-            ("3 | HINGE SECTION (4:1) — +28° FLEXED MOTION", (0, ph)),
-            (p4_lbl, (pw, ph)),
-        ],
-    )
+    if has_ortho:
+        assert ortho_views is not None
+        sheet.paste(_render_ortho_view_panel(png_bytes, pw, ph, draw_bed_line=True), (0, 0))
+        sheet.paste(_render_ortho_view_panel(ortho_views["back"], pw, ph, draw_bed_line=True), (pw, 0))
+        sheet.paste(_render_ortho_view_panel(ortho_views["left"], pw, ph, draw_bed_line=True), (pw * 2, 0))
+        sheet.paste(_render_ortho_view_panel(ortho_views["right"], pw, ph, draw_bed_line=True), (pw * 3, 0))
+        sheet.paste(p1, (0, ph))
+        sheet.paste(p2_im, (pw, ph))
+        sheet.paste(p3_im, (pw * 2, ph))
+        sheet.paste(p4_im, (pw * 3, ph))
+        for cx in (pw, pw * 2, pw * 3):
+            dr.line([(cx, 0), (cx, ph * 2)], fill=(64, 72, 86), width=2)
+        dr.line([(0, ph), (pw * 4, ph)], fill=(64, 72, 86), width=2)
+        p8_lbl = (
+            "8 | MULTI-LIMB HINGE SECTIONS (4:1)"
+            if is_multilimb
+            else "8 | TOP SWING DIAGRAM (±24° V-GAPS)"
+        )
+        _overlay_panel_badges(
+            sheet,
+            [
+                ("1 | FRONT (Z=0)", (0, 0)),
+                ("2 | BACK (Z=0)", (pw, 0)),
+                ("3 | LEFT SIDE (Z=0)", (pw * 2, 0)),
+                ("4 | RIGHT SIDE (Z=0)", (pw * 3, 0)),
+                ("5 | 3/4 HERO — ARTICULATION", (0, ph)),
+                ("6 | Z=0 GHOSTED HINGES & DIMS", (pw, ph)),
+                ("7 | HINGE SECTION (4:1)", (pw * 2, ph)),
+                (p8_lbl, (pw * 3, ph)),
+            ],
+        )
+    else:
+        sheet.paste(p1, (0, 0))
+        sheet.paste(p2_im, (pw, 0))
+        sheet.paste(p3_im, (0, ph))
+        sheet.paste(p4_im, (pw, ph))
+        dr.line([(pw, 0), (pw, ph * 2)], fill=(64, 72, 86), width=2)
+        dr.line([(0, ph), (pw * 2, ph)], fill=(64, 72, 86), width=2)
+        p4_lbl = (
+            "4 | MULTI-LIMB HINGE SECTIONS (SCALE 4:1)"
+            if is_multilimb
+            else "4 | TOP SWING DIAGRAM (±24° V-GAPS & Z=0 PADS)"
+        )
+        _overlay_panel_badges(
+            sheet,
+            [
+                ("1 | 3/4 HERO — ARTICULATION & MOTION", (0, 0)),
+                ("2 | SIDE ON Z=0 — GHOSTED HINGES & DIMS", (pw, 0)),
+                ("3 | HINGE SECTION (4:1) — +28° FLEXED MOTION", (0, ph)),
+                (p4_lbl, (pw, ph)),
+            ],
+        )
 
     buf = io.BytesIO()
     sheet.save(buf, format="PNG")

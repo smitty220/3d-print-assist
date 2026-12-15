@@ -1282,7 +1282,10 @@ pa_export_glb(OUT_GLB, baked_flexi=True)
     kd = k1.json()
     assert kd["id"] == "K1"
     assert kd["draft_glb_file"] == "K1_draft.glb"
-    assert len(kd["views"]) == 4
+    assert len(kd["views"]) == 8
+    views_join = " ".join(kd["views"]).lower()
+    for required_side in ("front", "back", "left", "right"):
+        assert required_side in views_join
     pr = kd["printability"]
     assert pr["watertight"] is True
     assert pr["component_count"] == 3 and pr["seated_count"] == 3 and pr["floating_count"] == 0
@@ -1293,7 +1296,7 @@ pa_export_glb(OUT_GLB, baked_flexi=True)
     pic = c.get("/api/concepts/K1/picture")
     assert pic.status_code == 200
     with Image.open(io.BytesIO(pic.content)) as im:
-        assert im.size == (1280, 900)
+        assert im.size == (1920, 900)
 
     # Approve & build -> installs K1_draft.glb directly in < 1s without calling Hunyuan3D!
     assert c.post("/api/concepts/K1/answer", json={"decision": "approve", "note": ""}).status_code == 200
@@ -1356,11 +1359,11 @@ def test_floating_debris_pruning_and_print_cleanup_pipeline(tmp_path):
     )
     from print_assist.ml.painter import build_turnaround_prompt
 
-    # 1. Figurine 2D prompt explicitly steers FLUX away from fuzzy hair strands & thin spikes
+    # 1. Figurine 2D prompt preserves rich carved sculpted texture while avoiding loose micro-hair fuzz / wisps
     p = build_turnaround_prompt("Cute cartoon Grinch in Santa suit", style="figurine")
     low = p.lower()
-    assert "no wispy hair" in low or "no fuzzy" in low
-    assert "vinyl" in low
+    assert "sculpted" in low and ("texture" in low or "relief" in low)
+    assert "micro-hair fuzz" in low or "floating wisps" in low
 
     # 2. Organic mesh (5000+ faces) with 12 floating detached micro-crumbs above Z=0 -> pruned to 1 solid seated on Z=0!
     body = trimesh.creation.icosphere(subdivisions=4, radius=25.0)
@@ -1385,7 +1388,7 @@ def test_floating_debris_pruning_and_print_cleanup_pipeline(tmp_path):
     assert pr["total_surface_area_mm2"] > 1000.0
     assert "overhang_pct" in pr
 
-    # 3. Verify explicit OpenVDB `print_cleanup="gentle"` runs cleanly when Blender is available
+    # 3. Verify explicit `print_cleanup="gentle"` & `"strong"` both run cleanly and preserve watertightness
     res_clean = prepare_print_mesh(
         raw_glb,
         SculptPrep(target_height_mm=80.0, flatten_bottom_mm=1.0, print_cleanup="gentle"),
@@ -1395,6 +1398,52 @@ def test_floating_debris_pruning_and_print_cleanup_pipeline(tmp_path):
     pr_clean = analyze_sculpt_printability(res_clean.parts)
     assert pr_clean["component_count"] == 1
     assert pr_clean["floating_count"] == 0
+
+
+def test_character_mode_8view_sheets_front_back_left_right():
+    """Verify Character Mode 2D non-flexi, 2D flexi, and 3D verification sheets all render 8-panel (4x2) layouts
+    showing Front, Back, Left Side, and Right Side plus their Hero / Top / Bottom / Printability views."""
+    import io
+    import trimesh
+    from PIL import Image, ImageDraw
+    from print_assist.geometry.mesh_prep import PreparedPart, render_prepared_meshes
+    from print_assist.ml.painter import prepare_quad_turnaround_sheet, render_flexi_concept_preview
+
+    def _make_card(color: tuple[int, int, int]) -> bytes:
+        im = Image.new("RGB", (384, 384), (242, 242, 244))
+        dr = ImageDraw.Draw(im)
+        dr.ellipse([96, 60, 288, 336], fill=color)
+        b = io.BytesIO()
+        im.save(b, format="PNG")
+        return b.getvalue()
+
+    hero = _make_card((50, 140, 80))
+    ortho = {"back": _make_card((40, 110, 70)), "left": _make_card((60, 150, 90)), "right": _make_card((45, 130, 85))}
+
+    # 1. 2D Non-Flexi 8-view sheet
+    nf_sheet, nf_clean, nf_views = prepare_quad_turnaround_sheet(
+        hero, ["front"], style="figurine", target_height_mm=80, ortho_views=ortho
+    )
+    assert len(nf_views) == 8
+    assert nf_views[:4] == ["front", "back", "left side", "right side"]
+    assert nf_clean == hero
+    with Image.open(io.BytesIO(nf_sheet)) as im:
+        assert im.size == (1920, 900)
+
+    # 2. 2D Flexi 8-view sheet
+    fx_sheet, cuts = render_flexi_concept_preview(hero, flexi_segments=5, subject="flexi shark", ortho_views=ortho)
+    assert len(cuts) >= 3
+    with Image.open(io.BytesIO(fx_sheet)) as im:
+        assert im.size == (1920, 900)
+
+    # 3. 3D Verification 8-view sheet (`render_prepared_meshes(..., view="sheet")`)
+    sph = trimesh.creation.icosphere(subdivisions=3, radius=20.0)
+    sph.apply_translation([0.0, 0.0, 20.0])
+    part = PreparedPart(name="Figurine", points=sph.vertices, tris=sph.faces, color="#b8c2cc")
+    s3d = render_prepared_meshes([part], view="sheet", size=960)
+    with Image.open(io.BytesIO(s3d)) as im:
+        assert im.width >= 1400
+        assert im.width > im.height * 1.9
 
 
 
