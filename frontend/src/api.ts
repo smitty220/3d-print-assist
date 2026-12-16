@@ -626,7 +626,7 @@ export const api = {
   sculptPaint: (id: string) => get<SculptPaintState>(`/sculpts/${encodeURIComponent(id)}/paint`),
   sculptPaintStroke: (
     id: string,
-    body: { mode: 'smart_fill' | 'brush' | 'bucket'; hit_point: Vec3; filament: number; crease_deg?: number; radius_mm?: number },
+    body: { mode: 'smart_fill' | 'brush' | 'bucket'; hit_point?: Vec3; hit_points?: Vec3[]; filament: number; crease_deg?: number; radius_mm?: number },
   ) => send<{ paint: SculptPaintState; part: PartState }>('POST', `/sculpts/${encodeURIComponent(id)}/paint/stroke`, body),
   sculptPaintPalette: (id: string, palette: Record<string, string>) =>
     send<{ paint: SculptPaintState; part: PartState }>('POST', `/sculpts/${encodeURIComponent(id)}/paint/palette`, { palette }),
@@ -635,7 +635,7 @@ export const api = {
   sculptPaintReset: (id: string) =>
     send<{ paint: SculptPaintState; part: PartState }>('POST', `/sculpts/${encodeURIComponent(id)}/paint/reset`),
   sculptPaintAi: (id: string) =>
-    send<{ status?: string; sculpt?: SculptMesh; tree?: Tree; error?: string }>('POST', `/sculpts/${encodeURIComponent(id)}/paint/ai?wait_s=0`),
+    send<{ status?: 'running' | 'done' | 'error'; sculpt?: SculptMesh; tree?: Tree; result?: { sculpt: SculptMesh; tree: Tree }; error?: string }>('POST', `/sculpts/${encodeURIComponent(id)}/paint/ai?wait_s=0`),
   images: () => get<ImageInfo[]>('/images'),
   imageUrl: (id: string) => `/api/images/${encodeURIComponent(id)}`,
   uploadImage: (file: File, note = '') => {

@@ -2657,12 +2657,14 @@ def prepare_print_mesh(
     cad_cuts: list[tuple[np.ndarray, np.ndarray]] | None = None,
     cad_unions: list[tuple[np.ndarray, np.ndarray]] | None = None,
     concept_image_path: Path | None = None,
+    extra_view_paths: dict[str, Path] | None = None,
     multi_extruder: bool = False,
     printer_slots: int = 1,
     paint_override: dict | None = None,
 ) -> PreparedSculpt:
     """Load, repair, orient, scale, flatten bottom, apply hybrid CAD booleans, and cut flexi/hardware finishing."""
     from .mesh_paint import (
+        auto_paint_sculpt_multiview,
         compute_clean_sweeping_belly_paint,
         normalize_hex,
         quantize_face_colors_to_filaments,
@@ -2850,13 +2852,17 @@ def prepare_print_mesh(
             )
 
     # Strictly honor explicit `prep.max_colors` (never override explicit max_colors=2 back to 5!)
-    eff_slots = max(2, min(5, int(printer_slots) if int(printer_slots) > 1 else 5))
+    eff_slots = max(2, min(8, int(printer_slots) if int(printer_slots) > 1 else 5))
+    has_extra_views = bool(extra_view_paths and any(Path(v).is_file() for v in extra_view_paths.values()))
+    is_1view_flexi = int(prep.flexi_segments) >= 2 and not has_extra_views and raw_face_rgb is None
     if prep.color_mode == "single":
         eff_max_colors = 1
     elif int(prep.max_colors) >= 2:
         eff_max_colors = min(8, int(prep.max_colors))
-    elif prep.color_mode == "multicolor" or (prep.color_mode == "auto" and multi_extruder and (raw_face_rgb is not None or (is_organic_sculpt and concept_image_path is not None))):
-        eff_max_colors = eff_slots if raw_face_rgb is not None else 2
+    elif prep.color_mode == "multicolor":
+        eff_max_colors = eff_slots
+    elif prep.color_mode == "auto" and multi_extruder and (raw_face_rgb is not None or ((is_organic_sculpt or has_extra_views) and concept_image_path is not None)):
+        eff_max_colors = 2 if is_1view_flexi else eff_slots
     else:
         eff_max_colors = 1
 
@@ -2883,7 +2889,14 @@ def prepare_print_mesh(
         notes.append(f"applied custom {len(set(face_filaments.tolist()))}-color MMU3 paint")
 
     # 1. Real 3D Baked UV Texture -> Crisp Per-Triangle MMU3 Painting + Watertight Smooth Isoline Borders!
-    if face_filaments is None and eff_max_colors >= 2 and raw_face_rgb is not None and tex_pts is not None and tex_tris is not None:
+    if (
+        face_filaments is None
+        and eff_max_colors >= 2
+        and raw_face_rgb is not None
+        and tex_pts is not None
+        and tex_tris is not None
+        and not has_extra_views
+    ):
         dst_rgb, dist_mm = transfer_face_rgb_to_target(tex_pts, tex_tris, raw_face_rgb, final_pts, final_tris)
         # Lock ONLY internal mechanical hinge pins, chain-link tongues & vaulted pockets to Slot 1 Body!
         # Outer cream belly skin AND lower belly bevel rims inherit their adjacent cream skin so the belly
@@ -2914,6 +2927,46 @@ def prepare_print_mesh(
         if r_tm.is_watertight:
             final_pts, final_tris, face_filaments, final_tm = r_pts, r_tris, r_fils, r_tm
         notes.append(f"quantized 3D baked texture into {len(palette)}-color MMU3 paint with smooth isoline borders ({', '.join(q_notes)})")
+
+    # 1b. 4-View Albedo-Normalized, Valley-Snapped 3D Auto-Painter (projects Front/Back/Left/Right concept views
+    #     directly onto the 3D sculpt with zero AI hallucination, bounce-shadow de-lighting & smooth isoline seams!)
+    if (
+        face_filaments is None
+        and eff_max_colors >= 3
+        and (is_organic_sculpt or has_extra_views or prep.color_mode == "multicolor")
+        and concept_image_path is not None
+        and concept_image_path.is_file()
+    ):
+        tri_cmv = final_pts[final_tris].mean(axis=1)
+        z0_mv = float(final_pts[:, 2].min()) if len(final_pts) else 0.0
+        v0m, v1m, v2m = final_pts[final_tris[:, 0]], final_pts[final_tris[:, 1]], final_pts[final_tris[:, 2]]
+        fn_mv = np.cross(v1m - v0m, v2m - v0m)
+        fn_mv = np.divide(fn_mv, np.maximum(np.linalg.norm(fn_mv, axis=1, keepdims=True), 1e-12))
+        prot_mv = hinge_box_mask & ((tri_cmv[:, 2] > z0_mv + 0.15) | (np.abs(fn_mv[:, 2]) < 0.7))
+        mv_fils, mv_pal, mv_notes = auto_paint_sculpt_multiview(
+            final_pts,
+            final_tris,
+            concept_image_path,
+            extra_view_paths=extra_view_paths,
+            max_colors=eff_max_colors,
+            protected_mask=prot_mv,
+        )
+        if len(mv_pal) >= 2:
+            face_filaments, palette = mv_fils, mv_pal
+            r_pts, r_tris, r_fils = refine_color_boundaries_watertight(
+                final_pts,
+                final_tris,
+                face_filaments,
+                palette=palette,
+                protected_mask=prot_mv,
+                subdivide_passes=1,
+                fair_iters=9,
+                crease_deg=34.0,
+            )
+            r_tm = trimesh.Trimesh(vertices=r_pts, faces=r_tris, process=False)
+            if r_tm.is_watertight:
+                final_pts, final_tris, face_filaments, final_tm = r_pts, r_tris, r_fils, r_tm
+            notes.append(f"auto-painted {len(palette)}-color MMU3 sculpt with valley-snapped isoline borders ({', '.join(mv_notes)})")
 
     # 2. Clean 2-Color Smooth Sweeping Belly (for untextured monochrome sculpts or explicit max_colors=2 —
     #    ZERO blind 2D facial splattering, unbroken belly across flexi links, razor-smooth isoline seam!)

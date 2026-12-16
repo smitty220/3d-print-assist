@@ -71,7 +71,7 @@ class Settings(BaseModel):
     ai_model: str = ""
     creation_mode: Literal["engineer", "character"] = "engineer"
     direct_build: bool = False
-    character_multicolor: bool = False
+    character_multicolor: bool = True
 
 
 class ProjectFile(BaseModel):

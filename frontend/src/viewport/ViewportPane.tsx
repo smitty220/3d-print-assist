@@ -35,7 +35,7 @@ interface Props {
   canvasView?: 'model' | 'design' | 'sheet' | 'photos'
   onCanvasView?: (v: 'model' | 'design' | 'sheet' | 'photos') => void
   activeSculptId?: string | null
-  texPainterReady?: boolean
+  aiPainting?: boolean
   onPartUpdated?: (part: PartState) => void
   onAiPaint?: (sid: string) => void
   children?: React.ReactNode // dialogs float over the view
@@ -44,7 +44,7 @@ interface Props {
 export function ViewportPane({
   part, references, stale, failed, highlight, edgeMarks, picking, onPick, onUpdate,
   plateMode = false, plate = null, hasDesign = false, hasSheet = false, hasPhotos = false, canvasView = 'model', onCanvasView,
-  activeSculptId = null, texPainterReady = false, onPartUpdated, onAiPaint, children,
+  activeSculptId = null, aiPainting = false, onPartUpdated, onAiPaint, children,
 }: Props) {
   const ref = useRef<HTMLDivElement>(null)
   const viewer = useRef<Viewer | null>(null)
@@ -70,17 +70,17 @@ export function ViewportPane({
   const canPaint = Boolean(activeSculptId) && !plateMode && canvasView === 'model'
   const paintActive = paintOpen && canPaint
 
-  // Keep latest paint config accessible inside the Three.js click callback
-  const paintCfgRef = useRef({ activeSculptId, paintTool, paintSlot, creaseDeg, radiusMm, onPartUpdated })
-  paintCfgRef.current = { activeSculptId, paintTool, paintSlot, creaseDeg, radiusMm, onPartUpdated }
+  // Keep latest paint config accessible inside the Three.js click/drag callbacks
+  const paintCfgRef = useRef({ activeSculptId, paintTool, paintSlot, creaseDeg, radiusMm, aiPainting, onPartUpdated })
+  paintCfgRef.current = { activeSculptId, paintTool, paintSlot, creaseDeg, radiusMm, aiPainting, onPartUpdated }
   const paintBusyRef = useRef(false)
 
   useEffect(() => {
     const v = new Viewer(ref.current!)
     v.onSelect = (p) => onPickRef.current(p)
     v.onPaintPoint = async (pick) => {
-      const { activeSculptId: sid, paintTool: mode, paintSlot: filament, creaseDeg: cd, radiusMm: rm, onPartUpdated: notify } = paintCfgRef.current
-      if (!sid || !pick.point || paintBusyRef.current) return
+      const { activeSculptId: sid, paintTool: mode, paintSlot: filament, creaseDeg: cd, radiusMm: rm, aiPainting: autoBusy, onPartUpdated: notify } = paintCfgRef.current
+      if (!sid || !pick.point || paintBusyRef.current || autoBusy) return
       paintBusyRef.current = true
       setPaintingBusy(true)
       try {
@@ -102,13 +102,47 @@ export function ViewportPane({
         setPaintingBusy(false)
       }
     }
+    v.onPaintStroke = async (points) => {
+      const { activeSculptId: sid, paintSlot: filament, creaseDeg: cd, radiusMm: rm, aiPainting: autoBusy, onPartUpdated: notify } = paintCfgRef.current
+      if (!sid || !points.length || paintBusyRef.current || autoBusy) return
+      paintBusyRef.current = true
+      setPaintingBusy(true)
+      try {
+        const res = await api.sculptPaintStroke(sid, {
+          mode: 'brush',
+          hit_point: points[0] as Vec3,
+          hit_points: points as Vec3[],
+          filament,
+          crease_deg: cd,
+          radius_mm: rm,
+        })
+        setPaintState(res.paint)
+        notify?.(res.part)
+        const n = res.paint.painted_triangles ?? 0
+        setPaintStatus(n > 0 ? `Brush stroke painted ${n.toLocaleString()} triangles with Slot ${filament}` : 'No triangles changed')
+      } catch (err) {
+        setPaintStatus(err instanceof Error ? err.message : 'Brush stroke failed')
+      } finally {
+        paintBusyRef.current = false
+        setPaintingBusy(false)
+      }
+    }
     viewer.current = v
     return () => { v.dispose(); viewer.current = null }
   }, [])
 
+  const palette = { ...DEFAULT_PALETTE, ...(paintState?.palette ?? {}) }
+  const activeHex = palette[String(paintSlot)] ?? DEFAULT_PALETTE[String(paintSlot)] ?? '#527292'
+
   useEffect(() => {
-    if (viewer.current) viewer.current.paintMode = paintActive
-  }, [paintActive])
+    const v = viewer.current
+    if (!v) return
+    v.paintMode = paintActive
+    v.paintTool = paintTool
+    v.paintRadiusMm = radiusMm
+    v.paintColorHex = activeHex
+    v.syncPaintCursor()
+  }, [paintActive, paintTool, radiusMm, activeHex])
 
   // Fetch current sculpt paint palette when Paint toolbar opens or sculpt changes
   useEffect(() => {
@@ -228,9 +262,6 @@ export function ViewportPane({
     }
   }, [section, part])
 
-  const palette = { ...DEFAULT_PALETTE, ...(paintState?.palette ?? {}) }
-  const activeHex = palette[String(paintSlot)] ?? DEFAULT_PALETTE[String(paintSlot)] ?? '#527292'
-
   async function onSlotColorChange(nextHex: string) {
     if (!activeSculptId) return
     setPaintState((prev) => (prev ? { ...prev, palette: { ...prev.palette, [String(paintSlot)]: nextHex } } : prev))
@@ -289,9 +320,19 @@ export function ViewportPane({
         )}
         {canPaint && (
           <div className="grp" role="group" aria-label="3D Paint">
-            <button type="button" aria-pressed={paintOpen} onClick={() => setPaintOpen((v) => !v)} title="Paint filament colors directly onto 3D eyes, teeth, and accents">
+            <button type="button" aria-pressed={paintOpen} onClick={() => setPaintOpen((v) => !v)} title="Interactive 3D Smart Fill, drag Brush, and filament slot tools">
               Paint
             </button>
+            {onAiPaint && activeSculptId && (
+              <button
+                type="button"
+                aria-disabled={paintingBusy || aiPainting}
+                onClick={() => { if (!paintingBusy && !aiPainting) onAiPaint(activeSculptId) }}
+                title="Auto-paint 3D MMU3/AMS filament colors from all 4 orthographic views of the 2D Design Document"
+              >
+                {aiPainting ? 'Auto-Painting…' : 'Auto Paint'}
+              </button>
+            )}
           </div>
         )}
         <span className="spacer" />
@@ -319,9 +360,9 @@ export function ViewportPane({
         <>
           <div className="pickhint">
             {paintTool === 'smart_fill'
-              ? 'Smart Fill: click any eye, tooth, tongue, or region to fill up to its 3D crease (drag to orbit)'
+              ? 'Smart Fill: click any eye, bow, buckle, or fur region to fill up to its 3D valley/crease (drag to orbit)'
               : paintTool === 'brush'
-                ? 'Brush: click on the sculpt to dab filament color (drag to orbit)'
+                ? 'Brush: drag across the sculpt to paint filament color (drag empty space or right-drag to orbit)'
                 : 'Bucket: click any colored region to recolor it (drag to orbit)'}
           </div>
           <div
@@ -400,28 +441,28 @@ export function ViewportPane({
             <div className="paint-grp" role="group" aria-label="Paint actions">
               <button
                 type="button"
-                aria-disabled={!paintState?.can_undo || paintingBusy}
-                onClick={onPaintUndo}
+                aria-disabled={!paintState?.can_undo || paintingBusy || aiPainting}
+                onClick={() => { if (!aiPainting) onPaintUndo() }}
                 title="Undo last paint stroke"
               >
                 Undo
               </button>
               <button
                 type="button"
-                aria-disabled={paintingBusy}
-                onClick={onPaintReset}
+                aria-disabled={paintingBusy || aiPainting}
+                onClick={() => { if (!aiPainting) onPaintReset() }}
                 title="Reset to automatic colors"
               >
                 Reset
               </button>
-              {texPainterReady && onAiPaint && activeSculptId && (
+              {onAiPaint && activeSculptId && (
                 <button
                   type="button"
-                  aria-disabled={paintingBusy}
-                  onClick={() => { if (!paintingBusy) onAiPaint(activeSculptId) }}
-                  title="Bake full 3D colors from the approved concept image using local Hunyuan3D-Paint"
+                  aria-disabled={paintingBusy || aiPainting}
+                  onClick={() => { if (!paintingBusy && !aiPainting) onAiPaint(activeSculptId) }}
+                  title="Auto-paint 3D MMU3/AMS filament colors from all 4 orthographic views of the approved 2D Design Document"
                 >
-                  Auto 3D Paint
+                  {aiPainting ? 'Auto-Painting…' : 'Auto 3D Paint'}
                 </button>
               )}
             </div>

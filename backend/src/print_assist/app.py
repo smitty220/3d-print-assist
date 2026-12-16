@@ -1888,27 +1888,10 @@ def create_character_sculpt(body: CharacterSculptIn, x_actor: str = Header(defau
         else:
             extra_views = w.concepts.ortho_view_paths(cid) if cid else {}
             raw_glb = sculpt_mesh_from_image(img_path, views=views, extra_views=extra_views or None)
-        # If multi-color (>=3 colors) is requested and local 3D Texture Painter (`Hunyuan3D-Paint`) is ready,
-        # bake real geometry-locked 3D UV colors directly onto the sculpt (zero 2D slide-projector misalignment!).
-        want_3d_paint = (
-            not used_draft_glb
-            and prep.color_mode != "single"
-            and (prep.max_colors >= 3 or (prep.color_mode == "auto" and w.project.printer.slots > 1 and int(body.max_colors) != 2))
-        )
-        if want_3d_paint:
-            from .ml.installer import tex_painter_ready
-            if tex_painter_ready():
-                import tempfile
-                from .ml.tex_painter import paint_mesh_from_image
-                try:
-                    ml_job_update("Painting 3D surface colors", 84, "Baking 3D UV colors onto sculpt…")
-                    with tempfile.TemporaryDirectory(prefix="pa_sculpt_paint_") as _td:
-                        tmp_mesh = Path(_td) / "raw.glb"
-                        tmp_mesh.write_bytes(raw_glb)
-                        raw_glb = paint_mesh_from_image(tmp_mesh, img_path)
-                except Exception:  # noqa: BLE001
-                    pass
-        ml_job_update("Finishing for 3D printing", 92, "Repairing solid & cutting print mechanics…")
+        # Note: When `img_path` (+ optional `extra_views`) exists, `prepare_print_mesh` inside `w.add_sculpt`
+        # automatically runs our deterministic 4-view albedo-normalized, valley-snapped 3D auto-painter —
+        # avoiding 1-view `Hunyuan3D-Paint` hallucinations and saving 3 minutes of GPU wait!
+        ml_job_update("Finishing for 3D printing", 90, "Repairing solid & auto-painting MMU3 colors…")
         sm = w.add_sculpt(
             actor=x_actor, name=sculpt_name or "Sculpt", raw_bytes=raw_glb, ext=".glb",
             concept_id=cid, prep=prep, color=body.color,
@@ -2093,7 +2076,8 @@ def get_sculpt_anatomy(sid: str) -> dict:
 
 class SculptPaintStrokeIn(BaseModel):
     mode: Literal["smart_fill", "brush", "bucket"] = "smart_fill"
-    hit_point: list[float]
+    hit_point: list[float] = []
+    hit_points: list[list[float]] = []
     filament: int = Field(default=3, ge=1, le=8)
     crease_deg: float = Field(default=26.0, ge=4.0, le=85.0)
     radius_mm: float = Field(default=4.0, ge=0.5, le=40.0)
@@ -2113,13 +2097,16 @@ def get_sculpt_paint(sid: str) -> dict:
 
 @app.post("/api/sculpts/{sid}/paint/stroke")
 def paint_sculpt_stroke(sid: str, body: SculptPaintStrokeIn, x_actor: str = Header(default=USER)) -> dict:
-    if len(body.hit_point) != 3:
-        raise HTTPException(422, "hit_point must have 3 coordinates [x, y, z]")
+    pts = [p for p in body.hit_points if len(p) == 3]
+    hp = body.hit_point if len(body.hit_point) == 3 else (pts[0] if pts else [])
+    if len(hp) != 3:
+        raise HTTPException(422, "hit_point (or hit_points) must have 3 coordinates [x, y, z]")
     try:
         state = ws().apply_sculpt_paint_stroke(
             x_actor, sid,
             mode=body.mode,
-            hit_point=body.hit_point,
+            hit_point=hp,
+            hit_points=pts or None,
             filament=body.filament,
             crease_deg=body.crease_deg,
             radius_mm=body.radius_mm,
@@ -2158,9 +2145,9 @@ def reset_sculpt_paint(sid: str, x_actor: str = Header(default=USER)) -> dict:
 
 @app.post("/api/sculpts/{sid}/paint/ai")
 def ai_paint_existing_sculpt(sid: str, wait_s: float = 0.0, x_actor: str = Header(default=USER)) -> dict:
-    """Run local 3D Texture Painter (`Hunyuan3D-Paint`) on an existing sculpt using its approved concept image."""
+    """Auto-paint an existing sculpt in 3D from all available orthographic concept views (Front/Back/Left/Right)
+    using our 4-view albedo-normalized, valley-snapped MMU3 auto-painter."""
     from .ml import ml_job_update, start_character_job
-    from .ml.tex_painter import TexPainterError, paint_mesh_from_image
 
     w = ws()
     sm = w.design.sculpt(sid)
@@ -2171,32 +2158,24 @@ def ai_paint_existing_sculpt(sid: str, wait_s: float = 0.0, x_actor: str = Heade
     if not raw_path.is_file():
         raise HTTPException(404, f"Sculpt mesh missing for {sid}")
     if c_img is None or not c_img.is_file():
-        raise HTTPException(422, f"No concept image linked to sculpt {sid} to paint from")
+        raise HTTPException(422, f"No concept image linked to sculpt {sid} to auto-paint from")
 
     def _work() -> dict:
-        painted_glb = paint_mesh_from_image(raw_path, c_img)
-        ml_job_update("Finishing for 3D printing", 94, "Quantizing 3D colors for MMU3…")
-        new_prep = sm.prep.model_copy(deep=True)
-        new_prep.color_mode = "multicolor"
-        new_prep.max_colors = max(5, min(5, w.project.printer.slots if w.project.printer.slots > 1 else 5))
-        # Clear any stale manual paint override so the newly baked 3D texture takes effect immediately
+        ml_job_update("Auto-painting 3D colors", 25, "Aligning 4-view concept silhouettes & projecting MMU3 colors…")
+        target_colors = max(5, min(8, w.project.printer.slots if w.project.printer.slots > 1 else 5))
+        # Clear any stale manual paint override so the newly computed 4-view 3D auto-paint takes effect immediately
         pp = w._sculpt_paint_path(sid)
         if pp.is_file():
             pp.unlink()
-        sm_new = w.add_sculpt(
-            actor=x_actor, name=sm.name, raw_bytes=painted_glb, ext=".glb",
-            concept_id=sm.concept_id, prep=new_prep, color=sm.color, filament=sm.filament,
-            replace_id=sid,
-        )
+        w._sculpt_cache.pop(sid, None)
+        sm_new = w.update_sculpt_prep(x_actor, sid, {"color_mode": "multicolor", "max_colors": target_colors})
+        ml_job_update("Done", 100, "3D MMU3 surface colors painted")
         return {"sculpt": sm_new.model_dump(), "tree": w.tree()}
 
     if wait_s < 0:
-        try:
-            return _work()
-        except TexPainterError as exc:
-            raise HTTPException(422, str(exc)) from exc
+        return _work()
 
-    res = start_character_job("sculpting", "Painting 3D surface colors", sm.name, _work, wait_s=wait_s)
+    res = start_character_job("sculpting", "Auto-painting 3D colors", sm.name, _work, wait_s=wait_s)
     if res["status"] == "error":
         raise HTTPException(422, res["error"])
     if res["status"] == "done" and res["result"] is not None:

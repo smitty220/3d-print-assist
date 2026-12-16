@@ -18,6 +18,7 @@ interface Props {
   mlStatus?: MlStatus | null
   creationMode?: CreationMode
   directBuild?: boolean
+  characterMulticolor?: boolean
   context: string | null
   concept: Concept | null // the newest
   conceptOpen?: boolean
@@ -176,7 +177,7 @@ function StageRollbackBar({
   )
 }
 
-export function AiPanel({ status, activity, images, mlStatus, creationMode = 'engineer', directBuild = false, context, concept, conceptOpen, onAnswerConcept, onBuildConcept, layout, zIndex, onFocusPanel, onOpenConcept, onOpenPhoto, onUploadImage, onDeleteImage, onSetupMl, onRefreshModels, onSettings, onSend, onCancel, onReset, onRevert, onRestoreCheckpoint, restoringKey }: Props) {
+export function AiPanel({ status, activity, images, mlStatus, creationMode = 'engineer', directBuild = false, characterMulticolor = true, context, concept, conceptOpen, onAnswerConcept, onBuildConcept, layout, zIndex, onFocusPanel, onOpenConcept, onOpenPhoto, onUploadImage, onDeleteImage, onSetupMl, onRefreshModels, onSettings, onSend, onCancel, onReset, onRevert, onRestoreCheckpoint, restoringKey }: Props) {
   const mode = status?.mode ?? 'mcp'
   const pendingConcept = concept?.status === 'pending' && mode !== 'mcp' && Boolean(onAnswerConcept) ? concept : null
   const [text, setText] = useState('')
@@ -420,6 +421,14 @@ export function AiPanel({ status, activity, images, mlStatus, creationMode = 'en
           </button>
         </div>
         <span className="spacer" />
+        {creationMode === 'character' && (
+          <label className="row sm" style={{ gap: 4, cursor: 'pointer', fontSize: 11.5 }}
+            title="Automatically paint 3D MMU3/AMS filament colors from all 4 orthographic views of the 2D Design Document">
+            <input type="checkbox" checked={characterMulticolor}
+              onChange={(e) => onSettings?.({ character_multicolor: e.target.checked })} />
+            <span>Auto-paint</span>
+          </label>
+        )}
         <label className="row sm" style={{ gap: 4, cursor: 'pointer', fontSize: 11.5 }}
           title="Bypass the Design File approval gate and build the 3D model directly from prompts">
           <input type="checkbox" checked={directBuild}

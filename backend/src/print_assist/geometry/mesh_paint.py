@@ -952,11 +952,13 @@ def smart_fill_triangles(
     crease_deg: float = 26.0,
     max_tris: int = 0,
 ) -> tuple[np.ndarray, int]:
-    """1-click 3D Crease-Guided Smart-Fill flood-fill starting from `hit_point`.
+    """1-click 3D Valley & Crease-Guided Smart-Fill starting from `hit_point`.
 
-    Crosses shared mesh edges ONLY when their dihedral angle is shallower than `crease_deg`,
-    so clicking an eyeball fills only the eyeball, clicking a tooth fills only that tooth, and
-    clicking a tongue fills only the tongue — stopping dead at real 3D sculpted creases!
+    Stops cleanly at:
+      1. Steep dihedral creases (`>= crease_deg`),
+      2. Concave sculpted 3D grooves/valleys (`(n1 - n2) · (c2 - c1) > 0.048` and `angle >= 0.30 * crease_deg`),
+      3. Existing painted filament boundaries (when already multi-color), so clicking an eyeball, tooth,
+         fur puff, belt, or finger fills ONLY that exact sculpted feature without leaking across soft bevels.
     """
     out = np.asarray(face_filaments, dtype=np.int32).copy()
     n_faces = len(tris)
@@ -966,9 +968,24 @@ def smart_fill_triangles(
     if seed < 0:
         return out, 0
 
-    f1, f2, dots, _ = build_face_adjacency(points, tris)
-    cos_thresh = math.cos(math.radians(max(4.0, min(85.0, float(crease_deg)))))
-    smooth = dots >= cos_thresh
+    src_slot = int(out[seed])
+    f1, f2, dots, fn = build_face_adjacency(points, tris)
+    if len(f1) == 0:
+        slot = max(1, min(8, int(target_filament)))
+        out[seed] = slot
+        return out, 1
+
+    eff_crease = max(4.0, min(85.0, float(crease_deg)))
+    ang_deg = np.degrees(np.arccos(np.clip(dots, -1.0, 1.0)))
+    tri_c = points[tris].mean(axis=1)
+    e_vec = tri_c[f2] - tri_c[f1]
+    e_dir = e_vec / np.maximum(np.linalg.norm(e_vec, axis=1, keepdims=True), 1e-9)
+    concavity = np.einsum("ij,ij->i", fn[f1] - fn[f2], e_dir)
+    valley_deg = max(4.5, eff_crease * 0.30)
+    is_valley = (concavity > 0.048) & (ang_deg >= valley_deg)
+    same_color = (out[f1] == src_slot) & (out[f2] == src_slot)
+    smooth = (ang_deg <= eff_crease) & (~is_valley) & same_color
+
     adj: list[list[int]] = [[] for _ in range(n_faces)]
     for a, b in zip(f1[smooth].tolist(), f2[smooth].tolist()):
         adj[a].append(b)
@@ -999,35 +1016,50 @@ def brush_paint_triangles(
     hit_point: Iterable[float],
     target_filament: int,
     *,
+    hit_points: list[list[float]] | None = None,
     radius_mm: float = 4.0,
     crease_deg: float = 55.0,
 ) -> tuple[np.ndarray, int]:
-    """Geodesic/sphere-bounded 3D surface brush centered at `hit_point` that respects steep creases (`crease_deg`)."""
+    """Geodesic/sphere-bounded 3D surface brush supporting both single dabs and continuous 60 fps drag strokes."""
     out = np.asarray(face_filaments, dtype=np.int32).copy()
     n_faces = len(tris)
     if n_faces == 0:
         return out, 0
-    seed = find_nearest_triangle(points, tris, hit_point)
-    if seed < 0:
-        return out, 0
 
-    hp = np.asarray(list(hit_point), dtype=np.float64).reshape(1, 3)
+    pts_list = [list(p) for p in (hit_points or []) if len(p) == 3]
+    if not pts_list:
+        hp0 = list(hit_point)
+        if len(hp0) != 3:
+            return out, 0
+        pts_list = [hp0]
+
+    stroke_pts = np.asarray(pts_list, dtype=np.float64).reshape(-1, 3)
     centroids = points[tris].mean(axis=1)
-    r2 = max(0.5, float(radius_mm)) ** 2
-    in_sphere = np.sum((centroids - hp) ** 2, axis=1) <= r2
-    in_sphere[seed] = True
+    tree = cKDTree(stroke_pts)
+    dists, _ = tree.query(centroids, k=1)
+    r = max(0.5, float(radius_mm))
+    in_tube = dists <= r
+
+    # Nearest seed triangle for each sampled stroke point
+    c_tree = cKDTree(centroids)
+    _, seeds = c_tree.query(stroke_pts, k=1)
+    seed_arr = np.unique(np.asarray(seeds, dtype=np.int32))
+    in_tube[seed_arr] = True
 
     f1, f2, dots, _ = build_face_adjacency(points, tris)
     cos_thresh = math.cos(math.radians(max(10.0, min(179.0, float(crease_deg)))))
-    ok_edge = (dots >= cos_thresh) & in_sphere[f1] & in_sphere[f2]
+    ok_edge = (dots >= cos_thresh) & in_tube[f1] & in_tube[f2]
     adj: list[list[int]] = [[] for _ in range(n_faces)]
     for a, b in zip(f1[ok_edge].tolist(), f2[ok_edge].tolist()):
         adj[a].append(b)
         adj[b].append(a)
 
     visited = np.zeros(n_faces, dtype=bool)
-    visited[seed] = True
-    q = deque([seed])
+    q: deque[int] = deque()
+    for s in seed_arr.tolist():
+        if 0 <= s < n_faces and not visited[s]:
+            visited[s] = True
+            q.append(s)
     filled = []
     while q:
         cur = q.popleft()
@@ -1038,8 +1070,9 @@ def brush_paint_triangles(
                 q.append(nb)
 
     slot = max(1, min(8, int(target_filament)))
+    changed = int(np.sum(out[filled] != slot)) if filled else 0
     out[filled] = slot
-    return out, len(filled)
+    return out, max(changed, len(filled))
 
 
 def bucket_fill_triangles(
@@ -1083,3 +1116,618 @@ def bucket_fill_triangles(
 
     out[filled] = slot
     return out, len(filled)
+
+
+# ---------------------------------------------------------------------------
+# 4-View Albedo-Normalized, Valley-Snapped 3D Auto-Painter (MMU3 / AMS)
+# ---------------------------------------------------------------------------
+
+
+def _rasterize_ortho_faces(
+    u: np.ndarray,
+    v: np.ndarray,
+    depth: np.ndarray,
+    tris: np.ndarray,
+    width: int,
+    height: int,
+) -> np.ndarray:
+    """Fast vectorized orthographic Z-buffer returning `face_id [height, width] int32` (-1 = background)."""
+    fbuf = np.full((height, width), -1, dtype=np.int32)
+    zbuf = np.full((height, width), np.inf, dtype=np.float32)
+    sx, sy, sz = u[tris].astype(np.float32), v[tris].astype(np.float32), depth[tris].astype(np.float32)
+    ax, ay = sx[:, 0], sy[:, 0]
+    bx, by = sx[:, 1], sy[:, 1]
+    cx, cy = sx[:, 2], sy[:, 2]
+    den = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+    xmin = np.clip(np.floor(sx.min(axis=1)).astype(np.int32), 0, width - 1)
+    xmax = np.clip(np.ceil(sx.max(axis=1)).astype(np.int32), 0, width - 1)
+    ymin = np.clip(np.floor(sy.min(axis=1)).astype(np.int32), 0, height - 1)
+    ymax = np.clip(np.ceil(sy.max(axis=1)).astype(np.int32), 0, height - 1)
+    valid = (np.abs(den) > 1e-6) & (xmax >= xmin) & (ymax >= ymin)
+
+    W_box = 10
+    small = valid & ((xmax - xmin) < W_box) & ((ymax - ymin) < W_box)
+    s_idx = np.nonzero(small)[0]
+    if len(s_idx) > 0:
+        off = np.array([(dx, dy) for dy in range(W_box) for dx in range(W_box)], dtype=np.int32)
+        for c0 in range(0, len(s_idx), 25000):
+            k = s_idx[c0:c0 + 25000]
+            px = xmin[k][:, None] + off[None, :, 0]
+            py = ymin[k][:, None] + off[None, :, 1]
+            pcx, pcy = px.astype(np.float32) + 0.5, py.astype(np.float32) + 0.5
+            d_k = den[k][:, None]
+            w0 = ((by[k][:, None] - cy[k][:, None]) * (pcx - cx[k][:, None]) + (cx[k][:, None] - bx[k][:, None]) * (pcy - cy[k][:, None])) / d_k
+            w1 = ((cy[k][:, None] - ay[k][:, None]) * (pcx - cx[k][:, None]) + (ax[k][:, None] - cx[k][:, None]) * (pcy - cy[k][:, None])) / d_k
+            w2 = 1.0 - w0 - w1
+            inside = (w0 >= -1e-4) & (w1 >= -1e-4) & (w2 >= -1e-4) & (px < width) & (py < height)
+            ti, ci = np.nonzero(inside)
+            if len(ti) == 0:
+                continue
+            fx, fy, tri = px[ti, ci], py[ti, ci], k[ti]
+            fz = w0[ti, ci] * sz[tri, 0] + w1[ti, ci] * sz[tri, 1] + w2[ti, ci] * sz[tri, 2]
+            flat = fy.astype(np.int64) * width + fx.astype(np.int64)
+            order = np.lexsort((fz, flat))
+            first = np.ones(len(order), dtype=bool)
+            first[1:] = flat[order][1:] != flat[order][:-1]
+            o = order[first]
+            fx, fy, fz, tri = fx[o], fy[o], fz[o], tri[o]
+            near = fz < zbuf[fy, fx]
+            if np.any(near):
+                fx, fy, fz, tri = fx[near], fy[near], fz[near], tri[near]
+                zbuf[fy, fx] = fz
+                fbuf[fy, fx] = tri
+
+    for ti in np.nonzero(valid & ~small)[0]:
+        x0, x1, y0, y1 = int(xmin[ti]), int(xmax[ti]), int(ymin[ti]), int(ymax[ti])
+        gx, gy = np.meshgrid(
+            np.arange(x0, x1 + 1, dtype=np.float32) + 0.5,
+            np.arange(y0, y1 + 1, dtype=np.float32) + 0.5,
+        )
+        d_t = float(den[ti])
+        w0 = ((by[ti] - cy[ti]) * (gx - cx[ti]) + (cx[ti] - bx[ti]) * (gy - cy[ti])) / d_t
+        w1 = ((cy[ti] - ay[ti]) * (gx - cx[ti]) + (ax[ti] - cx[ti]) * (gy - cy[ti])) / d_t
+        w2 = 1.0 - w0 - w1
+        ins = (w0 >= -1e-4) & (w1 >= -1e-4) & (w2 >= -1e-4)
+        if not np.any(ins):
+            continue
+        ly, lx = np.nonzero(ins)
+        fz = w0[ly, lx] * sz[ti, 0] + w1[ly, lx] * sz[ti, 1] + w2[ly, lx] * sz[ti, 2]
+        py, px = y0 + ly, x0 + lx
+        near = fz < zbuf[py, px]
+        if np.any(near):
+            py, px, fz = py[near], px[near], fz[near]
+            zbuf[py, px] = fz
+            fbuf[py, px] = ti
+    return fbuf
+
+
+def _extract_autopaint_view_fg(img_path) -> tuple[np.ndarray, np.ndarray]:
+    """Extract shadow-free foreground mask + rim-inpainted RGB from an orthographic concept view in ~1s pure NumPy.
+
+    Models each row's studio backdrop gradient from outer left/right margins and excludes soft cool/neutral
+    cast floor shadows (`grad < 19`, `lum > 108`) while preserving crisp white fur, cream trim, and sharp object rims.
+    """
+    from PIL import Image
+    from scipy import ndimage
+    from ..ml.painter import _fill_enclosed_alpha_holes
+
+    with Image.open(img_path) as im_raw:
+        rgba = np.asarray(im_raw.convert("RGBA"), dtype=np.float32)
+    rgb = rgba[..., :3]
+    alpha = rgba[..., 3]
+    H, W, _ = rgb.shape
+
+    if float((alpha < 200).mean()) > 0.08:
+        fg = _fill_enclosed_alpha_holes(alpha) > 128.0
+    else:
+        border = np.concatenate([rgb[0, :], rgb[-1, :], rgb[:, 0], rgb[:, -1]], axis=0)
+        bg_flat = np.median(border, axis=0)
+        border_std = float(np.std(border, axis=0).max())
+        if border_std < 2.5:
+            dist = np.linalg.norm(rgb - bg_flat, axis=-1)
+            fg = _fill_enclosed_alpha_holes((dist > 8.0).astype(np.float32) * 255.0) > 128.0
+        else:
+            m = max(3, min(14, W // 32))
+            left_m = np.median(rgb[:, :m, :], axis=1)
+            right_m = np.median(rgb[:, -m:, :], axis=1)
+            t_x = np.linspace(0.0, 1.0, W, dtype=np.float32)[None, :, None]
+            bg_2d = left_m[:, None, :] * (1.0 - t_x) + right_m[:, None, :] * t_x
+
+            dist = np.linalg.norm(rgb - bg_2d, axis=-1)
+            bg_chroma = (bg_2d[..., 0] + bg_2d[..., 1]) * 0.5 - bg_2d[..., 2]
+            px_chroma = (rgb[..., 0] + rgb[..., 1]) * 0.5 - rgb[..., 2]
+            warm_shift = np.abs(px_chroma - bg_chroma)
+
+            sat = rgb.max(axis=-1) - rgb.min(axis=-1)
+            lum = rgb.mean(axis=-1)
+            bg_lum = bg_2d.mean(axis=-1)
+            Y_norm = (np.arange(H, dtype=np.float32) / max(1.0, H - 1))[:, None]
+
+            gy, gx = np.gradient(ndimage.gaussian_filter(lum, sigma=0.8))
+            grad = np.hypot(gx, gy)
+
+            cool_or_neutral = (rgb[..., 2] >= rgb[..., 0] - 6.0) & (rgb[..., 1] <= rgb[..., 2] + 8.0) & (sat < 58.0)
+            cool_blue_shadow = (rgb[..., 2] >= rgb[..., 0] + 5.0) & (rgb[..., 2] >= rgb[..., 1] + 2.0) & (sat < 62.0)
+            is_floor_shadow = (
+                ((Y_norm > 0.70) & cool_or_neutral & (lum > 78.0) & (lum <= bg_lum + 10.0) & (grad < 28.0))
+                | ((Y_norm > 0.82) & cool_blue_shadow & (lum > 48.0) & (lum <= bg_lum + 10.0))
+            )
+            is_wall_halo = (sat < 14.0) & (warm_shift < 7.5) & (np.abs(lum - bg_lum) < 28.0) & (dist < 38.0) & (grad < 16.0)
+            is_bg_cand = (dist < 14.0) | is_wall_halo | is_floor_shadow
+
+            lbl, n_lbl = ndimage.label(is_bg_cand)
+            b_lbls = set(np.unique(np.concatenate([lbl[0, :], lbl[-1, :], lbl[:, 0], lbl[:, -1]])).tolist()) - {0}
+            # Also exclude any enclosed cool-tinted studio floor pocket between legs/boots near bottom (`y_max >= 0.88*H`)
+            min_gap_area = max(120, int(0.0025 * H * W))
+            for li in range(1, n_lbl + 1):
+                if li in b_lbls:
+                    continue
+                ys_l, xs_l = np.nonzero(lbl == li)
+                if len(ys_l) >= min_gap_area and int(ys_l.max()) >= int(0.88 * H):
+                    m_rgb = rgb[ys_l, xs_l].mean(axis=0)
+                    if float(m_rgb[2]) >= float(m_rgb[0]) + 3.0 and float(m_rgb.mean()) < 246.0:
+                        b_lbls.add(li)
+            ext_bg = np.isin(lbl, list(b_lbls))
+            raw_fg = ~ext_bg
+            healed_fg = _fill_enclosed_alpha_holes(raw_fg.astype(np.float32) * 255.0) > 128.0
+            # Keep healed holes ONLY above the stance/leg gap zone (`y < 0.74 * H`, e.g. white eyes/teeth/buttons)
+            leg_zone = (Y_norm >= 0.74) & (~raw_fg)
+            fg = healed_fg & (~leg_zone)
+
+    fl, nf = ndimage.label(fg)
+    if nf > 1:
+        sizes = ndimage.sum(fg, fl, range(1, nf + 1))
+        fg = fl == (int(np.argmax(sizes)) + 1)
+
+    fg_core = ndimage.binary_erosion(fg, iterations=3)
+    if int(fg_core.sum()) < 48:
+        fg_core = fg
+    if not np.any(fg_core):
+        fg_core = np.ones((H, W), dtype=bool)
+        fg = fg_core
+    _, idx = ndimage.distance_transform_edt(~fg_core, return_indices=True)
+    return fg, rgb[idx[0], idx[1]].astype(np.float32)
+
+
+def _discover_multiview_filament_palette(
+    views_data: dict[str, tuple[np.ndarray, np.ndarray]],
+    max_colors: int = 5,
+) -> tuple[np.ndarray, list[str]]:
+    """Discover up to `max_colors` perceptually distinct (`DeltaE >= 24`) PLA filament colors."""
+    from scipy import ndimage
+
+    pools = []
+    for k, (fg, rgb) in views_data.items():
+        core = ndimage.binary_erosion(fg, iterations=3)
+        if int(core.sum()) < 80:
+            core = fg
+        px = rgb[core]
+        if len(px) > 0:
+            pools.extend([px, px] if k == "front" else [px])
+    if not pools:
+        return np.array([[130.0, 145.0, 165.0]], dtype=np.float32), ["primary"]
+
+    all_px = np.concatenate(pools, axis=0)
+    if len(all_px) > 120000:
+        rng = np.random.default_rng(42)
+        all_px = all_px[rng.choice(len(all_px), size=120000, replace=False)]
+
+    lab = rgb_to_lab(all_px)
+    L, a, b = lab[:, 0], lab[:, 1], lab[:, 2]
+    C = np.hypot(a, b)
+    n_tot = max(1, len(all_px))
+
+    has_white, white_rgb = False, None
+    white_m = (L > 74.0) & (C < 24.0)
+    if float(white_m.sum()) / float(n_tot) >= 0.0010:
+        w_px, w_L, w_C = all_px[white_m], L[white_m], C[white_m]
+        score_w = w_L - 1.1 * w_C
+        lo, hi = np.percentile(score_w, [70, 96])
+        sel = (score_w >= lo) & (score_w <= hi)
+        white_rgb = np.median(w_px[sel] if np.any(sel) else w_px, axis=0).astype(np.float32)
+        has_white = True
+
+    has_black, black_rgb = False, None
+    dark_m = (L < 30.0) & (C < 18.0)
+    if float(dark_m.sum()) / float(n_tot) >= 0.0012:
+        d_px, d_L = all_px[dark_m], L[dark_m]
+        lo, hi = np.percentile(d_L, [10, 45])
+        sel = (d_L >= lo) & (d_L <= hi)
+        black_rgb = np.clip(np.median(d_px[sel] if np.any(sel) else d_px, axis=0), 18.0, 34.0).astype(np.float32)
+        has_black = True
+
+    chrom_cands: list[tuple[float, np.ndarray, str]] = []
+    chrom_m = (C >= 28.0) & (L >= 20.0)
+    if int(chrom_m.sum()) < max(40, int(0.002 * n_tot)):
+        # Muted pastel characters (e.g. slate-blue + cream shark/penguin) -> lower chroma floor to 14
+        chrom_m = (C >= 14.0) & (L >= 20.0)
+    if int(chrom_m.sum()) >= max(40, int(0.002 * n_tot)):
+        c_px, c_L, c_a, c_b, c_C = all_px[chrom_m], L[chrom_m], a[chrom_m], b[chrom_m], C[chrom_m]
+        hue_deg = (np.degrees(np.arctan2(c_b, c_a)) + 360.0) % 360.0
+        bins = np.floor(hue_deg / 10.0).astype(np.int32) % 36
+        hist = np.bincount(bins, weights=(c_C ** 0.75).astype(np.float64), minlength=36).astype(np.float64)
+        sm = 0.2 * np.roll(hist, 1) + 0.6 * hist + 0.2 * np.roll(hist, -1)
+
+        picked_degs: list[float] = []
+        for bi in np.argsort(sm)[::-1]:
+            peak_deg = float(bi * 10.0 + 5.0)
+            if any(min(abs(peak_deg - pd), 360.0 - abs(peak_deg - pd)) < 28.0 for pd in picked_degs):
+                continue
+            ang_diff = np.minimum(np.abs(hue_deg - peak_deg), 360.0 - np.abs(hue_deg - peak_deg))
+            in_sector = ang_diff <= 16.0
+            frac = float(in_sector.sum()) / float(n_tot)
+            if frac < 0.0015:
+                continue
+            sec_px, sec_L, sec_C = c_px[in_sector], c_L[in_sector], c_C[in_sector]
+            vivid_score = 0.50 * sec_L + 0.80 * sec_C
+            lo, hi = np.percentile(vivid_score, [58, 92])
+            core_sel = (vivid_score >= lo) & (vivid_score <= hi)
+            rep_rgb = np.median(sec_px[core_sel] if np.any(core_sel) else sec_px, axis=0).astype(np.float32)
+            picked_degs.append(peak_deg)
+            chrom_cands.append((frac * float(np.median(sec_C)), rep_rgb, f"hue_{int(round(peak_deg))}"))
+
+    chrom_cands.sort(key=lambda x: x[0], reverse=True)
+    ordered_pool: list[tuple[np.ndarray, str]] = []
+    if chrom_cands:
+        ordered_pool.append((chrom_cands[0][1], chrom_cands[0][2]))
+    if len(chrom_cands) >= 2:
+        ordered_pool.append((chrom_cands[1][1], chrom_cands[1][2]))
+    if has_white and white_rgb is not None:
+        ordered_pool.append((white_rgb, "white"))
+    if has_black and black_rgb is not None:
+        ordered_pool.append((black_rgb, "black"))
+    for _, crgb, crole in chrom_cands[2:]:
+        ordered_pool.append((crgb, crole))
+
+    chosen_rgb: list[np.ndarray] = []
+    chosen_roles: list[str] = []
+    chosen_lab: list[np.ndarray] = []
+    for cand_rgb, cand_role in ordered_pool:
+        if len(chosen_rgb) >= max_colors:
+            break
+        clab = rgb_to_lab(cand_rgb[None, :])[0]
+        if any(float(np.linalg.norm(clab - ex_lab)) < 24.0 for ex_lab in chosen_lab):
+            continue
+        chosen_rgb.append(cand_rgb)
+        chosen_roles.append(cand_role)
+        chosen_lab.append(clab)
+
+    if not chosen_rgb:
+        return np.median(all_px, axis=0).astype(np.float32)[None, :], ["primary"]
+    return np.stack(chosen_rgb, axis=0).astype(np.float32), chosen_roles
+
+
+def _compute_autopaint_pixel_costs(
+    rgb_img: np.ndarray,
+    fg_2d: np.ndarray,
+    pal_rgb: np.ndarray,
+    roles: list[str],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute shading-invariant per-pixel assignment cost `[H, W, K]` + interior edge confidence `[H, W]`."""
+    from scipy import ndimage
+
+    H, W, _ = rgb_img.shape
+    K = len(pal_rgb)
+    lab_hw = rgb_to_lab(rgb_img)
+    L_hw, a_hw, b_hw = lab_hw[..., 0], lab_hw[..., 1], lab_hw[..., 2]
+    C_hw = np.hypot(a_hw, b_hw)
+
+    pure_white_2d = fg_2d & (L_hw > 83.0) & (C_hw < 17.5)
+    rich_gold_2d = fg_2d & (C_hw > 37.5) & (b_hw > 25.0) & (np.abs(a_hw) < 22.0)
+    near_white = ndimage.distance_transform_edt(~pure_white_2d) <= 18.0 if np.any(pure_white_2d) else np.zeros((H, W), dtype=bool)
+    near_gold = ndimage.distance_transform_edt(~rich_gold_2d) <= 8.0 if np.any(rich_gold_2d) else np.zeros((H, W), dtype=bool)
+    warm_fur_shadow = (near_white & (~near_gold) & (L_hw > 48.0) & (C_hw < 36.0)).reshape(-1)
+
+    L, a, b, C = L_hw.reshape(-1), a_hw.reshape(-1), b_hw.reshape(-1), C_hw.reshape(-1)
+    pal_lab = rgb_to_lab(pal_rgb)
+    costs = np.zeros((len(L), K), dtype=np.float32)
+
+    for k in range(K):
+        Lk, ak, bk = float(pal_lab[k, 0]), float(pal_lab[k, 1]), float(pal_lab[k, 2])
+        Ck = math.hypot(ak, bk)
+        role = roles[k]
+
+        if role == "black":
+            c_cost = L * 1.18 + np.maximum(0.0, C - 10.0) * 2.8
+            c_cost = np.where((L > 42.0) | (C > 22.0), c_cost + 90.0, c_cost)
+            costs[:, k] = c_cost.astype(np.float32)
+        elif role == "white":
+            c_cost = np.abs(94.0 - L) * 0.42 + np.maximum(0.0, C - 10.0) * 1.55
+            c_cost = np.where((L < 43.0) | (C > 35.5), c_cost + 80.0, c_cost)
+            c_cost = np.where(warm_fur_shadow, c_cost * 0.45, c_cost)
+            costs[:, k] = c_cost.astype(np.float32)
+        else:
+            ux_k, uy_k = ak / max(Ck, 1e-4), bk / max(Ck, 1e-4)
+            ux, uy = a / np.maximum(C, 8.0), b / np.maximum(C, 8.0)
+            hue_cos = ux * ux_k + uy * uy_k
+            hue_pen = (1.0 - hue_cos) * 44.0
+            scale_c = np.clip(C / max(Ck, 14.0), 0.40, 1.15)
+            ab_dist = np.hypot(a - ak * scale_c, b - bk * scale_c) * 0.62
+            l_dist = np.abs(L - Lk) * 0.24
+            is_gold_slot = (bk > 20.0) and (abs(ak) < 20.0) and (Ck >= 28.0)
+            min_c_req = 33.5 if is_gold_slot else min(16.5, Ck * 0.55)
+            low_c_pen = np.maximum(0.0, min_c_req - C) * 3.6
+            c_cost = hue_pen + ab_dist + l_dist + low_c_pen
+            if is_gold_slot:
+                c_cost = np.where(warm_fur_shadow, c_cost + 55.0, c_cost)
+            costs[:, k] = c_cost.astype(np.float32)
+
+    costs_hw = costs.reshape(H, W, K)
+    lbl_2d = np.argmin(costs_hw, axis=-1)
+    edge_2d = np.zeros((H, W), dtype=bool)
+    edge_2d[:, 1:] |= lbl_2d[:, 1:] != lbl_2d[:, :-1]
+    edge_2d[:, :-1] |= lbl_2d[:, 1:] != lbl_2d[:, :-1]
+    edge_2d[1:, :] |= lbl_2d[1:, :] != lbl_2d[:-1, :]
+    edge_2d[:-1, :] |= lbl_2d[1:, :] != lbl_2d[:-1, :]
+    edge_2d |= ~fg_2d
+    dist_edge = ndimage.distance_transform_edt(~edge_2d).astype(np.float32)
+    pix_conf = np.clip(0.08 + 0.92 * (dist_edge / 3.2), 0.08, 1.0)
+    pix_conf[~fg_2d] = 0.04
+    return costs_hw, pix_conf
+
+
+def _align_and_project_ortho_view(
+    points: np.ndarray,
+    tris: np.ndarray,
+    face_normals: np.ndarray,
+    base_yaw_deg: float,
+    fg_2d: np.ndarray,
+    cost_2d: np.ndarray,
+    pix_conf: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Align orthographic view to maximize 2D silhouette IoU and Z-buffer project slot costs onto 3D faces."""
+    from PIL import Image
+    from scipy import ndimage
+
+    H, W, K = cost_2d.shape
+    ys_fg, xs_fg = np.nonzero(fg_2d)
+    if len(xs_fg) < 8 or len(ys_fg) < 8:
+        return np.zeros((len(tris), K), dtype=np.float32), np.zeros(len(tris), dtype=np.float32), 0.0
+    u0_2d, u1_2d = float(xs_fg.min()), float(xs_fg.max())
+    v0_2d, v1_2d = float(ys_fg.min()), float(ys_fg.max())
+    w_2d, h_2d = max(1.0, u1_2d - u0_2d), max(1.0, v1_2d - v0_2d)
+
+    S = 160
+    fg_s = np.asarray(Image.fromarray((fg_2d * 255).astype(np.uint8)).resize((S, S), Image.Resampling.NEAREST)) > 127
+    ys_s, xs_s = np.nonzero(fg_s)
+    su0, su1 = float(xs_s.min()), float(xs_s.max())
+    sv0, sv1 = float(ys_s.min()), float(ys_s.max())
+    tri_c = points[tris].mean(axis=1)
+
+    def _cam_axes(yaw_d: float, pitch_d: float):
+        yr, pr = math.radians(yaw_d), math.radians(pitch_d)
+        fwd = np.array([math.sin(yr) * math.cos(pr), math.cos(yr) * math.cos(pr), math.sin(pr)], dtype=np.float64)
+        fwd /= np.linalg.norm(fwd)
+        right = np.cross(fwd, np.array([0.0, 0.0, 1.0], dtype=np.float64))
+        right /= np.linalg.norm(right)
+        up = np.cross(right, fwd)
+        up /= np.linalg.norm(up)
+        return right, up, fwd
+
+    best_iou = -1.0
+    best_pose = (base_yaw_deg, 0.0, 1.0, 0.0)
+    for dyaw in (-8.0, -4.0, 0.0, 4.0, 8.0):
+        for dpitch in (-4.0, 0.0, 4.0):
+            right, up, _ = _cam_axes(base_yaw_deg + dyaw, dpitch)
+            cu, cv = tri_c @ right, -(tri_c @ up)
+            cu0, cu1, cv0, cv1 = float(cu.min()), float(cu.max()), float(cv.min()), float(cv.max())
+            su = (su1 - su0) / max(1e-6, cu1 - cu0)
+            sv = (sv1 - sv0) / max(1e-6, cv1 - cv0)
+            for sx_mul in (0.97, 1.0, 1.03):
+                for dx_px in (-2.0, 0.0, 2.0):
+                    px = np.rint(su0 + (cu - cu0) * su * sx_mul + dx_px).astype(np.int32)
+                    py = np.rint(sv0 + (cv - cv0) * sv).astype(np.int32)
+                    ok = (px >= 0) & (px < S) & (py >= 0) & (py < S)
+                    sil = np.zeros((S, S), dtype=bool)
+                    sil[py[ok], px[ok]] = True
+                    sil = ndimage.binary_dilation(sil, iterations=1)
+                    iou = int((sil & fg_s).sum()) / float(max(1, int((sil | fg_s).sum())))
+                    if iou > best_iou:
+                        best_iou = iou
+                        best_pose = (base_yaw_deg + dyaw, dpitch, sx_mul, dx_px / S)
+
+    yaw_b, pitch_b, sx_m, dx_f = best_pose
+    right, up, fwd = _cam_axes(yaw_b, pitch_b)
+    pu_raw, pv_raw, pd_raw = points @ right, -(points @ up), points @ fwd
+    pu0, pu1, pv0, pv1 = float(pu_raw.min()), float(pu_raw.max()), float(pv_raw.min()), float(pv_raw.max())
+    scale_u = (w_2d / max(1e-6, pu1 - pu0)) * sx_m
+    scale_v = h_2d / max(1e-6, pv1 - pv0)
+    u_px = (0.5 * (u0_2d + u1_2d) + dx_f * W) + (pu_raw - 0.5 * (pu0 + pu1)) * scale_u
+    v_px = v0_2d + (pv_raw - pv0) * scale_v
+
+    fbuf = _rasterize_ortho_faces(u_px, v_px, pd_raw, tris, W, H)
+    hit_mask = fbuf >= 0
+    hit_f = fbuf[hit_mask]
+    hit_costs = cost_2d[hit_mask]
+    hit_conf = pix_conf[hit_mask].astype(np.float64)
+
+    n_faces = len(tris)
+    face_costs = np.zeros((n_faces, K), dtype=np.float64)
+    w_sum = np.bincount(hit_f, weights=hit_conf, minlength=n_faces).astype(np.float64)
+    pix_counts = np.bincount(hit_f, minlength=n_faces).astype(np.float64)
+    for k in range(K):
+        face_costs[:, k] = np.bincount(hit_f, weights=hit_costs[:, k] * hit_conf, minlength=n_faces)
+
+    vis = w_sum > 1e-6
+    face_costs[vis] /= w_sum[vis, None]
+    avg_conf = np.where(pix_counts > 0, w_sum / np.maximum(pix_counts, 1.0), 0.0)
+
+    facing = np.maximum(0.0, -(face_normals @ fwd))
+    nz = face_normals[:, 2]
+    underside_atten = np.clip(1.0 + 1.35 * np.minimum(0.0, nz + 0.18), 0.12, 1.0)
+    eff_facing = np.maximum(0.0, facing - 0.28)
+    weights = np.where(
+        vis & (facing >= 0.37),
+        (eff_facing ** 2.3) * avg_conf * underside_atten * np.minimum(1.0, np.sqrt(pix_counts / 3.0)),
+        0.0,
+    )
+    return face_costs.astype(np.float32), weights.astype(np.float32), best_iou
+
+
+def auto_paint_sculpt_multiview(
+    points: np.ndarray,
+    tris: np.ndarray,
+    concept_image_path,
+    *,
+    extra_view_paths: dict | None = None,
+    max_colors: int = 5,
+    protected_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, dict[int, str], list[str]]:
+    """4-View Albedo-Normalized, Valley-Snapped 3D Auto-Painter for MMU3 / AMS sculpts.
+
+    Projects Front (`concept_image_path`) + optional Back, Left Side, and Right Side 2D concept renders
+    directly onto the 3D mesh with silhouette IoU registration, bounce-shadow de-lighting, grazing-angle
+    protection, harmonic crevice/underside fill, and concave-valley-snapped Potts graph smoothing.
+    """
+    from pathlib import Path
+
+    n_faces = len(tris)
+    k_max = max(1, min(8, int(max_colors)))
+    if n_faces == 0:
+        return np.ones(0, dtype=np.int32), {1: "#527292"}, []
+
+    front_p = Path(concept_image_path)
+    view_paths: dict[str, Path] = {"front": front_p}
+    for k in ("back", "left", "right"):
+        p = (extra_view_paths or {}).get(k)
+        if p is not None and Path(p).is_file():
+            view_paths[k] = Path(p)
+
+    views_data = {k: _extract_autopaint_view_fg(vp) for k, vp in view_paths.items()}
+    pal_rgb, roles = _discover_multiview_filament_palette(views_data, max_colors=k_max)
+    K = len(pal_rgb)
+    if K <= 1:
+        hx = rgb_to_hex(pal_rgb[0])
+        return np.ones(n_faces, dtype=np.int32), {1: hx}, [f"single-color ({hx})"]
+
+    prot = np.zeros(n_faces, dtype=bool) if protected_mask is None else np.asarray(protected_mask, dtype=bool)
+    f1, f2, dots, fn = build_face_adjacency(points, tris)
+
+    # Detect elongated X-axis creatures (e.g. horizontal flexi shark/scorpion where head faces -X)
+    span = points.max(axis=0) - points.min(axis=0)
+    x_elongated = (float(span[0]) > float(span[1]) * 1.15) and (float(span[0]) > float(span[2]) * 1.35)
+    if x_elongated:
+        yaw_map = {"front": 90.0, "left": 0.0, "back": 270.0, "right": 180.0}
+    else:
+        yaw_map = {"front": 0.0, "left": 90.0, "back": 180.0, "right": 270.0}
+    boost_map = {"front": 1.60, "back": 1.15, "left": 1.0, "right": 1.0}
+
+    tot_cost = np.zeros((n_faces, K), dtype=np.float64)
+    tot_w = np.zeros(n_faces, dtype=np.float64)
+    ious: list[str] = []
+
+    for vk, (fg_v, rgb_v) in views_data.items():
+        c2d, conf2d = _compute_autopaint_pixel_costs(rgb_v, fg_v, pal_rgb, roles)
+        fc, fw, iou = _align_and_project_ortho_view(points, tris, fn, yaw_map[vk], fg_v, c2d, conf2d)
+        w_v = fw.astype(np.float64) * boost_map.get(vk, 1.0)
+        tot_cost += fc.astype(np.float64) * w_v[:, None]
+        tot_w += w_v
+        ious.append(f"{vk}={iou:.2f}")
+
+    tri_c = points[tris].mean(axis=1)
+    if len(f1) > 0:
+        e_vec = tri_c[f2] - tri_c[f1]
+        e_dir = e_vec / np.maximum(np.linalg.norm(e_vec, axis=1, keepdims=True), 1e-9)
+        concavity = np.einsum("ij,ij->i", fn[f1] - fn[f2], e_dir)
+        ang_deg = np.degrees(np.arccos(np.clip(dots, -1.0, 1.0)))
+        is_valley = (concavity > 0.045) & (ang_deg >= 6.5)
+        is_sharp = ang_deg >= 23.0
+        edge_aff = np.where(is_valley | is_sharp, 0.003, np.exp(-((ang_deg / 15.5) ** 2))).astype(np.float32)
+        valid_e = (~prot[f1]) & (~prot[f2])
+        ef1, ef2, eaff = f1[valid_e], f2[valid_e], edge_aff[valid_e]
+    else:
+        ef1 = ef2 = np.zeros(0, dtype=np.int32)
+        eaff = np.zeros(0, dtype=np.float32)
+
+    obs_w = tot_w.astype(np.float32)
+    obs_w[prot] = 0.0
+    obs_cost = np.zeros((n_faces, K), dtype=np.float32)
+    has_obs = obs_w > 1e-6
+    obs_cost[has_obs] = (tot_cost[has_obs] / tot_w[has_obs, None]).astype(np.float32)
+
+    cur_c = obs_cost.copy()
+    cur_conf = np.minimum(1.0, obs_w / 0.32).astype(np.float32)
+    if len(ef1) > 0:
+        diff_lambda = 2.0
+        for _ in range(65):
+            acc_c = obs_cost * (obs_w[:, None] * 2.6)
+            acc_w = obs_w * 2.6
+            w12 = eaff * (0.15 + 0.85 * cur_conf[ef2]) * diff_lambda
+            w21 = eaff * (0.15 + 0.85 * cur_conf[ef1]) * diff_lambda
+            np.add.at(acc_c, ef1, cur_c[ef2] * w12[:, None])
+            np.add.at(acc_c, ef2, cur_c[ef1] * w21[:, None])
+            np.add.at(acc_w, ef1, w12)
+            np.add.at(acc_w, ef2, w21)
+            ok = (~prot) & (acc_w > 1e-6)
+            cur_c[ok] = acc_c[ok] / acc_w[ok, None]
+            cur_conf = np.clip(cur_conf + 0.25 * (acc_w > 1e-4).astype(np.float32), 0.0, 1.0)
+
+    labels = np.argmin(cur_c, axis=1).astype(np.int32)
+    labels[prot] = 0
+    if len(ef1) > 0:
+        smooth_lambda = 20.0
+        for _ in range(11):
+            votes = np.zeros((n_faces, K), dtype=np.float32)
+            np.add.at(votes, (ef1, labels[ef2]), eaff)
+            np.add.at(votes, (ef2, labels[ef1]), eaff)
+            v_sum = np.maximum(votes.sum(axis=1, keepdims=True), 1e-6)
+            energy = cur_c - smooth_lambda * (votes / v_sum)
+            nxt = np.argmin(energy, axis=1).astype(np.int32)
+            nxt[prot] = 0
+            if np.array_equal(nxt, labels):
+                break
+            labels = nxt
+
+        # Despeckle tiny disconnected islands while preserving crisp eye pupils & sclera on upper head
+        z_min, z_max = float(points[:, 2].min()), float(points[:, 2].max())
+        z_face_lo = z_min + 0.52 * (z_max - z_min)
+        black_idx = next((i for i, r in enumerate(roles) if r == "black"), -1)
+        white_idx = next((i for i, r in enumerate(roles) if r == "white"), -1)
+
+        adj_lists: list[list[int]] = [[] for _ in range(n_faces)]
+        for a_i, b_i in zip(ef1.tolist(), ef2.tolist()):
+            adj_lists[a_i].append(b_i)
+            adj_lists[b_i].append(a_i)
+        visited = prot.copy()
+        for s in range(n_faces):
+            if visited[s]:
+                continue
+            ls = int(labels[s])
+            comp = [s]
+            visited[s] = True
+            q = deque([s])
+            b_cnt: dict[int, int] = {}
+            while q:
+                c = q.popleft()
+                for nb in adj_lists[c]:
+                    if int(labels[nb]) == ls:
+                        if not visited[nb]:
+                            visited[nb] = True
+                            comp.append(nb)
+                            q.append(nb)
+                    else:
+                        nl = int(labels[nb])
+                        b_cnt[nl] = b_cnt.get(nl, 0) + 1
+            is_eye_detail = (ls in (black_idx, white_idx)) and (float(tri_c[comp, 2].mean()) >= z_face_lo)
+            base_min = max(3, min(30, int(round(n_faces * 0.00042))))
+            eye_min = max(2, min(7, int(round(n_faces * 0.00010))))
+            min_tris = eye_min if is_eye_detail else base_min
+            if len(comp) < min_tris and b_cnt:
+                best_nb = max(b_cnt.items(), key=lambda kv: kv[1])[0]
+                for fi in comp:
+                    labels[fi] = best_nb
+
+    # Sort surviving slots by outer surface area so Slot 1 is always primary body (protects flexi internal hinges!)
+    v0, v1, v2 = points[tris[:, 0]], points[tris[:, 1]], points[tris[:, 2]]
+    areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
+    used_old = sorted(set(labels[~prot].tolist())) if np.any(~prot) else sorted(set(labels.tolist()))
+    if not used_old:
+        used_old = [0]
+    used_sorted = sorted(used_old, key=lambda oi: float(areas[(labels == oi) & (~prot)].sum()), reverse=True)
+    remap = {old_i: new_slot for new_slot, old_i in enumerate(used_sorted, start=1)}
+
+    face_filaments = np.array([remap.get(int(l), 1) for l in labels], dtype=np.int32)
+    face_filaments[prot] = 1
+    palette = {new_slot: rgb_to_hex(pal_rgb[old_i]) for old_i, new_slot in remap.items()}
+    summary = [f"{len(view_paths)}-view auto-paint ({', '.join(ious)})"] + [f"Slot {s} {palette[s]}" for s in sorted(palette)]
+    return face_filaments, palette, summary

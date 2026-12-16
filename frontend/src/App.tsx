@@ -57,6 +57,7 @@ export default function App() {
   const [sheetOpen, setSheetOpen] = useState(false) // full-canvas 3D Model 8-View Check tab
   const [photoOpen, setPhotoOpen] = useState<string | null>(null) // reference photo shown in Photos tab
   const [upgrading4View, setUpgrading4View] = useState(false)
+  const [aiPainting, setAiPainting] = useState(false)
   const [openingSlug, setOpeningSlug] = useState<string | null>(null)
   const [mlStatus, setMlStatus] = useState<MlStatus | null>(null)
   const [ai, setAi] = useState<AiStatus | null>(null)
@@ -263,6 +264,7 @@ export default function App() {
   }, [waitingConcept?.id])
   const creationMode: CreationMode = ai?.creation_mode ?? project?.settings.creation_mode ?? tree?.creation_mode ?? 'engineer'
   const directBuild = Boolean(ai?.direct_build ?? project?.settings.direct_build ?? tree?.direct_build)
+  const characterMulticolor = Boolean(ai?.character_multicolor ?? project?.settings.character_multicolor ?? true)
 
   useEffect(() => {
     api.mlStatus().then(setMlStatus).catch(() => {})
@@ -368,8 +370,9 @@ export default function App() {
     if (rightPanel.collapsed) rightPanel.setCollapsed(false)
     const extra = note.trim() ? ` Additional instructions: ${note.trim()}` : ''
     const isChar = c.mode === 'character' || Boolean(c.image_file)
+    const defaultColorMode = characterMulticolor ? 'multicolor' : 'single'
     const msg = isChar
-      ? `Approve and build concept ${c.id} ("${c.title}"). Call sculpt_character(concept_id="${c.id}", replace_sculpt_id="M1" if updating, color_mode="single" unless multicolor was requested) — it automatically feeds all 4 approved 2D renders (Front, Back, Left, Right) from ${c.id} into Hunyuan3D-2mv so the 3D sculpt stays true to every side (or installs instantly if ${c.id} is a 3D-backed multi-limb flexi draft). Wait via wait_for_character_job if running, then inspect the 3D Model 8-View Check via render_preview("sheet") and run_checks (verifying bed_contact == "ok" with 0 floating segments!) before replying.${extra}`
+      ? `Approve and build concept ${c.id} ("${c.title}"). Call sculpt_character(concept_id="${c.id}", replace_sculpt_id="M1" if updating, color_mode="${defaultColorMode}" unless the user's note asks otherwise) — it automatically feeds all 4 approved 2D renders (Front, Back, Left, Right) from ${c.id} into Hunyuan3D-2mv and auto-paints crisp 4-view MMU3 filament colors when multicolor is enabled (or installs instantly if ${c.id} is a 3D-backed multi-limb flexi draft). Wait via wait_for_character_job if running, then inspect the 3D Model 8-View Check via render_preview("sheet") and run_checks (verifying bed_contact == "ok" with 0 floating segments!) before replying.${extra}`
       : `Build concept ${c.id} ("${c.title}"). Call look_at_concept(id="${c.id}") to inspect its 4-view drawing and build it now in 3D Print Assist, then inspect render_preview("sheet") and run_checks.${extra}`
     run(async () => {
       if (c.status === 'pending') {
@@ -515,6 +518,39 @@ export default function App() {
     api.aiStatus().then(setAi).catch(() => {})
     api.activity().then(setActivity).catch(() => {})
   }, [])
+
+  const autoPaintSculpt = useCallback(async (sid: string) => {
+    if (aiPainting) return
+    setAiPainting(true)
+    try {
+      await run(async () => {
+        const res = await api.sculptPaintAi(sid)
+        api.mlStatus().then(setMlStatus).catch(() => {})
+        if (res?.status === 'running') {
+          for (let i = 0; i < 120; i++) {
+            const st = await api.characterJob(3)
+            api.mlStatus().then(setMlStatus).catch(() => {})
+            if (st.status === 'done') {
+              const doneTree = (st.result as { tree?: Tree } | null)?.tree
+              refreshAfterModelChange(doneTree)
+              say('Auto-painted 3D MMU3 filament colors from 4-view design')
+              return
+            }
+            if (st.status === 'error') {
+              throw new Error(st.error || 'Auto 3D Paint failed')
+            }
+          }
+        } else {
+          refreshAfterModelChange(res?.tree)
+          say('Auto-painted 3D MMU3 filament colors from 4-view design')
+        }
+      }, 'Auto-painting 3D MMU3 colors from 4-view design…')
+    } finally {
+      setAiPainting(false)
+      api.aiStatus().then(setAi).catch(() => {})
+      api.mlStatus().then(setMlStatus).catch(() => {})
+    }
+  }, [aiPainting, refreshAfterModelChange, run, say])
 
   const runDoctorAction = useCallback(async (action: DoctorAction) => {
     if (action.kind === 'ai') {
@@ -1010,14 +1046,9 @@ export default function App() {
             hasPhotos={uploadedPhotos.length > 0}
             canvasView={shownConcept ? 'design' : sheetOpen ? 'sheet' : shownPhoto ? 'photos' : 'model'}
             activeSculptId={tree.sculpts?.[0]?.id ?? null}
-            texPainterReady={Boolean(mlStatus?.tex_painter_ready)}
+            aiPainting={aiPainting}
             onPartUpdated={setPart}
-            onAiPaint={(sid) => {
-              run(() => api.sculptPaintAi(sid), 'Starting 3D AI Texture Painter…').then(() => {
-                api.aiStatus().then(setAi).catch(() => {})
-                api.mlStatus().then(setMlStatus).catch(() => {})
-              })
-            }}
+            onAiPaint={autoPaintSculpt}
             onCanvasView={(v) => {
               if (v === 'design' && concepts[0]) {
                 openDesign(conceptOpen ?? concepts[0].id)
@@ -1122,6 +1153,7 @@ export default function App() {
 
         <AiPanel status={ai} activity={activity} images={uploadedPhotos}
           mlStatus={mlStatus} creationMode={creationMode} directBuild={directBuild}
+          characterMulticolor={characterMulticolor}
           context={context} concept={concepts[0] ?? null}
           conceptOpen={Boolean(shownConcept)}
           onAnswerConcept={(id, decision, note) => {

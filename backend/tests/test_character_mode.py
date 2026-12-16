@@ -1136,55 +1136,72 @@ def test_horizontal_chain_link_flexi_and_character_checks_zero_stale_fail(tmp_pa
 
 
 def test_sculpt_color_mode_auto_respects_character_multicolor_setting(tmp_path: Path, monkeypatch):
-    """Verify `sculpt_character` with default `color_mode='auto'` produces single-color when
-    `settings.character_multicolor` is False (even on a multi-extruder printer like MK4S + MMU3),
-    and activates multicolor when `color_mode='multicolor'` is explicitly passed."""
-    from PIL import Image
+    """Verify `character_multicolor` defaults to True on new projects, produces single-color when
+    `settings.character_multicolor` is set False, and runs our deterministic 4-view auto-painter
+    (without needing slow 1-view `tex_painter`) when `color_mode='multicolor'` or `character_multicolor=True`."""
+    from PIL import Image, ImageDraw
     import io
+    from print_assist.geometry import mesh_paint
 
     app_module.reset(tmp_path)
     c = TestClient(app_module.app)
-    c.post("/api/projects", json={"name": "Auto Color Test", "creation_mode": "character"})
+    proj = c.post("/api/projects", json={"name": "Auto Color Test", "creation_mode": "character"}).json()
+    assert proj["settings"]["character_multicolor"] is True
     c.put("/api/settings", json={"printer": "prusa_mk4s_mmu3", "character_multicolor": False})
 
-    # Create an approved flexi concept
-    img = Image.new("RGB", (256, 160), (240, 240, 240))
+    # Create an approved colorful concept
+    img = Image.new("RGB", (256, 256), (242, 244, 248))
+    dr = ImageDraw.Draw(img)
+    dr.rectangle([64, 30, 192, 120], fill=(220, 30, 35))
+    dr.rectangle([64, 120, 192, 226], fill=(45, 175, 25))
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     raw_png = buf.getvalue()
     w = app_module.ws()
     k = w.propose_concept(
-        "claude", title="Flexi Shark", summary="test", mode="character",
-        image_bytes=raw_png, clean_image_bytes=raw_png, style="flexi", flexi_segments=5,
-        views=["3/4 flexi (Z=0)", "side (Z=0 & hinges)", "top (fin-safe)", "bottom (Z=0 pads)"],
+        "claude", title="Festive Figurine", summary="test", mode="character",
+        image_bytes=raw_png, clean_image_bytes=raw_png, style="figurine",
+        views=["front", "back", "left side", "right side"],
     )
+    for side_k in ("back", "left", "right"):
+        (w.concepts.folder / f"{k.id}_{side_k}.png").write_bytes(raw_png)
     w.answer_concept(k.id, "approve", "go")
 
     body = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
-    body.apply_scale([60.0, 14.0, 14.0])
+    body.apply_scale([22.0, 20.0, 40.0])
     glb = body.export(file_type="glb")
 
-    paint_calls = []
+    tex_calls = []
+    autopaint_calls = []
+    orig_autopaint = mesh_paint.auto_paint_sculpt_multiview
+
+    def _spy_autopaint(*a, **kw):
+        autopaint_calls.append(1)
+        return orig_autopaint(*a, **kw)
+
     monkeypatch.setattr("print_assist.ml.sculptor.sculpt_mesh_from_image", lambda *a, **kw: glb)
     monkeypatch.setattr("print_assist.ml.installer.tex_painter_ready", lambda *a, **kw: True)
-    monkeypatch.setattr("print_assist.ml.tex_painter.paint_mesh_from_image", lambda *a, **kw: (paint_calls.append(1) or glb))
+    monkeypatch.setattr("print_assist.ml.tex_painter.paint_mesh_from_image", lambda *a, **kw: (tex_calls.append(1) or glb))
+    monkeypatch.setattr(mesh_paint, "auto_paint_sculpt_multiview", _spy_autopaint)
 
     # Default auto with character_multicolor=False -> single color, zero 3D paint calls
-    r1 = c.post("/api/character/sculpt", json={"concept_id": k.id, "target_height_mm": 40.0, "flexi_segments": 4})
+    r1 = c.post("/api/character/sculpt", json={"concept_id": k.id, "target_height_mm": 60.0, "wait_s": -1})
     assert r1.status_code == 200, r1.text
     assert r1.json()["sculpt"]["prep"]["color_mode"] == "single"
     assert r1.json()["sculpt"]["prep"]["max_colors"] == 1
-    assert len(paint_calls) == 0
+    assert len(tex_calls) == 0
+    assert len(autopaint_calls) == 0
 
-    # Explicit color_mode='multicolor' -> triggers multicolor + 3D paint
+    # Explicit color_mode='multicolor' -> triggers deterministic 4-view auto-painter (zero slow 1-view tex_painter calls!)
     r2 = c.post(
         "/api/character/sculpt",
-        json={"concept_id": k.id, "replace_sculpt_id": "M1", "target_height_mm": 40.0, "flexi_segments": 4, "color_mode": "multicolor"},
+        json={"concept_id": k.id, "replace_sculpt_id": "M1", "target_height_mm": 60.0, "color_mode": "multicolor", "wait_s": -1},
     )
     assert r2.status_code == 200, r2.text
     assert r2.json()["sculpt"]["prep"]["color_mode"] == "multicolor"
     assert r2.json()["sculpt"]["prep"]["max_colors"] >= 2
-    assert len(paint_calls) == 1
+    assert len(autopaint_calls) >= 1
+    assert len(tex_calls) == 0
 
 
 def test_flexi_prompt_subject_first_and_zero_shark_leakage_for_scorpion():
@@ -1589,6 +1606,167 @@ def test_fill_enclosed_alpha_holes_preserves_white_eyes_and_exterior_bg():
     assert float(healed[50, 50]) == 255.0, "Small enclosed white eye cutout must be healed"
     assert float(healed[0, 0]) == 0.0, "Exterior background must remain transparent"
     assert float(healed[100, 85]) == 0.0, "Large intentional pass-through opening must stay open"
+
+
+def test_auto_paint_sculpt_multiview_4view_directional_mmu3_and_ai_endpoint(tmp_path: Path, monkeypatch):
+    """Verify `auto_paint_sculpt_multiview` + `POST /api/sculpts/{sid}/paint/ai`:
+    - Discovers distinct 5-color MMU3 palette (Green, Red, White, Black, Gold) without averaging vivid hues into brown
+    - Projects directional details from all 4 views (front gold buckle stays on front `-Y`, back stays red `+Y`)
+    - Produces a 100% watertight refined mesh with `slic3rpe:mmu_segmentation` in `.3mf` without `tex_painter`."""
+    import io
+    import zipfile
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    app_module.reset(tmp_path)
+    c = TestClient(app_module.app)
+    c.post("/api/projects", json={"name": "4View AutoPaint Test", "creation_mode": "character"})
+    c.put("/api/settings", json={"printer": "prusa_mk4s_mmu3", "character_multicolor": False})
+
+    def _make_view(front_gold_buckle: bool) -> bytes:
+        im = Image.new("RGB", (256, 320), (242, 244, 248))
+        dr = ImageDraw.Draw(im)
+        # Hat (Red top) + White brim + Green face + Red coat + Black boots
+        dr.rectangle([72, 28, 184, 72], fill=(220, 26, 30))     # Red hat
+        dr.rectangle([68, 72, 188, 108], fill=(252, 251, 238))  # White brim
+        dr.rectangle([72, 108, 184, 170], fill=(56, 182, 13))   # Green face
+        dr.rectangle([68, 170, 188, 252], fill=(220, 26, 30))   # Red coat
+        if front_gold_buckle:
+            dr.rectangle([100, 188, 156, 236], fill=(238, 198, 72))  # Gold buckle/gift ONLY on front
+        dr.rectangle([70, 252, 186, 296], fill=(18, 18, 20))    # Black boots
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        return buf.getvalue()
+
+    front_png = _make_view(front_gold_buckle=True)
+    other_png = _make_view(front_gold_buckle=False)
+
+    w = app_module.ws()
+    k = w.propose_concept(
+        "claude", title="Holiday Character", summary="5-color character", mode="character",
+        image_bytes=front_png, clean_image_bytes=front_png, style="figurine",
+        views=["front", "back", "left side", "right side"],
+    )
+    for side_k in ("back", "left", "right"):
+        (w.concepts.folder / f"{k.id}_{side_k}.png").write_bytes(other_png)
+    w.answer_concept(k.id, "approve", "go")
+
+    # Subdivided upright figurine mesh matching the 2D silhouette aspect ratio
+    mesh = trimesh.creation.box(extents=[48.0, 42.0, 96.0])
+    for _ in range(4):
+        mesh = mesh.subdivide()
+    glb = mesh.export(file_type="glb")
+    monkeypatch.setattr("print_assist.ml.sculptor.sculpt_mesh_from_image", lambda *a, **kw: glb)
+    monkeypatch.setattr("print_assist.ml.installer.tex_painter_ready", lambda *a, **kw: False)
+
+    # Start unpainted (single color), then run 1-click Auto 3D Paint (`POST /api/sculpts/M1/paint/ai`)
+    r_sc = c.post("/api/character/sculpt", json={"concept_id": k.id, "target_height_mm": 96.0, "color_mode": "single", "wait_s": -1})
+    assert r_sc.status_code == 200, r_sc.text
+    assert r_sc.json()["sculpt"]["prep"]["color_mode"] == "single"
+
+    r_ai = c.post("/api/sculpts/M1/paint/ai?wait_s=-1")
+    assert r_ai.status_code == 200, r_ai.text
+    assert r_ai.json()["sculpt"]["watertight"] is True
+    assert r_ai.json()["sculpt"]["prep"]["color_mode"] == "multicolor"
+
+    paint_st = c.get("/api/sculpts/M1/paint").json()
+    pal_rgbs = [
+        tuple(int(hx.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4))
+        for s, hx in paint_st["palette"].items()
+        if paint_st["slot_counts"].get(s, 0) > 0
+    ]
+    assert len(pal_rgbs) == 5, f"Expected all 5 active filament colors, got {paint_st}"
+    # Verify distinct Green, Red, White, Black, and Gold exist in discovered active palette
+    assert any(g > r + 50 and g > b + 50 for r, g, b in pal_rgbs), f"Missing Green in {pal_rgbs}"
+    assert any(r > g + 70 and r > b + 70 for r, g, b in pal_rgbs), f"Missing Red in {pal_rgbs}"
+    assert any(min(r, g, b) >= 210 for r, g, b in pal_rgbs), f"Missing White in {pal_rgbs}"
+    assert any(max(r, g, b) <= 45 for r, g, b in pal_rgbs), f"Missing Black in {pal_rgbs}"
+    assert any(r >= 200 and g >= 165 and b <= 110 for r, g, b in pal_rgbs), f"Missing Gold in {pal_rgbs}"
+
+    # Verify 4-view directional separation: EVERY vertex of Gold lies strictly on front (-Y), ZERO bleed onto back (+Y)
+    part = c.get("/api/part").json()
+    faces = part["bodies"][0]["mesh"]["faces"]
+    gold_faces = [f for f in faces if f.get("color") and int(f["color"][1:3], 16) >= 200 and int(f["color"][3:5], 16) >= 165 and int(f["color"][5:7], 16) <= 110]
+    assert len(gold_faces) == 1
+    gold_ys = gold_faces[0]["positions"][1::3]
+    assert len(gold_ys) >= 6 and max(gold_ys) < -5.0, f"Front gold buckle bled onto back (+Y): max_y={max(gold_ys)}"
+    exp_3mf = c.get("/api/export/3mf")
+    assert exp_3mf.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(exp_3mf.content)) as zf:
+        model_xml = zf.read("3D/3dmodel.model").decode("utf-8")
+    assert "mmu_segmentation" in model_xml
+
+
+def test_valley_smart_fill_and_batch_drag_brush_stroke(tmp_path: Path):
+    """Verify:
+    1. `smart_fill_triangles` stops at a gentle concave sculpted V-groove valley even when its dihedral angle
+       is smaller than `crease_deg` (preventing leaks across soft organic sculpt grooves).
+    2. `POST /api/sculpts/{sid}/paint/stroke` accepts batch `hit_points` from a continuous 3D drag stroke
+       and reverts the entire stroke in a single atomic Undo."""
+    import numpy as np
+    from print_assist.geometry.mesh_paint import smart_fill_triangles
+
+    # Build a flat XY grid strip X in [-10, 10], Y in [-4, 4] with a gentle ~12° concave V-groove along X = 0:
+    # For x < 0, z = -0.11 * x (tilted down toward x=0); for x > 0, z = +0.11 * x (tilted up away from x=0).
+    # Dihedral angle across x=0 is ~12.6° (< crease_deg=26°), and outward +Z normals tilt TOWARD each other (concave valley!).
+    nx, ny = 21, 9
+    xs = np.linspace(-10.0, 10.0, nx)
+    ys = np.linspace(-4.0, 4.0, ny)
+    verts = []
+    for y in ys:
+        for x in xs:
+            z = 0.11 * abs(x)
+            verts.append([x, y, z])
+    v_arr = np.asarray(verts, dtype=np.float64)
+    tris = []
+    for iy in range(ny - 1):
+        for ix in range(nx - 1):
+            a = iy * nx + ix
+            b = a + 1
+            c0 = a + nx
+            d = c0 + 1
+            tris.append([a, b, d])
+            tris.append([a, d, c0])
+    t_arr = np.asarray(tris, dtype=np.int32)
+    slots = np.ones(len(t_arr), dtype=np.int32)
+
+    new_slots, n_changed = smart_fill_triangles(
+        v_arr, t_arr, slots,
+        hit_point=np.array([-5.0, 0.0, 0.55]),
+        target_filament=4,
+        crease_deg=26.0,
+    )
+    cents = v_arr[t_arr].mean(axis=1)
+    left_filled = int(np.sum(new_slots[cents[:, 0] < -0.2] == 4))
+    right_leaked = int(np.sum(new_slots[cents[:, 0] > 0.2] == 4))
+    assert n_changed > 0 and left_filled == int(np.sum(cents[:, 0] < -0.2))
+    assert right_leaked == 0, f"Smart Fill leaked {right_leaked} triangles across concave valley groove!"
+
+    # Test batch drag brush stroke (`hit_points` without `hit_point`) + single atomic Undo via REST API
+    app_module.reset(tmp_path)
+    client = TestClient(app_module.app)
+    client.post("/api/projects", json={"name": "Batch Brush Test", "creation_mode": "character"})
+    sphere = trimesh.creation.icosphere(subdivisions=3, radius=20.0)
+    glb = sphere.export(file_type="glb")
+    up = client.post("/api/sculpts/upload?target_height_mm=40", files={"file": ("ball.glb", glb, "model/gltf-binary")})
+    assert up.status_code == 200
+
+    drag_pts = [[-12.0, -14.0, 20.0], [-4.0, -18.0, 20.0], [4.0, -18.0, 20.0], [12.0, -14.0, 20.0]]
+    stroke = client.post(
+        "/api/sculpts/M1/paint/stroke",
+        json={"mode": "brush", "hit_points": drag_pts, "filament": 5, "radius_mm": 4.5},
+    )
+    assert stroke.status_code == 200, stroke.text
+    st_after = stroke.json()["paint"]
+    assert st_after["painted_triangles"] > 10
+    assert st_after["slot_counts"].get("5", 0) == st_after["painted_triangles"]
+    assert st_after["can_undo"] is True
+
+    # Single Undo reverts the entire multi-point drag stroke back to 0 slot-5 triangles
+    undone = client.post("/api/sculpts/M1/paint/undo")
+    assert undone.status_code == 200
+    assert undone.json()["paint"]["slot_counts"].get("5", 0) == 0
+    assert undone.json()["paint"]["can_undo"] is False
 
 
 

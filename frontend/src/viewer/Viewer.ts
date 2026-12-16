@@ -12,6 +12,8 @@ export interface FacePick {
   edgeId?: number
   /** Where the ray hit the part, world mm. */
   point?: [number, number, number]
+  /** Outward world-space surface normal at `point` (facing toward camera). */
+  normal?: [number, number, number]
 }
 
 export type PickMode = 'face' | 'edge'
@@ -55,14 +57,19 @@ const VIEWS: Record<ViewName, [theta: number, phi: number]> = {
  *  and edge picking, and a section tool. Scene units are mm, Z up (the print bed is Z = 0). */
 export class Viewer {
   onSelect?: (pick: FacePick | null) => void
-  /** Called in Character Paint Mode when the user clicks or Shift-drags on a mesh surface. */
-  onPaintPoint?: (pick: FacePick) => void
+  /** Called in Character Paint Mode when the user clicks on a mesh surface (`smart_fill` / `bucket` / single dab). */
+  onPaintPoint?: (pick: FacePick) => Promise<void> | void
+  /** Called when the user finishes a continuous 3D drag stroke in `brush` mode (single atomic Undo step). */
+  onPaintStroke?: (points: [number, number, number][]) => Promise<void> | void
   /** Called while the section handle is dragged, with the plane's movement along its normal in mm. */
   onSectionDrag?: (deltaMm: number) => void
   /** What a click picks: B-rep faces (default) or edges (for blends). */
   pickMode: PickMode = 'face'
-  /** When true, left-click on a sculpt calls `onPaintPoint` instead of regular selection. */
+  /** When true, left-click / brush-drag on a sculpt paints filament colors instead of regular selection. */
   paintMode = false
+  paintTool: 'smart_fill' | 'brush' | 'bucket' = 'smart_fill'
+  paintRadiusMm = 4.0
+  paintColorHex = '#f5f7fa'
 
   private el: HTMLElement
   private renderer: THREE.WebGLRenderer
@@ -86,6 +93,11 @@ export class Viewer {
   private sectionOn = false
   private edgeHoverGroup = new THREE.Group()
   private edgeMarkGroup = new THREE.Group()
+  private paintCursorGroup = new THREE.Group()
+  private paintTrailGroup = new THREE.Group()
+  private paintRingOuter!: THREE.LineLoop<THREE.BufferGeometry, THREE.LineBasicMaterial>
+  private paintRingInner!: THREE.LineLoop<THREE.BufferGeometry, THREE.LineBasicMaterial>
+  private paintDot!: THREE.Mesh<THREE.CircleGeometry, THREE.MeshBasicMaterial>
   private abort = new AbortController()
   private frame = 0
   private resizeObs: ResizeObserver
@@ -108,7 +120,15 @@ export class Viewer {
     this.scene.add(key, fill)
 
     this.section = new SectionTool(dpr)
-    this.scene.add(this.section.caps, this.section.gizmo, this.edgeHoverGroup, this.edgeMarkGroup)
+    this.initPaintCursor()
+    this.scene.add(
+      this.section.caps,
+      this.section.gizmo,
+      this.edgeHoverGroup,
+      this.edgeMarkGroup,
+      this.paintTrailGroup,
+      this.paintCursorGroup,
+    )
 
     const axes: [THREE.Vector3, number][] = [
       [new THREE.Vector3(1, 0, 0), 0xd94a3a],
@@ -128,10 +148,108 @@ export class Viewer {
     cancelAnimationFrame(this.frame)
     this.abort.abort()
     this.resizeObs.disconnect()
+    clearGroup(this.paintTrailGroup)
+    clearGroup(this.paintCursorGroup)
     for (const name of [...this.parts.keys()]) this.removePart(name)
     for (const id of [...this.refs.keys()]) this.removeReference(id)
     this.renderer.dispose()
     this.renderer.domElement.remove()
+  }
+
+  private initPaintCursor() {
+    const segs = 48
+    const ptsOuter: THREE.Vector3[] = []
+    const ptsInner: THREE.Vector3[] = []
+    for (let i = 0; i < segs; i++) {
+      const a = (i / segs) * Math.PI * 2
+      const cs = Math.cos(a)
+      const sn = Math.sin(a)
+      ptsOuter.push(new THREE.Vector3(cs * 1.04, sn * 1.04, 0))
+      ptsInner.push(new THREE.Vector3(cs, sn, 0))
+    }
+    this.paintRingOuter = new THREE.LineLoop(
+      new THREE.BufferGeometry().setFromPoints(ptsOuter),
+      new THREE.LineBasicMaterial({ color: 0x0b0e14, depthTest: false, transparent: true, opacity: 0.85 }),
+    )
+    this.paintRingInner = new THREE.LineLoop(
+      new THREE.BufferGeometry().setFromPoints(ptsInner),
+      new THREE.LineBasicMaterial({ color: 0xf5f7fa, depthTest: false, transparent: true, opacity: 0.98 }),
+    )
+    this.paintDot = new THREE.Mesh(
+      new THREE.CircleGeometry(1, 16),
+      new THREE.MeshBasicMaterial({ color: 0xf5f7fa, depthTest: false, transparent: true, opacity: 0.9, side: THREE.DoubleSide }),
+    )
+    this.paintRingOuter.renderOrder = 10
+    this.paintRingInner.renderOrder = 11
+    this.paintDot.renderOrder = 11
+    this.paintRingOuter.raycast = NO_RAYCAST
+    this.paintRingInner.raycast = NO_RAYCAST
+    this.paintDot.raycast = NO_RAYCAST
+    this.paintCursorGroup.add(this.paintRingOuter, this.paintRingInner, this.paintDot)
+    this.paintCursorGroup.visible = false
+  }
+
+  /** Sync 3D paint cursor ring size, active filament color, and visibility. */
+  syncPaintCursor() {
+    if (!this.paintMode) {
+      this.paintCursorGroup.visible = false
+      clearGroup(this.paintTrailGroup)
+      return
+    }
+    const col = /^#[0-9a-f]{6}$/i.test(this.paintColorHex) ? new THREE.Color(this.paintColorHex) : new THREE.Color(0xf5f7fa)
+    this.paintRingInner.material.color.copy(col)
+    this.paintDot.material.color.copy(col)
+    const r = this.paintTool === 'brush' ? Math.max(0.5, this.paintRadiusMm) : 1.35
+    this.paintRingOuter.scale.setScalar(r)
+    this.paintRingInner.scale.setScalar(r)
+    const dotR = Math.min(0.42, r * 0.24)
+    this.paintDot.scale.setScalar(dotR)
+  }
+
+  private updatePaintCursor(pick: FacePick | null) {
+    if (!this.paintMode || !pick?.point) {
+      this.paintCursorGroup.visible = false
+      return
+    }
+    this.syncPaintCursor()
+    const nArr = pick.normal ?? [0, 0, 1]
+    const n = new THREE.Vector3(nArr[0], nArr[1], nArr[2]).normalize()
+    if (n.lengthSq() < 0.25) n.set(0, 0, 1)
+    this.paintCursorGroup.position.set(
+      pick.point[0] + n.x * 0.12,
+      pick.point[1] + n.y * 0.12,
+      pick.point[2] + n.z * 0.12,
+    )
+    this.paintCursorGroup.quaternion.setFromUnitVectors(Z_UP, n)
+    this.paintCursorGroup.visible = true
+  }
+
+  private stampPaintPreview(pick: FacePick) {
+    if (!pick.point) return
+    const r = Math.max(0.5, this.paintRadiusMm)
+    const col = /^#[0-9a-f]{6}$/i.test(this.paintColorHex) ? new THREE.Color(this.paintColorHex) : new THREE.Color(0xf5f7fa)
+    const nArr = pick.normal ?? [0, 0, 1]
+    const n = new THREE.Vector3(nArr[0], nArr[1], nArr[2]).normalize()
+    if (n.lengthSq() < 0.25) n.set(0, 0, 1)
+    const dab = new THREE.Mesh(
+      new THREE.CircleGeometry(r * 0.92, 24),
+      new THREE.MeshBasicMaterial({
+        color: col,
+        transparent: true,
+        opacity: 0.72,
+        depthTest: false,
+        side: THREE.DoubleSide,
+      }),
+    )
+    dab.position.set(
+      pick.point[0] + n.x * 0.08,
+      pick.point[1] + n.y * 0.08,
+      pick.point[2] + n.z * 0.08,
+    )
+    dab.quaternion.setFromUnitVectors(Z_UP, n)
+    dab.renderOrder = 9
+    dab.raycast = NO_RAYCAST
+    this.paintTrailGroup.add(dab)
   }
 
   // ---------- parts ----------
@@ -523,7 +641,16 @@ export class Viewer {
     for (const hit of this.raycaster.intersectObjects(meshes, false)) {
       if (this.sectionOn && this.section.plane.distanceToPoint(hit.point) < 0) continue
       const entry = [...this.parts.values()].find((p) => p.mesh === hit.object)
-      if (entry && hit.face) return { part: entry.data.name, faceId: entry.faceOfVertex[hit.face.a], point: [hit.point.x, hit.point.y, hit.point.z] }
+      if (entry && hit.face) {
+        const wn = hit.face.normal.clone().transformDirection(hit.object.matrixWorld)
+        if (wn.dot(this.raycaster.ray.direction) > 0) wn.negate()
+        return {
+          part: entry.data.name,
+          faceId: entry.faceOfVertex[hit.face.a],
+          point: [hit.point.x, hit.point.y, hit.point.z],
+          normal: [wn.x, wn.y, wn.z],
+        }
+      }
     }
     return null
   }
@@ -668,6 +795,8 @@ export class Viewer {
     let moved = 0
     let clickStart = false
     let draggingHandle = false
+    let brushDragging = false
+    let strokePoints: [number, number, number][] = []
 
     cv.addEventListener('contextmenu', (e) => e.preventDefault(), opts)
     cv.addEventListener('mousedown', (e) => {
@@ -678,14 +807,45 @@ export class Viewer {
       last = [e.clientX, e.clientY]
       if (b === 'L' && !btn.M) {
         draggingHandle = this.overHandle(e.clientX, e.clientY)
-        clickStart = !draggingHandle
         moved = 0
+        if (
+          this.paintMode &&
+          this.paintTool === 'brush' &&
+          !draggingHandle &&
+          !e.altKey &&
+          !e.metaKey &&
+          !e.ctrlKey
+        ) {
+          const hit = this.pickAt(e.clientX, e.clientY)
+          if (hit?.point) {
+            brushDragging = true
+            clickStart = false
+            strokePoints = [hit.point]
+            clearGroup(this.paintTrailGroup)
+            this.stampPaintPreview(hit)
+            this.updatePaintCursor(hit)
+            return
+          }
+        }
+        clickStart = !draggingHandle
       }
     }, opts)
     window.addEventListener('mouseup', (e) => {
       const b = names[e.button]
       if (!b) return
-      if (b === 'L' && clickStart && !btn.M && moved < 4 && e.target === cv) {
+      if (b === 'L' && brushDragging) {
+        brushDragging = false
+        const pts = strokePoints
+        strokePoints = []
+        if (pts.length > 0) {
+          const done = this.onPaintStroke
+            ? this.onPaintStroke(pts)
+            : this.onPaintPoint?.({ part: '', faceId: 0, point: pts[0] })
+          Promise.resolve(done).finally(() => clearGroup(this.paintTrailGroup))
+        } else {
+          clearGroup(this.paintTrailGroup)
+        }
+      } else if (b === 'L' && clickStart && !btn.M && moved < 4 && e.target === cv) {
         const hit = this.pickAt(e.clientX, e.clientY)
         if (this.paintMode && hit?.point) this.onPaintPoint?.(hit)
         else this.select(hit)
@@ -703,20 +863,38 @@ export class Viewer {
         const onHandle = this.overHandle(e.clientX, e.clientY)
         const pick = onHandle ? null : this.pickAt(e.clientX, e.clientY)
         this.setHover(pick)
-        cv.style.cursor = onHandle ? 'grab' : pick ? 'pointer' : ''
+        this.updatePaintCursor(pick)
+        cv.style.cursor = onHandle ? 'grab' : this.paintMode && pick ? 'crosshair' : pick ? 'pointer' : ''
         return
       }
       const dx = e.clientX - last[0]
       const dy = e.clientY - last[1]
       last = [e.clientX, e.clientY]
       moved += Math.abs(dx) + Math.abs(dy)
+      if (brushDragging) {
+        const hit = this.pickAt(e.clientX, e.clientY)
+        this.updatePaintCursor(hit)
+        if (hit?.point && strokePoints.length < 600) {
+          const prev = strokePoints[strokePoints.length - 1]
+          const dist = Math.hypot(hit.point[0] - prev[0], hit.point[1] - prev[1], hit.point[2] - prev[2])
+          if (dist >= Math.max(0.45, this.paintRadiusMm * 0.32)) {
+            strokePoints.push(hit.point)
+            this.stampPaintPreview(hit)
+          }
+        }
+        return
+      }
+      this.paintCursorGroup.visible = false
       if (draggingHandle) {
         cv.style.cursor = 'grabbing'
         this.handleDrag(dx, dy)
       } else if (btn.L) this.rotate(dx, dy)
       else if (btn.R || btn.M) this.pan(dx, dy)
     }, opts)
-    cv.addEventListener('mouseleave', () => this.setHover(null), opts)
+    cv.addEventListener('mouseleave', () => {
+      this.setHover(null)
+      this.paintCursorGroup.visible = false
+    }, opts)
     cv.addEventListener('wheel', (e) => {
       e.preventDefault()
       this.zoomAt(Math.exp(e.deltaY * 0.0012), e.clientX, e.clientY)
@@ -764,4 +942,5 @@ function same(a: FacePick | null, b: FacePick | null) {
   return !!a && !!b && a.part === b.part && a.faceId === b.faceId && a.edgeId === b.edgeId
 }
 
+const Z_UP = new THREE.Vector3(0, 0, 1)
 const NO_RAYCAST = () => {}

@@ -566,17 +566,24 @@ class Workspace:
                 extra.append(PreparedPart(name=b.name, points=pts, tris=tris, color=d.body_color(b), filament=b.filament))
         return extra
 
-    def _sculpt_concept_image(self, sm) -> Path | None:
-        if getattr(sm, "concept_id", ""):
-            p = self.concepts.clean_image_path(sm.concept_id)
-            if p is not None and p.is_file():
-                return p
+    def _sculpt_concept_id(self, sm) -> str:
+        cid = getattr(sm, "concept_id", "") or ""
+        if cid and self.concepts.clean_image_path(cid) is not None:
+            return cid
         for c in reversed(self.concepts.items):
             if c.mode == "character" or c.image_file:
                 p = self.concepts.clean_image_path(c.id)
                 if p is not None and p.is_file():
-                    return p
-        return None
+                    return c.id
+        return ""
+
+    def _sculpt_concept_image(self, sm) -> Path | None:
+        cid = self._sculpt_concept_id(sm)
+        return self.concepts.clean_image_path(cid) if cid else None
+
+    def _sculpt_ortho_views(self, sm) -> dict[str, Path]:
+        cid = self._sculpt_concept_id(sm)
+        return self.concepts.ortho_view_paths(cid) if cid else {}
 
     def _sculpt_paint_path(self, sid: str) -> Path:
         return self.sculpts_dir / f"{sid}_paint.json"
@@ -638,6 +645,8 @@ class Workspace:
             color = fil.color if fil else (sm.color or "#b8c2cc")
             uses_cad = bool(sm.prep.cut_bodies or sm.prep.union_bodies)
             c_img = self._sculpt_concept_image(sm)
+            ortho_views = self._sculpt_ortho_views(sm)
+            ortho_key = tuple(sorted((k, str(v), v.stat().st_mtime) for k, v in ortho_views.items() if v.is_file()))
             pp = self._sculpt_paint_path(sm.id)
             paint_mtime = pp.stat().st_mtime if pp.is_file() else 0.0
             key = (
@@ -649,6 +658,7 @@ class Workspace:
                 sm.filament,
                 good_id if uses_cad else 0,
                 str(c_img) if c_img else "",
+                ortho_key,
                 multi_ex,
                 paint_mtime,
             )
@@ -660,7 +670,9 @@ class Workspace:
                     prepared = prepare_print_mesh(
                         p, sm.prep, name=sm.name, color=color, filament=sm.filament,
                         cad_cuts=cuts, cad_unions=unions,
-                        concept_image_path=c_img, multi_extruder=multi_ex,
+                        concept_image_path=c_img,
+                        extra_view_paths=ortho_views or None,
+                        multi_extruder=multi_ex,
                         printer_slots=self.project.printer.slots,
                         paint_override=paint_ov,
                     )
@@ -720,6 +732,7 @@ class Workspace:
         *,
         mode: str,
         hit_point: list[float],
+        hit_points: list[list[float]] | None = None,
         filament: int,
         crease_deg: float = 26.0,
         radius_mm: float = 4.0,
@@ -752,7 +765,7 @@ class Workspace:
             if mode == "brush":
                 new_fils, n_painted = brush_paint_triangles(
                     part0.points, part0.tris, cur_fils, hit_point, slot,
-                    radius_mm=radius_mm, crease_deg=crease_deg,
+                    hit_points=hit_points, radius_mm=radius_mm, crease_deg=crease_deg,
                 )
             elif mode == "bucket":
                 new_fils, n_painted = bucket_fill_triangles(
@@ -901,11 +914,14 @@ class Workspace:
             use_prep = prep if isinstance(prep, SculptPrep) else SculptPrep.model_validate(prep or {})
             cuts, unions = self._cad_tool_meshes(use_prep)
             c_img = self.concepts.clean_image_path(concept_id) if concept_id else None
+            c_ortho = self.concepts.ortho_view_paths(concept_id) if concept_id else {}
             multi_ex = self.project.printer.slots > 1
             prepared = prepare_print_mesh(
                 raw_path, use_prep, name=name or sid, color=color, filament=filament,
                 cad_cuts=cuts, cad_unions=unions,
-                concept_image_path=c_img, multi_extruder=multi_ex,
+                concept_image_path=c_img,
+                extra_view_paths=c_ortho or None,
+                multi_extruder=multi_ex,
                 printer_slots=self.project.printer.slots,
             )
             sm = SculptMesh(
@@ -968,11 +984,14 @@ class Workspace:
             color = fil.color if fil else (sm.color or "#b8c2cc")
             cuts, unions = self._cad_tool_meshes(new_prep)
             c_img = self._sculpt_concept_image(sm)
+            c_ortho = self._sculpt_ortho_views(sm)
             multi_ex = self.project.printer.slots > 1
             prepared = prepare_print_mesh(
                 raw_path, new_prep, name=sm.name, color=color, filament=sm.filament,
                 cad_cuts=cuts, cad_unions=unions,
-                concept_image_path=c_img, multi_extruder=multi_ex,
+                concept_image_path=c_img,
+                extra_view_paths=c_ortho or None,
+                multi_extruder=multi_ex,
                 printer_slots=self.project.printer.slots,
             )
             sm.prep = new_prep
