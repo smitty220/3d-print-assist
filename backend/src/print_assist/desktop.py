@@ -11,15 +11,22 @@ from pathlib import Path
 
 
 def _find_port(preferred: int = 8010) -> int:
-    """Return `preferred` if available on 127.0.0.1, otherwise an ephemeral free port."""
-    for candidate in (preferred, 0):
+    """Return `preferred` if available on 127.0.0.1 (retrying briefly across restarts / TIME_WAIT),
+    otherwise an ephemeral free port."""
+    deadline = time.monotonic() + 3.0
+    while True:
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                sock.bind(("127.0.0.1", candidate))
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("127.0.0.1", preferred))
                 return int(sock.getsockname()[1])
         except OSError:
-            continue
-    raise RuntimeError("Could not bind a local port for 3D Print Assist")
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.15)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
 
 
 def _static_dir() -> Path:
