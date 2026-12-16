@@ -1252,9 +1252,86 @@ def _try_neural_rmbg_alpha(rgb_im: Image.Image) -> Image.Image | None:
     return None
 
 
+def _fill_enclosed_alpha_holes(alpha_arr: "np.ndarray", max_hole_frac: float = 0.045) -> "np.ndarray":
+    """Fill small enclosed interior holes in a foreground alpha matte (e.g. white eyes, teeth, or
+    specular highlights that `bria-rmbg` mistook for a white studio backdrop) while preserving exterior
+    background regions and large intentional pass-through openings."""
+    from collections import deque
+    import numpy as np
+
+    h, w = alpha_arr.shape
+    fg = alpha_arr > 96.0
+    fg_area = int(fg.sum())
+    if fg_area < 64:
+        return alpha_arr
+    # Mark all background pixels reachable from the image border (4-connected flood fill)
+    bg = ~fg
+    ext = np.zeros((h, w), dtype=bool)
+    q: deque[tuple[int, int]] = deque()
+    for x in range(w):
+        if bg[0, x] and not ext[0, x]:
+            ext[0, x] = True
+            q.append((0, x))
+        if bg[h - 1, x] and not ext[h - 1, x]:
+            ext[h - 1, x] = True
+            q.append((h - 1, x))
+    for y in range(h):
+        if bg[y, 0] and not ext[y, 0]:
+            ext[y, 0] = True
+            q.append((y, 0))
+        if bg[y, w - 1] and not ext[y, w - 1]:
+            ext[y, w - 1] = True
+            q.append((y, w - 1))
+    while q:
+        cy, cx = q.popleft()
+        if cy > 0 and bg[cy - 1, cx] and not ext[cy - 1, cx]:
+            ext[cy - 1, cx] = True
+            q.append((cy - 1, cx))
+        if cy + 1 < h and bg[cy + 1, cx] and not ext[cy + 1, cx]:
+            ext[cy + 1, cx] = True
+            q.append((cy + 1, cx))
+        if cx > 0 and bg[cy, cx - 1] and not ext[cy, cx - 1]:
+            ext[cy, cx - 1] = True
+            q.append((cy, cx - 1))
+        if cx + 1 < w and bg[cy, cx + 1] and not ext[cy, cx + 1]:
+            ext[cy, cx + 1] = True
+            q.append((cy, cx + 1))
+
+    holes = bg & ~ext
+    if not np.any(holes):
+        return alpha_arr
+
+    # Label each enclosed hole component and restore small interior holes (eyes, teeth, buckles) to opaque 255
+    out = alpha_arr.copy()
+    max_hole_px = max(32, int(fg_area * max_hole_frac))
+    visited = np.zeros((h, w), dtype=bool)
+    ys, xs = np.where(holes)
+    for sy, sx in zip(ys.tolist(), xs.tolist()):
+        if visited[sy, sx]:
+            continue
+        comp: list[tuple[int, int]] = []
+        cq: deque[tuple[int, int]] = deque([(sy, sx)])
+        visited[sy, sx] = True
+        while cq:
+            cy, cx = cq.popleft()
+            comp.append((cy, cx))
+            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                if 0 <= ny < h and 0 <= nx < w and holes[ny, nx] and not visited[ny, nx]:
+                    visited[ny, nx] = True
+                    cq.append((ny, nx))
+        if len(comp) <= max_hole_px:
+            for cy, cx in comp:
+                out[cy, cx] = 255.0
+                # Also heal the 1-px anti-aliased fringe immediately bordering the eye/hole
+                for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                    if 0 <= ny < h and 0 <= nx < w and not ext[ny, nx] and out[ny, nx] < 255.0:
+                        out[ny, nx] = 255.0
+    return out
+
+
 def _extract_clean_subject_rgba(rgb_im: Image.Image) -> tuple[Image.Image, tuple[int, int, int, int]]:
     """Extract clean foreground RGBA + tight `(x0, y0, x1, y1)` bounds using local `bria-rmbg.onnx` neural matting
-    (preserving white bellies/fur/pom-poms on white studio backdrops!), falling back to border-seeded BFS matting."""
+    (preserving white bellies/fur/pom-poms/eyes on white studio backdrops!), falling back to border-seeded BFS matting."""
     from collections import deque
     import numpy as np
 
@@ -1264,7 +1341,7 @@ def _extract_clean_subject_rgba(rgb_im: Image.Image) -> tuple[Image.Image, tuple
 
     neural_alpha = _try_neural_rmbg_alpha(rgb_conv)
     if neural_alpha is not None and neural_alpha.size == (W, H):
-        alpha_arr = np.asarray(neural_alpha, dtype=np.float32)
+        alpha_arr = _fill_enclosed_alpha_holes(np.asarray(neural_alpha, dtype=np.float32))
         fg_bool = alpha_arr > 96.0
         xs = np.where(fg_bool.any(axis=0))[0]
         ys = np.where(fg_bool.any(axis=1))[0]

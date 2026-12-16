@@ -89,15 +89,35 @@ if bria_path and bria_path.is_file():
     so.intra_op_num_threads = min(8, os.cpu_count() or 4)
     bria_sess = ort.InferenceSession(str(bria_path), sess_options=so, providers=["CPUExecutionProvider"])
 
+def _fill_small_holes(alpha_u8: np.ndarray, max_hole_frac: float = 0.045) -> np.ndarray:
+    """Restore small enclosed interior holes (white eyes, teeth, speculars) punched out by bria-rmbg."""
+    from scipy.ndimage import binary_fill_holes, label
+    fg = alpha_u8 > 96
+    fg_area = int(fg.sum())
+    if fg_area < 64:
+        return alpha_u8
+    holes = binary_fill_holes(fg) & ~fg
+    if not np.any(holes):
+        return alpha_u8
+    lbl, n = label(holes)
+    out = alpha_u8.copy()
+    max_px = max(32, int(fg_area * max_hole_frac))
+    for i in range(1, n + 1):
+        comp = lbl == i
+        if int(comp.sum()) <= max_px:
+            out[comp] = 255
+    return out
+
 def _segment_rgba(im_rgb: Image.Image) -> Image.Image:
     if bria_sess is not None:
         rs = im_rgb.resize((1024, 1024), Image.Resampling.BILINEAR)
         x = np.transpose((np.asarray(rs, dtype=np.float32) / 255.0 - 0.5), (2, 0, 1))[None, ...]
         out_m = bria_sess.run(None, {bria_sess.get_inputs()[0].name: x})[0][0, 0]
         m = (out_m - out_m.min()) / max(1e-6, float(out_m.max() - out_m.min()))
-        alpha = Image.fromarray((np.clip(m, 0.0, 1.0) * 255.0).astype(np.uint8)).resize(
+        a_rs = Image.fromarray((np.clip(m, 0.0, 1.0) * 255.0).astype(np.uint8)).resize(
             im_rgb.size, Image.Resampling.LANCZOS
         )
+        alpha = Image.fromarray(_fill_small_holes(np.asarray(a_rs, dtype=np.uint8)))
         rgba = im_rgb.convert("RGBA")
         rgba.putalpha(alpha)
         return rgba
@@ -190,7 +210,7 @@ if seed < 0:
 gen = torch.Generator(device="cpu").manual_seed(seed)
 
 def _on_step(_pipe, step_idx, _timestep, cb_kwargs):
-    cur = step_idx + 1
+    cur = min(step_idx + 1, steps)
     pct = 26 + int(62 * (cur / max(1, steps)))
     emit("Generating 3D-consistent views", pct, f"Multi-view diffusion step {cur}/{steps}")
     return cb_kwargs

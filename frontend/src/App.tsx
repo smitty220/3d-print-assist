@@ -308,6 +308,7 @@ export default function App() {
         summary: c.summary || c.title,
         from_concept_id: c.id,
         repaint: false,
+        regenerate_ortho: true,
         turnaround: true,
         wait_s: 0,
       })

@@ -88,7 +88,23 @@ for idx_v, (k, vpath) in enumerate(views_in.items(), start=1):
         x = np.transpose((np.asarray(rs, dtype=np.float32) / 255.0 - 0.5), (2, 0, 1))[None, ...]
         out_m = bria_sess.run(None, {bria_sess.get_inputs()[0].name: x})[0][0, 0]
         m = (out_m - out_m.min()) / max(1e-6, float(out_m.max() - out_m.min()))
-        alpha = Image.fromarray((np.clip(m, 0.0, 1.0) * 255.0).astype(np.uint8)).resize(im_rgb.size, Image.Resampling.LANCZOS)
+        a_rs = Image.fromarray((np.clip(m, 0.0, 1.0) * 255.0).astype(np.uint8)).resize(im_rgb.size, Image.Resampling.LANCZOS)
+        # Heal small enclosed interior alpha holes (white eyes/teeth on light studio backdrops)
+        try:
+            from scipy.ndimage import binary_fill_holes, label as _nd_label
+            a_u8 = np.asarray(a_rs, dtype=np.uint8).copy()
+            fg_m = a_u8 > 96
+            holes_m = binary_fill_holes(fg_m) & ~fg_m
+            if np.any(holes_m):
+                lbl_m, n_m = _nd_label(holes_m)
+                max_h = max(32, int(fg_m.sum() * 0.045))
+                for hi in range(1, n_m + 1):
+                    c_m = lbl_m == hi
+                    if int(c_m.sum()) <= max_h:
+                        a_u8[c_m] = 255
+            alpha = Image.fromarray(a_u8)
+        except Exception:
+            alpha = a_rs
         im = im_rgb.convert("RGBA")
         im.putalpha(alpha)
     else:

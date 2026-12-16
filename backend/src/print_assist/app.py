@@ -1331,6 +1331,7 @@ class CharacterDesignIn(BaseModel):
     style: Literal["auto", "figurine", "flexi", "bust", "keychain", "magnet", "planter", "scene"] = "auto"
     from_concept_id: str = ""
     repaint: bool = False
+    regenerate_ortho: bool = False
     flexi_segments: int = 0
     flexi_cuts_pct: list[float] = []
     blender_script: str = ""  # Optional Blender Python script -> builds real 3D 4-view + flexed Design Document in ~4s!
@@ -1602,10 +1603,11 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
         if src_c is not None and src_clean_path is not None and not body.repaint:
             raw_png_bytes = src_clean_path.read_bytes()
             raw_views = ["front"]
-            for side_k in ("back", "left", "right"):
-                sp = w.concepts.folder / f"{src_c.id}_{side_k}.png"
-                if sp.is_file():
-                    ortho_views[side_k] = sp.read_bytes()
+            if not body.regenerate_ortho:
+                for side_k in ("back", "left", "right"):
+                    sp = w.concepts.folder / f"{src_c.id}_{side_k}.png"
+                    if sp.is_file():
+                        ortho_views[side_k] = sp.read_bytes()
         else:
             eff_refs = list(ref_paths)
             if not eff_refs and src_clean_path is not None:
@@ -1705,6 +1707,7 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
         src_c is not None
         and src_clean_path is not None
         and not body.repaint
+        and not body.regenerate_ortho
         and (
             not body.turnaround
             or w.concepts.has_multiview(src_c.id)

@@ -589,6 +589,7 @@ export const api = {
     turnaround?: boolean
     from_concept_id?: string
     repaint?: boolean
+    regenerate_ortho?: boolean
     style?: string
     wait_s?: number
   }) => send<Concept | { status: 'running' | 'done' | 'error'; id?: string; result?: Concept; error?: string }>('POST', '/character/design', body),

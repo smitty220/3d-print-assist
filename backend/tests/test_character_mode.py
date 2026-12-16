@@ -1571,6 +1571,26 @@ def test_mv_adapter_turnaround_routing_and_status(tmp_path: Path, monkeypatch):
     assert called["seed"] == 7
 
 
+def test_fill_enclosed_alpha_holes_preserves_white_eyes_and_exterior_bg():
+    """Verify `_fill_enclosed_alpha_holes` heals small enclosed interior alpha cutouts (e.g. white sclera
+    on a bright studio backdrop) without filling exterior background or large pass-through openings."""
+    import numpy as np
+    from print_assist.ml.painter import _fill_enclosed_alpha_holes
+
+    alpha = np.zeros((160, 160), dtype=np.float32)
+    alpha[20:140, 20:140] = 255.0  # 120x120 = 14,400 px foreground silhouette
+    # Small enclosed white-eye cutout (12x12 = 144 px, 1% of fg) -> MUST be restored to 255
+    alpha[45:57, 45:57] = 0.0
+    # Large intentional interior opening (32x32 = 1,024 px, > 4.5% of fg) -> MUST stay open
+    alpha[85:117, 70:102] = 0.0
+
+    healed = _fill_enclosed_alpha_holes(alpha, max_hole_frac=0.045)
+    assert float(healed[50, 50]) == 255.0, "Small enclosed white eye cutout must be healed"
+    assert float(healed[0, 0]) == 0.0, "Exterior background must remain transparent"
+    assert float(healed[100, 85]) == 0.0, "Large intentional pass-through opening must stay open"
+
+
+
 
 
 

@@ -42,9 +42,8 @@ export function ConceptView({
   const bodyRef = useRef<HTMLDivElement>(null)
   const pending = c.status === 'pending'
   const previewSrc = c.image_file ? api.conceptPictureUrl(c.id) : svgUrl(c.svg)
-  const canUpgrade4View = Boolean(
-    isCharacter && !c.draft_glb_file && !c.has_4view_2d && (c.views?.length ?? 0) < 8 && onUpgrade4View,
-  )
+  const has8View = Boolean(c.has_4view_2d || (c.views?.length ?? 0) >= 8)
+  const canUpgrade4View = Boolean(isCharacter && !c.draft_glb_file && onUpgrade4View)
 
   const startDrag = (e: React.PointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('button')) return
@@ -120,12 +119,16 @@ export function ConceptView({
         {canUpgrade4View && (
           <button
             type="button"
-            className="btn primary sm"
+            className={has8View ? 'btn sm' : 'btn primary sm'}
             disabled={Boolean(upgrading4View)}
             onClick={onUpgrade4View}
-            title="Synthesize 3D-consistent Front, Back, Left & Right 2D renders from this concept so 3D sculpting matches every side"
+            title={
+              has8View
+                ? 'Regenerate Back, Left & Right views from this Front design using 3D-consistent MV-Adapter'
+                : 'Synthesize 3D-consistent Front, Back, Left & Right 2D renders from this concept so 3D sculpting matches every side'
+            }
           >
-            {upgrading4View ? 'Rendering 8-View…' : 'Upgrade to 8-View 2D'}
+            {upgrading4View ? 'Rendering 8-View…' : has8View ? '↻ Rebuild 4-View' : 'Upgrade to 8-View 2D'}
           </button>
         )}
         {has3dCheck && onOpen3dCheck && (
