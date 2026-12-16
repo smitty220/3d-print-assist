@@ -30,9 +30,10 @@ interface Props {
   plateMode?: boolean // the Plates tab: show a print plate instead of the assembly
   plate?: PlateMesh | null // the plate to show (null while it loads)
   hasDesign?: boolean
+  hasSheet?: boolean
   hasPhotos?: boolean
-  canvasView?: 'model' | 'design' | 'photos'
-  onCanvasView?: (v: 'model' | 'design' | 'photos') => void
+  canvasView?: 'model' | 'design' | 'sheet' | 'photos'
+  onCanvasView?: (v: 'model' | 'design' | 'sheet' | 'photos') => void
   activeSculptId?: string | null
   texPainterReady?: boolean
   onPartUpdated?: (part: PartState) => void
@@ -42,7 +43,7 @@ interface Props {
 
 export function ViewportPane({
   part, references, stale, failed, highlight, edgeMarks, picking, onPick, onUpdate,
-  plateMode = false, plate = null, hasDesign = false, hasPhotos = false, canvasView = 'model', onCanvasView,
+  plateMode = false, plate = null, hasDesign = false, hasSheet = false, hasPhotos = false, canvasView = 'model', onCanvasView,
   activeSculptId = null, texPainterReady = false, onPartUpdated, onAiPaint, children,
 }: Props) {
   const ref = useRef<HTMLDivElement>(null)
@@ -272,11 +273,14 @@ export function ViewportPane({
   return (
     <section className={`vp${dim ? ' stale' : ''}${picking || paintActive ? ' picking' : ''}`} ref={ref} aria-label="3D view">
       <div className="vtools">
-        {(hasDesign || hasPhotos) && onCanvasView && (
+        {(hasDesign || hasSheet || hasPhotos) && onCanvasView && (
           <div className="grp" role="group" aria-label="Canvas view">
             <button type="button" aria-pressed={canvasView === 'model'} onClick={() => onCanvasView('model')}>Model</button>
             {hasDesign && (
               <button type="button" aria-pressed={canvasView === 'design'} onClick={() => onCanvasView('design')}>Design</button>
+            )}
+            {hasSheet && (
+              <button type="button" aria-pressed={canvasView === 'sheet'} onClick={() => onCanvasView('sheet')} title="8-view 3D model verification sheet (Front, Back, Left, Right, Hero, Top, Bottom Z=0 & Specs)">3D Check</button>
             )}
             {hasPhotos && (
               <button type="button" aria-pressed={canvasView === 'photos'} onClick={() => onCanvasView('photos')}>Photos</button>

@@ -704,11 +704,14 @@ select, input, textarea { background: var(--bg); border: 1px solid var(--line); 
 .concept .cpane-drag:hover { border-top-color: var(--accent); }
 .concept .cpane-caret { padding: 1px 7px; font-size: 11px; line-height: 1.4; }
 .concept .cpane-title { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); font-weight: 600; }
-.concept .cdraw { flex: 1; background: #f7f7f4; display: flex; align-items: center; justify-content: center; padding: 6px; min-height: 0; overflow: auto; }
-.concept .cdraw img { width: 100%; height: 100%; object-fit: contain; }
+.concept .cdraw { flex: 1; background: #f7f7f4; display: flex; align-items: center; justify-content: center; padding: 6px; min-height: 0; overflow: hidden; }
+.concept.is-char .cdraw { background: #141820; }
+.concept .cdraw img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .concept .cdraw:fullscreen { padding: 0; background: #f7f7f4; }
-.cdraw-fullscreen { position: fixed; inset: 0; z-index: 99999; display: flex; align-items: center; justify-content: center; padding: 16px; background: #f7f7f4; }
-.cdraw-fullscreen img { width: 100%; height: 100%; object-fit: contain; }
+.cdraw-fullscreen { position: fixed; inset: 0; z-index: 99999; display: flex; align-items: center; justify-content: center; padding: 16px; background: #141820; }
+.cdraw-fullscreen img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.sheet-stage .sheet-stage-body { position: relative; flex: 1; min-height: 0; display: grid; place-items: center; padding: 10px; background: #12151b; overflow: hidden; }
+.sheet-stage .sheet-stage-body img { display: block; inline-size: 100%; block-size: 100%; object-fit: contain; border-radius: 4px; cursor: zoom-in; }
 .cdraw-exit { position: fixed; top: 14px; right: 16px; z-index: 100000; background: #1f2329; color: #f8fafc; border-color: #475569; box-shadow: 0 4px 12px #0004; }
 .photo-view .photo-stage, .photo-fullscreen { background: #14171c; }
 .photo-view .photo-stage { cursor: zoom-in; }
@@ -798,14 +801,28 @@ select, input, textarea { background: var(--bg); border: 1px solid var(--line); 
 .doctor-cat.finish { background: #c9a22726; color: var(--accent); }
 .doctor-cat.inspect { background: #3b82f624; color: #93c5fd; }
 
-/* Native <dialog> 8-View Verification Sheet */
-.sheet-dialog { width: min(96vw, 1480px); max-height: 92vh; padding: 0; border: 1px solid var(--line); border-radius: 10px; background: #161a21; color: var(--fg); box-shadow: 0 24px 60px #000b; overflow: hidden; }
-.sheet-dialog[open] { display: flex; flex-direction: column; }
-.sheet-dialog::backdrop { background: rgba(10, 13, 18, 0.78); backdrop-filter: blur(3px); }
+/* Native <dialog> 8-View Verification Sheet — definite Grid sizing prevents WebKit flex collapse/clipping */
+.sheet-dialog {
+  inline-size: min(96dvw, 1520px);
+  block-size: min(90dvh, 860px);
+  max-inline-size: 96dvw;
+  max-block-size: 92dvh;
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #161a21;
+  color: var(--fg);
+  box-shadow: 0 24px 60px #000b;
+  overflow: clip;
+}
+.sheet-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); }
+.sheet-dialog:modal { overscroll-behavior: contain; }
+.sheet-dialog::backdrop { background: rgba(10, 13, 18, 0.78); backdrop-filter: blur(3px); overflow: hidden; overscroll-behavior: contain; }
 .sheet-dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; background: var(--panel); border-bottom: 1px solid var(--line-2); flex-wrap: wrap; }
-.sheet-dialog-head h2 { margin: 0; font-size: 13.5px; font-weight: 600; }
+.sheet-dialog-head h1, .sheet-dialog-head h2 { margin: 0; font-size: 13.5px; font-weight: 600; }
 .sheet-dialog-acts { display: flex; align-items: center; gap: 8px; }
 .sheet-seg { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-2); }
-.sheet-dialog-body { position: relative; flex: 1; min-height: 260px; display: flex; align-items: center; justify-content: center; padding: 10px; overflow: auto; background: #12151b; }
-.sheet-dialog-body img { max-width: 100%; max-height: calc(92vh - 70px); object-fit: contain; border-radius: 4px; }
+.sheet-dialog-body { position: relative; min-block-size: 0; min-inline-size: 0; display: grid; place-items: center; padding: 12px; overflow: hidden; background: #12151b; }
+.sheet-dialog-body img { display: block; inline-size: 100%; block-size: 100%; object-fit: contain; border-radius: 4px; }
 .sheet-dialog-loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 10px; background: rgba(18, 21, 27, 0.85); color: var(--fg-2); font-size: 13px; }

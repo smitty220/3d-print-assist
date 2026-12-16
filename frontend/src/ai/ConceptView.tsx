@@ -13,19 +13,38 @@ interface Props {
   concepts?: Concept[]
   onSelectConcept?: (id: string) => void
   hideAnswerInput?: boolean
+  has3dCheck?: boolean
+  upgrading4View?: boolean
+  onOpen3dCheck?: () => void
+  onUpgrade4View?: () => void
   onAnswer: (decision: 'approve' | 'revise', note: string) => void
   onBuild?: (note: string) => void
   onClose: () => void
 }
 
-export function ConceptView({ concept: c, concepts, onSelectConcept, hideAnswerInput, onAnswer, onBuild, onClose }: Props) {
+export function ConceptView({
+  concept: c,
+  concepts,
+  onSelectConcept,
+  hideAnswerInput,
+  has3dCheck,
+  upgrading4View,
+  onOpen3dCheck,
+  onUpgrade4View,
+  onAnswer,
+  onBuild,
+  onClose,
+}: Props) {
+  const isCharacter = c.mode === 'character' || Boolean(c.image_file)
   const [note, setNote] = useState('')
   const [expanded, setExpanded] = useState(false)
-  const [split, setSplit] = useState(0.62) // fraction of cbody height for Drawing (0 = spec full, 1 = drawing full)
+  const [split, setSplit] = useState(isCharacter ? 0.78 : 0.62) // Give Character 8-view sheets generous default viewport space
   const bodyRef = useRef<HTMLDivElement>(null)
   const pending = c.status === 'pending'
-  const isCharacter = c.mode === 'character' || Boolean(c.image_file)
   const previewSrc = c.image_file ? api.conceptPictureUrl(c.id) : svgUrl(c.svg)
+  const canUpgrade4View = Boolean(
+    isCharacter && !c.draft_glb_file && !c.has_4view_2d && (c.views?.length ?? 0) < 8 && onUpgrade4View,
+  )
 
   const startDrag = (e: React.PointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('button')) return
@@ -62,7 +81,7 @@ export function ConceptView({ concept: c, concepts, onSelectConcept, hideAnswerI
   // Full screen covers the entire app UI (portaled to document.body above all panels); Esc, button, or double-click exits.
   const fullScreen = () => setExpanded((v) => !v)
   return (
-    <section className="concept" role="dialog" aria-label={`Concept ${c.id}: ${c.title}`}>
+    <section className={`concept${isCharacter ? ' is-char' : ''}`} role="dialog" aria-label={`Concept ${c.id}: ${c.title}`}>
       <div className="dhead">
         {concepts && concepts.length > 1 && onSelectConcept ? (
           <select
@@ -98,6 +117,27 @@ export function ConceptView({ concept: c, concepts, onSelectConcept, hideAnswerI
           isCharacter && <span className="chip">{c.draft_glb_file ? '3D Flexi Draft' : '2D Design Document'}</span>
         )}
         <span className="spacer" />
+        {canUpgrade4View && (
+          <button
+            type="button"
+            className="btn primary sm"
+            disabled={Boolean(upgrading4View)}
+            onClick={onUpgrade4View}
+            title="Synthesize 3D-consistent Front, Back, Left & Right 2D renders from this concept so 3D sculpting matches every side"
+          >
+            {upgrading4View ? 'Rendering 8-View…' : 'Upgrade to 8-View 2D'}
+          </button>
+        )}
+        {has3dCheck && onOpen3dCheck && (
+          <button
+            type="button"
+            className="btn sm"
+            onClick={onOpen3dCheck}
+            title="Compare against the 3D Model 8-View Check"
+          >
+            3D Check
+          </button>
+        )}
         <button className="btn" onClick={fullScreen} title="Show the drawing full screen (Esc to come back; or double-click the drawing)">⛶ Full screen</button>
         <button className="x" onClick={onClose} aria-label={pending ? 'Hide for now' : 'Close'} title={pending ? 'Hide for now (it stays in the AI panel)' : 'Close'}>×</button>
       </div>

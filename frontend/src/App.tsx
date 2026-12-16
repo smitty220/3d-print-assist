@@ -20,6 +20,7 @@ import { Icon } from './ui/icons'
 import { Spinner } from './ui/Spinner'
 import { usePanelLayout } from './ui/usePanelLayout'
 import { ViewportPane } from './viewport/ViewportPane'
+import { SheetStage } from './viewport/SheetStage'
 import type { FacePick as ViewPick } from './viewer/Viewer'
 
 type Dialog = { type: 'feature'; id: string } | { type: 'param'; name: string | null } | { type: 'ref'; id: string } | null
@@ -53,7 +54,9 @@ export default function App() {
   const [images, setImages] = useState<ImageInfo[]>([])
   const [conceptOpen, setConceptOpen] = useState<string | null>(null) // shown on request
   const [conceptHidden, setConceptHidden] = useState<string | null>(null) // a waiting one the user put aside
+  const [sheetOpen, setSheetOpen] = useState(false) // full-canvas 3D Model 8-View Check tab
   const [photoOpen, setPhotoOpen] = useState<string | null>(null) // reference photo shown in Photos tab
+  const [upgrading4View, setUpgrading4View] = useState(false)
   const [openingSlug, setOpeningSlug] = useState<string | null>(null)
   const [mlStatus, setMlStatus] = useState<MlStatus | null>(null)
   const [ai, setAi] = useState<AiStatus | null>(null)
@@ -132,7 +135,16 @@ export default function App() {
     const [p, c, f, pr, sl, t, pt, ch, doc, a, act] = await Promise.all([api.project(), api.catalog(), api.fonts(), api.printers(),
       api.slicers(), api.tree(), api.part(), api.checks(), api.doctor().catch(() => null), api.aiStatus(), api.activity()])
     setProject(p); setCatalog(c); setFonts(f); setPrinters(pr); setSlicers(sl); setTree(t); setPart(pt); setChecks(ch); setDoctor(doc); setAi(a); setActivity(act)
-    api.concepts().then(setConcepts).catch(() => {})
+    api.concepts().then((cs) => {
+      setConcepts(cs)
+      // When opening a design that has a Design Document ready and no 3D model built yet, show the Design Document by default!
+      const hasGeom = Boolean((t.sculpts?.length ?? 0) > 0 || (pt?.bodies?.length ?? 0) > 0)
+      if (!hasGeom && cs.length > 0) {
+        setSheetOpen(false)
+        setPhotoOpen(null)
+        setConceptOpen(cs[0].id)
+      }
+    }).catch(() => {})
     api.images().then(setImages).catch(() => {})
     seen.current = { slug: p.slug, rev: t.rev, built: t.built_rev, activity: act.length, hash: a.design_hash ?? '' }
   }, [])
@@ -270,11 +282,83 @@ export default function App() {
     ?? (waitingConcept && waitingConcept.id !== conceptHidden ? waitingConcept : undefined)
   const shownPhoto = shownConcept ? null : (uploadedPhotos.find((img) => img.id === photoOpen) ?? null)
 
+  const openDesign = (cid?: string) => {
+    const target = (cid && concepts.find((x) => x.id === cid)) || concepts[0]
+    if (!target) return
+    setSheetOpen(false)
+    setPhotoOpen(null)
+    setConceptHidden(null)
+    setConceptOpen(target.id)
+  }
+
+  const open3dCheck = () => {
+    if (shownConcept?.status === 'pending') setConceptHidden(shownConcept.id)
+    setConceptOpen(null)
+    setPhotoOpen(null)
+    setSheetOpen(true)
+  }
+
+  const upgradeConceptTo4View = async (c: typeof concepts[number]) => {
+    if (upgrading4View) return
+    setUpgrading4View(true)
+    try {
+      const res = await api.characterDesign({
+        title: c.title.includes('(8-View)') ? c.title : `${c.title} (8-View)`,
+        prompt: c.summary || c.title,
+        summary: c.summary || c.title,
+        from_concept_id: c.id,
+        repaint: false,
+        turnaround: true,
+        wait_s: 0,
+      })
+      api.mlStatus().then(setMlStatus).catch(() => {})
+      if (res?.status === 'running') {
+        for (let i = 0; i < 120; i++) {
+          const st = await api.characterJob(5)
+          api.mlStatus().then(setMlStatus).catch(() => {})
+          if (st.status === 'done') {
+            const nextList = await api.concepts()
+            setConcepts(nextList)
+            const created = (st.result as Concept | null)?.id ?? nextList[0]?.id
+            if (created) {
+              setSheetOpen(false)
+              setPhotoOpen(null)
+              setConceptHidden(null)
+              setConceptOpen(created)
+            }
+            api.doctor().then(setDoctor).catch(() => {})
+            break
+          }
+          if (st.status === 'error') {
+            setError(st.error || 'Failed to generate 8-view 2D design')
+            break
+          }
+        }
+      } else {
+        const nextList = await api.concepts()
+        setConcepts(nextList)
+        const created = res?.id ?? nextList[0]?.id
+        if (created) {
+          setSheetOpen(false)
+          setPhotoOpen(null)
+          setConceptHidden(null)
+          setConceptOpen(created)
+        }
+        api.doctor().then(setDoctor).catch(() => {})
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setUpgrading4View(false)
+    }
+  }
+
   const openPhoto = (id?: string) => {
     const target = (id && uploadedPhotos.find((x) => x.id === id)) || uploadedPhotos[0]
     if (!target) return
     if (shownConcept?.status === 'pending') setConceptHidden(shownConcept.id)
     setConceptOpen(null)
+    setSheetOpen(false)
     setPhotoOpen(target.id)
   }
 
@@ -880,6 +964,7 @@ export default function App() {
             {mode === 'export' && <ExportPane tree={tree} checks={checks} doctor={doctor} doctorBusyId={doctorBusyId}
               doctorMessage={doctorMessage} onRunDoctorAction={runDoctorAction} onFixAllSafe={runDoctorFixAllSafe}
               onRefreshDoctor={() => { api.doctor().then(setDoctor).catch(() => {}); api.checks().then(setChecks).catch(() => {}) }}
+              onOpenDesign={openDesign} onOpen3dCheck={open3dCheck}
               onUndo={undo} printers={printers} printer={activePrinter}
               onPrinter={onPrinter} slicers={slicers} slicer={activeSlicer} onSlicer={onSlicer}
               onAddPrinter={async (p) => {
@@ -920,8 +1005,9 @@ export default function App() {
             highlight={highlight} picking={dialog?.type === 'feature' && mode !== 'plates' ? picking : null} onPick={onPick} onUpdate={update}
             plateMode={mode === 'plates'} plate={tree.print_layout?.items && plateMesh?.plate === plateNo ? plateMesh : null}
             hasDesign={concepts.length > 0}
+            hasSheet={(tree.sculpts?.length ?? 0) > 0}
             hasPhotos={uploadedPhotos.length > 0}
-            canvasView={shownConcept ? 'design' : shownPhoto ? 'photos' : 'model'}
+            canvasView={shownConcept ? 'design' : sheetOpen ? 'sheet' : shownPhoto ? 'photos' : 'model'}
             activeSculptId={tree.sculpts?.[0]?.id ?? null}
             texPainterReady={Boolean(mlStatus?.tex_painter_ready)}
             onPartUpdated={setPart}
@@ -933,19 +1019,20 @@ export default function App() {
             }}
             onCanvasView={(v) => {
               if (v === 'design' && concepts[0]) {
-                setPhotoOpen(null)
-                setConceptOpen(concepts[0].id)
-                setConceptHidden(null)
+                openDesign(conceptOpen ?? concepts[0].id)
+              } else if (v === 'sheet') {
+                open3dCheck()
               } else if (v === 'photos') {
                 openPhoto(photoOpen ?? uploadedPhotos[0]?.id)
               } else {
                 if (shownConcept?.status === 'pending') setConceptHidden(shownConcept.id)
                 setConceptOpen(null)
+                setSheetOpen(false)
                 setPhotoOpen(null)
               }
             }}
             edgeMarks={feature?.edges.length ? feature.edges.map((e) => e.points) : null}>
-            {tree.building && !shownConcept && !shownPhoto && (
+            {tree.building && !shownConcept && !sheetOpen && !shownPhoto && (
               <div className="recovery" role="status" style={{ background: 'var(--panel-2)' }}>
                 <Spinner size={14} decorative />
                 <span>Building 3D geometry in background…</span>
@@ -986,11 +1073,24 @@ export default function App() {
             )}
             {shownConcept && (
               <ConceptView key={shownConcept.id} concept={shownConcept} concepts={concepts}
-                onSelectConcept={(id) => { setPhotoOpen(null); setConceptHidden(null); setConceptOpen(id) }}
+                onSelectConcept={(id) => { setSheetOpen(false); setPhotoOpen(null); setConceptHidden(null); setConceptOpen(id) }}
                 hideAnswerInput={ai?.mode !== 'mcp'}
+                has3dCheck={(tree.sculpts?.length ?? 0) > 0}
+                upgrading4View={upgrading4View}
+                onOpen3dCheck={open3dCheck}
+                onUpgrade4View={() => upgradeConceptTo4View(shownConcept)}
                 onAnswer={(decision, note) => answerConcept(shownConcept, decision, note)}
                 onBuild={(note) => buildConcept(shownConcept, note)}
                 onClose={() => { if (shownConcept.status === 'pending') setConceptHidden(shownConcept.id); setConceptOpen(null) }} />
+            )}
+            {sheetOpen && !shownConcept && (tree.sculpts?.length ?? 0) > 0 && (
+              <SheetStage
+                rev={tree.rev}
+                hasDesign={concepts.length > 0}
+                designLabel={concepts[0] ? `2D Design (${concepts[0].id})` : '2D Design'}
+                onOpenDesign={() => openDesign()}
+                onClose={() => setSheetOpen(false)}
+              />
             )}
             {shownPhoto && (
               <PhotoView key={shownPhoto.id} image={shownPhoto} images={uploadedPhotos}

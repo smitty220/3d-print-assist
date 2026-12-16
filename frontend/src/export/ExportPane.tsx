@@ -17,6 +17,8 @@ interface Props {
   onRunDoctorAction: (action: DoctorAction) => void
   onFixAllSafe: () => void
   onRefreshDoctor: () => void
+  onOpenDesign?: (conceptId?: string) => void
+  onOpen3dCheck?: () => void
   onUndo?: () => void
   printers: Printer[]
   printer: string
@@ -70,6 +72,8 @@ export function ExportPane({
   onRunDoctorAction,
   onFixAllSafe,
   onRefreshDoctor,
+  onOpenDesign,
+  onOpen3dCheck,
   onUndo,
   printers,
   printer,
@@ -162,6 +166,8 @@ export function ExportPane({
         aiBusy={aiBusy}
         onRunFix={onRunDoctorAction}
         onFixAllSafe={onFixAllSafe}
+        onOpenDesign={onOpenDesign}
+        onOpen3dCheck={onOpen3dCheck}
         onUndo={onUndo}
         onRefresh={onRefreshDoctor}
       />

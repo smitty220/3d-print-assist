@@ -1524,6 +1524,53 @@ def test_character_sculpt_passes_all_four_2d_ortho_views_in_verified_hunyuan_ord
     assert captured["image_path"] == clean_p
     assert set(captured["extra_views"].keys()) == {"back", "left", "right"}
 
+    # Verify `/api/concepts` and `/api/concepts/{cid}` expose `has_4view_2d`
+    clist = c.get("/api/concepts").json()
+    c_item = next(x for x in clist if x["id"] == cid)
+    assert c_item["has_4view_2d"] is True
+    assert c.get(f"/api/concepts/{cid}").json()["has_4view_2d"] is True
+
+
+def test_mv_adapter_turnaround_routing_and_status(tmp_path: Path, monkeypatch):
+    """Verify `generate_character_orthographic_views` delegates to 3D-camera-conditioned `mv_turnaround`
+    (never blind per-view FLUX edits), clamps low FLUX step counts up to MV-Adapter's default 24 steps,
+    and `/api/ml/status` exposes `mv_adapter_ready`."""
+    from print_assist.ml import installer as inst_mod
+    from print_assist.ml import mv_turnaround, painter
+
+    app_module.reset(tmp_path)
+    c = TestClient(app_module.app)
+    st = c.get("/api/ml/status").json()
+    assert "mv_adapter_ready" in st
+    assert isinstance(st["mv_adapter_ready"], bool)
+
+    # When MV-Adapter is not installed on an isolated root, returns {} cleanly without invoking sd-cli
+    im = Image.new("RGB", (64, 64), (240, 240, 240))
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    hero_png = buf.getvalue()
+
+    monkeypatch.setenv("PRINT_ASSIST_DISABLE_ML_AUTO_INSTALL", "1")
+    assert inst_mod.mv_adapter_ready(tmp_path) is False
+    assert painter.generate_character_orthographic_views("grinch", hero_png, root=tmp_path) == {}
+
+    # When MV-Adapter IS ready, routes cleanly through `mv_turnaround.generate_consistent_ortho_views`
+    called: dict = {}
+
+    def _fake_mv(prompt: str, hero_png_bytes: bytes, *, steps: int = 24, seed: int = 42, **kw):
+        called["prompt"] = prompt
+        called["steps"] = steps
+        called["seed"] = seed
+        return {"back": hero_png_bytes, "left": hero_png_bytes, "right": hero_png_bytes}
+
+    monkeypatch.setattr(inst_mod, "mv_adapter_ready", lambda root=None: True)
+    monkeypatch.setattr(mv_turnaround, "generate_consistent_ortho_views", _fake_mv)
+    out = painter.generate_character_orthographic_views("grinch", hero_png, steps=8, seed=7, root=tmp_path)
+    assert set(out.keys()) == {"back", "left", "right"}
+    assert called["steps"] == 24
+    assert called["seed"] == 7
+
+
 
 
 

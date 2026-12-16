@@ -13,6 +13,8 @@ interface Props {
   aiBusy?: boolean
   onRunFix: (action: DoctorAction) => void
   onFixAllSafe: () => void
+  onOpenDesign?: (conceptId?: string) => void
+  onOpen3dCheck?: () => void
   onUndo?: () => void
   onRefresh: () => void
 }
@@ -45,18 +47,30 @@ export function PrintDoctor({
   aiBusy,
   onRunFix,
   onFixAllSafe,
+  onOpenDesign,
+  onOpen3dCheck,
   onUndo,
   onRefresh,
 }: Props) {
   const headingId = useId()
   const dialogTitleId = useId()
   const dialogRef = useRef<HTMLDialogElement>(null)
+  const pressedOutsideRef = useRef(false)
   const [sheetOpen, setSheetOpen] = useState(false)
   const [sheetTab, setSheetTab] = useState<'2d' | '3d'>('3d')
   const [sheetLoading, setSheetLoading] = useState(false)
   const [sheetNonce, setSheetNonce] = useState(0)
 
   const openSheet = (tab: '2d' | '3d' = '3d') => {
+    // Prefer opening the spacious full-canvas viewport views (Design / 3D Check) instead of trapping inside a modal!
+    if (tab === '2d' && onOpenDesign) {
+      onOpenDesign(typeof doctor?.metrics?.source_concept_id === 'string' ? doctor.metrics.source_concept_id : undefined)
+      return
+    }
+    if (tab === '3d' && onOpen3dCheck) {
+      onOpen3dCheck()
+      return
+    }
     setSheetTab(tab)
     setSheetNonce((n) => n + 1)
     setSheetLoading(true)
@@ -298,17 +312,30 @@ export function PrintDoctor({
         ref={dialogRef}
         className="sheet-dialog"
         aria-labelledby={dialogTitleId}
+        {...({ closedby: 'any' } as Record<string, string>)}
         onClose={() => setSheetOpen(false)}
-        onClick={(e) => {
-          if (e.target === dialogRef.current) setSheetOpen(false)
+        onPointerDown={(e) => {
+          const dlg = dialogRef.current
+          if (!dlg) return
+          const r = dlg.getBoundingClientRect()
+          pressedOutsideRef.current =
+            e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom
+        }}
+        onPointerUp={(e) => {
+          const dlg = dialogRef.current
+          if (!dlg || !pressedOutsideRef.current) return
+          const r = dlg.getBoundingClientRect()
+          const outside = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom
+          pressedOutsideRef.current = false
+          if (outside) setSheetOpen(false)
         }}
       >
         <div className="sheet-dialog-head">
-          <h2 id={dialogTitleId}>
+          <h1 id={dialogTitleId}>
             {effectiveTab === '2d' && sourceConceptId
               ? `${sourceConceptIs3dDraft ? '3D-Backed' : '2D'} Design Document (${sourceConceptId})${sourceConceptHas4View2d ? ' · 4-View Multi-View Sculpt Reference' : ''}`
               : '3D Model 8-View Check (Front · Back · Left · Right · Hero · Top · Bottom · Spec)'}
-          </h2>
+          </h1>
           <div className="sheet-dialog-acts">
             {sourceConceptId && hasSculpts && (
               <div className="sheet-seg" role="group" aria-label="Switch between 2D Design Document and 3D Model Check">

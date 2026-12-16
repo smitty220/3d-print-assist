@@ -307,6 +307,7 @@ export interface Concept {
   mode?: CreationMode
   image_file?: string
   draft_glb_file?: string
+  has_4view_2d?: boolean
   reference_photos?: string[]
   views?: string[]
   assumptions: string[]
@@ -586,7 +587,11 @@ export const api = {
     summary?: string
     reference_photos?: string[]
     turnaround?: boolean
-  }) => send<Concept>('POST', '/character/design', body),
+    from_concept_id?: string
+    repaint?: boolean
+    style?: string
+    wait_s?: number
+  }) => send<Concept | { status: 'running' | 'done' | 'error'; id?: string; result?: Concept; error?: string }>('POST', '/character/design', body),
   characterJob: (wait_s = 0) =>
     get<{ status: 'idle' | 'running' | 'done' | 'error'; job: MlJob; result: { sculpt?: SculptMesh; tree?: Tree } | Concept | null; error: string }>(`/character/job?wait_s=${wait_s}`),
   characterSculpt: (body: {

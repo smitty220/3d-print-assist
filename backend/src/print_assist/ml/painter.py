@@ -374,106 +374,36 @@ def generate_character_orthographic_views(
     hero_png_bytes: bytes,
     *,
     style: str = "figurine",
-    steps: int = 8,
+    steps: int = 24,
     seed: int = -1,
     on_progress: Callable[[str], None] | None = None,
     root: Path | None = None,
 ) -> dict[str, bytes]:
-    """Synthesize consistent Back, Left Side, and Right Side orthographic views conditioned on the hero PNG
-    using FLUX.1-Kontext (`384x384`, 8 steps) so every Character Mode Design Document shows Front, Back, Left,
-    and Right sides in addition to its engineering/printability views.
+    """Synthesize strictly 3D-consistent Back, Left Side, and Right Side orthographic views conditioned on the
+    hero PNG using 3D-camera-conditioned joint multi-view diffusion (`MV-Adapter`), so every Character Mode
+    Design Document shows consistent Front, Back, Left, and Right sides with zero cross-view hallucinations.
 
-    Uses exact reflection conjugation (`M * R(+90°) * M = R(-90°)`) for the Left Side view so FLUX.1-Kontext
-    always renders true opposite left/right facing profiles while preserving exact asymmetric props & outfits!
+    Never falls back to blind per-view 2D prompt editing (which hallucinates duplicate facing profiles and
+    misplaced asymmetric props); returns `{}` cleanly if the local MV-Adapter runtime is unavailable.
     """
+    from .installer import mv_adapter_ready
+    from .mv_turnaround import MVTurnaroundError, generate_consistent_ortho_views
+
     r = root or ml_root()
-    if not painter_ready(r):
+    if not mv_adapter_ready(r) and (root is not None or os.environ.get("PRINT_ASSIST_DISABLE_ML_AUTO_INSTALL") == "1"):
         return {}
-    cli = sd_cli_path(r)
-    if cli is None:
+    mv_steps = int(steps) if int(steps) >= 16 else 24
+    try:
+        return generate_consistent_ortho_views(
+            prompt=prompt,
+            hero_png_bytes=hero_png_bytes,
+            steps=mv_steps,
+            seed=seed,
+            on_progress=on_progress,
+            root=root,
+        )
+    except MVTurnaroundError:
         return {}
-    pdir = painter_dir(r)
-    subj_raw = (prompt or "character figurine").strip()
-    # Keep subject hint concise so the strict 90°/180° camera directive ALWAYS lands inside CLIP-L's 77-token window!
-    subj = subj_raw[:120].rsplit(" ", 1)[0] if len(subj_raw) > 120 else subj_raw
-    view_sz = 384
-    if style == "flexi":
-        w_v, h_v = 448, 320
-    else:
-        w_v, h_v = view_sz, view_sz
-
-    out: dict[str, bytes] = {}
-    with gpu_job("painting", "Rendering Front/Back/Left/Right views", "Preparing turnaround reference…"):
-        with tempfile.TemporaryDirectory(prefix="pa_ortho_") as td:
-            td_p = Path(td)
-            ref_norm = td_p / "ref_norm.png"
-            ref_mirr = td_p / "ref_mirr.png"
-            with Image.open(io.BytesIO(hero_png_bytes)) as im:
-                rgb = im.convert("RGB")
-                rgb.thumbnail((w_v, h_v), Image.Resampling.LANCZOS)
-                rgb.save(ref_norm, format="PNG")
-                ImageOps.mirror(rgb).save(ref_mirr, format="PNG")
-
-            specs = [
-                (
-                    "back",
-                    ref_norm,
-                    False,
-                    f"Pure 180-degree straight-on back view from directly behind of the exact same figurine in the "
-                    f"reference image ({subj}), matching outfit, colors, sculpted texture, hat/hair, and accessories "
-                    f"from behind, standing squarely on flat ground, plain solid light-gray background, no text.",
-                    "Painting back view (2/4)",
-                    10,
-                    38,
-                ),
-                (
-                    "left",
-                    ref_mirr,
-                    True,
-                    f"Strict 90-degree orthographic side profile view facing directly left (single eye, nose pointing "
-                    f"horizontally left) of the exact same figurine in the reference image ({subj}), matching outfit, "
-                    f"colors, sculpted texture, and props in pure side profile, standing flat on ground, plain solid "
-                    f"light-gray background, no text.",
-                    "Painting left side view (3/4)",
-                    40,
-                    68,
-                ),
-                (
-                    "right",
-                    ref_norm,
-                    False,
-                    f"Strict 90-degree orthographic side profile view facing directly left (single eye, nose pointing "
-                    f"horizontally left) of the exact same figurine in the reference image ({subj}), matching outfit, "
-                    f"colors, sculpted texture, and props in pure side profile, standing flat on ground, plain solid "
-                    f"light-gray background, no text.",
-                    "Painting right side view (4/4)",
-                    70,
-                    96,
-                ),
-            ]
-            for key, ref_p, mirror_back, v_prompt, stage_lbl, p0, p1 in specs:
-                raw_v = _run_sd_cli(
-                    cli=cli,
-                    pdir=pdir,
-                    prompt=v_prompt,
-                    width=w_v,
-                    height=h_v,
-                    steps=steps,
-                    seed=seed,
-                    ref_path=ref_p,
-                    stage_label=stage_lbl,
-                    pct_start=p0,
-                    pct_end=p1,
-                    on_progress=on_progress,
-                )
-                if mirror_back:
-                    with Image.open(io.BytesIO(raw_v)) as vm:
-                        m_buf = io.BytesIO()
-                        ImageOps.mirror(vm.convert("RGB")).save(m_buf, format="PNG")
-                        raw_v = m_buf.getvalue()
-                out[key] = raw_v
-            ml_job_update("Done", 100, "All 4 cardinal views ready")
-    return out
 
 
 def _smoothstep(e0: float | "np.ndarray", e1: float | "np.ndarray", x: "np.ndarray") -> "np.ndarray":
@@ -928,8 +858,10 @@ def _render_ortho_view_panel(
     ph: int,
     *,
     draw_bed_line: bool = True,
+    pre_rgba: Image.Image | None = None,
 ) -> Image.Image:
-    """Frame a single cardinal studio view cleanly into `(pw, ph)` with an optional emerald Z=0 datum line."""
+    """Frame a single cardinal studio view cleanly into `(pw, ph)` with matched subject scale and feet
+    seated flush on the emerald Z=0 datum line so Front, Back, Left, and Right align like CAD projections."""
     import numpy as np
     from PIL import ImageDraw
 
@@ -937,15 +869,54 @@ def _render_ortho_view_panel(
         rgb = im.convert("RGB")
     arr = np.asarray(rgb, dtype=np.float32)
     border = np.concatenate([arr[0, :], arr[-1, :], arr[:, 0], arr[:, -1]], axis=0)
-    bg_rgb = tuple(int(round(v)) for v in np.median(border, axis=0))
-    panel = Image.new("RGB", (pw, ph), bg_rgb)
-    fit = ImageOps.contain(rgb, (pw - 24, ph - 58), Image.Resampling.LANCZOS)
-    ox = (pw - fit.width) // 2
-    oy = (ph - fit.height) // 2 + 12
-    panel.paste(fit, (ox, oy))
+    bg_med = np.median(border, axis=0)
+    bg_rgb = tuple(int(round(v)) for v in bg_med)
+    # Keep studio panels visually unified on a crisp light-neutral backdrop when the border is near-white/gray
+    panel_bg = (236, 238, 242) if (float(bg_med.mean()) >= 195.0 and float(bg_med.max() - bg_med.min()) <= 20.0) else bg_rgb
+    panel = Image.new("RGB", (pw, ph), panel_bg)
+
+    bed_y = ph - 18
+    top_pad = 44
+    max_w = pw - 36
+    max_h = max(48, bed_y - top_pad)
+
+    rgba_subj = pre_rgba
+    if rgba_subj is None:
+        # Fast-path when view is already matted onto a uniform studio backdrop (e.g. MV-Adapter output):
+        # avoid spawning extra neural-matting subprocesses!
+        border_std = float(np.std(border, axis=0).max())
+        if border_std < 3.0:
+            dist = np.linalg.norm(arr - bg_med, axis=-1)
+            fg = dist > 6.0
+            ys = np.where(fg.any(axis=1))[0]
+            xs = np.where(fg.any(axis=0))[0]
+            if len(xs) >= 16 and len(ys) >= 16:
+                x0, x1 = int(xs[0]), int(xs[-1])
+                y0, y1 = int(ys[0]), int(ys[-1])
+                alpha = np.clip((dist - 2.0) / 8.0, 0.0, 1.0)
+                rgba_arr = np.dstack([arr.astype(np.uint8), (alpha * 255.0).astype(np.uint8)])
+                rgba_subj = Image.fromarray(rgba_arr[y0:y1 + 1, x0:x1 + 1], mode="RGBA")
+        if rgba_subj is None:
+            rgba_subj, _ = _extract_clean_subject_rgba(rgb)
+
+    span_x = max(1, rgba_subj.width)
+    span_y = max(1, rgba_subj.height)
+    if span_x >= 20 and span_y >= 20:
+        sc = min(max_w / float(span_x), max_h / float(span_y))
+        sw = max(24, int(round(span_x * sc)))
+        sh = max(24, int(round(span_y * sc)))
+        subj_rs = rgba_subj.resize((sw, sh), Image.Resampling.LANCZOS)
+        ox = (pw - sw) // 2
+        oy = (bed_y - sh) if draw_bed_line else (top_pad + (max_h - sh) // 2)
+        panel.paste(subj_rs, (ox, oy), subj_rs)
+    else:
+        fit = ImageOps.contain(rgb, (max_w, max_h), Image.Resampling.LANCZOS)
+        ox = (pw - fit.width) // 2
+        oy = (bed_y - fit.height) if draw_bed_line else (top_pad + (max_h - fit.height) // 2)
+        panel.paste(fit, (ox, oy))
+
     if draw_bed_line:
         dr = ImageDraw.Draw(panel)
-        bed_y = min(ph - 16, oy + fit.height - 2)
         dr.line([(16, bed_y), (pw - 16, bed_y)], fill=(16, 185, 129), width=3)
     return panel
 
@@ -1042,10 +1013,10 @@ def prepare_quad_turnaround_sheet(
         side_sy = max(1, sy1 - sy0)
         est_d = max(18, int(round(est_h * (side_sx / float(side_sy)))))
 
-        # Row 1: All 4 Cardinal Sides on Z=0
-        sheet.paste(_render_ortho_view_panel(raw_png_bytes, pw, ph, draw_bed_line=True), (0, 0))
+        # Row 1: All 4 Cardinal Sides on Z=0 (reusing pre-matted RGBA for Front & Left Side!)
+        sheet.paste(_render_ortho_view_panel(raw_png_bytes, pw, ph, draw_bed_line=True, pre_rgba=rgba_clean), (0, 0))
         sheet.paste(_render_ortho_view_panel(ortho_views["back"], pw, ph, draw_bed_line=True), (pw, 0))
-        sheet.paste(_render_ortho_view_panel(ortho_views["left"], pw, ph, draw_bed_line=True), (pw * 2, 0))
+        sheet.paste(_render_ortho_view_panel(ortho_views["left"], pw, ph, draw_bed_line=True, pre_rgba=rgba_side), (pw * 2, 0))
         sheet.paste(_render_ortho_view_panel(ortho_views["right"], pw, ph, draw_bed_line=True), (pw * 3, 0))
 
         # Row 2: Z=0 Front Elevation + Z=0 Side Depth Elevation + Overhang Check + Footprint/Print Spec

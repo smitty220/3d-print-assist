@@ -38,6 +38,10 @@ PAINTER_FILES: tuple[tuple[str, str, str, int], ...] = (
 )
 
 HUNYUAN3D_GIT = "https://github.com/Tencent-Hunyuan/Hunyuan3D-2.git"
+MV_ADAPTER_GIT = "https://github.com/huanngzh/MV-Adapter.git"
+MV_ADAPTER_BASE_REPO = "sd2-community/stable-diffusion-2-1-base"
+MV_ADAPTER_REPO = "huanngzh/mv-adapter"
+MV_ADAPTER_WEIGHT = "mvadapter_i2mv_sd21.safetensors"
 TEX_PAINTER_REPO = "tencent/Hunyuan3D-2"
 TEX_PAINTER_SUBFOLDER = "hunyuan3d-paint-v2-0-turbo"
 
@@ -132,6 +136,38 @@ def tex_painter_ready(root: Path | None = None) -> bool:
         "vae/diffusion_pytorch_model.bin",
     )
     return all((tdir / rel).is_file() and (tdir / rel).stat().st_size > 100 for rel in required)
+
+
+def mv_adapter_repo_dir(root: Path | None = None) -> Path:
+    return (root or ml_root()) / "MV-Adapter"
+
+
+def mv_adapter_cache_dir(root: Path | None = None) -> Path:
+    return (root or ml_root()) / "models" / "mv_adapter"
+
+
+def mv_adapter_ready(root: Path | None = None) -> bool:
+    r = root or ml_root()
+    if not sculptor_ready(r):
+        return False
+    repo = mv_adapter_repo_dir(r)
+    if not (repo / "mvadapter" / "pipelines" / "pipeline_mvadapter_i2mv_sd.py").is_file():
+        return False
+    hub = mv_adapter_cache_dir(r) / "hub"
+    base_snaps = hub / f"models--{MV_ADAPTER_BASE_REPO.replace('/', '--')}" / "snapshots"
+    adap_snaps = hub / f"models--{MV_ADAPTER_REPO.replace('/', '--')}" / "snapshots"
+    has_base = base_snaps.is_dir() and any(
+        (snap / "unet" / "diffusion_pytorch_model.safetensors").is_file()
+        and (snap / "vae" / "diffusion_pytorch_model.safetensors").is_file()
+        for snap in base_snaps.iterdir()
+        if snap.is_dir()
+    )
+    has_adap = adap_snaps.is_dir() and any(
+        (snap / MV_ADAPTER_WEIGHT).is_file()
+        for snap in adap_snaps.iterdir()
+        if snap.is_dir()
+    )
+    return has_base and has_adap
 
 
 def _dir_size_gb(path: Path) -> float:
@@ -237,6 +273,7 @@ class EngineInstaller:
         p_ok = painter_ready(r)
         s_ok = sculptor_ready(r)
         tp_ok = tex_painter_ready(r)
+        mv_ok = mv_adapter_ready(r)
         bl = blender_status(r if root is not None else None)
         with self._lock:
             st = self._state.to_dict()
@@ -245,6 +282,7 @@ class EngineInstaller:
             "painter_ready": p_ok,
             "sculptor_ready": s_ok,
             "tex_painter_ready": tp_ok,
+            "mv_adapter_ready": mv_ok,
             "blender_ready": bl["ready"],
             "blender_version": bl["version"],
             "blender_source": bl["source"],
@@ -292,13 +330,20 @@ class EngineInstaller:
             is_ready = lambda: painter_ready(r)  # noqa: E731
         elif component == "tex_painter":
             is_ready = lambda: tex_painter_ready(r)  # noqa: E731
+        elif component == "mv_adapter":
+            is_ready = lambda: mv_adapter_ready(r)  # noqa: E731
         else:
             is_ready = lambda: sculptor_ready(r)  # noqa: E731
         if is_ready():
             return
         if root is not None or os.environ.get("PRINT_ASSIST_DISABLE_ML_AUTO_INSTALL") == "1":
             raise RuntimeError(f"Character Mode {component} assets are not available yet.")
-        self.start_install(("tex_painter",) if component == "tex_painter" else ("painter", "sculptor"))
+        if component == "tex_painter":
+            self.start_install(("tex_painter",))
+        elif component == "mv_adapter":
+            self.start_install(("mv_adapter",))
+        else:
+            self.start_install(("painter", "sculptor"))
         last_msg = ""
         while not is_ready():
             st = self.status(r)
@@ -512,6 +557,39 @@ class EngineInstaller:
             url = f"https://huggingface.co/{TEX_PAINTER_REPO}/resolve/main/{TEX_PAINTER_SUBFOLDER}/{rel}"
             self._download_file(url, target, rel, p0, p1)
 
+    def _install_mv_adapter(self, r: Path, hw: HardwareProfile) -> None:
+        if not sculptor_ready(r):
+            self._install_sculptor(r, hw)
+        repo_dir = mv_adapter_repo_dir(r)
+        if not (repo_dir / "mvadapter" / "pipelines" / "pipeline_mvadapter_i2mv_sd.py").is_file():
+            git = _find_tool("git")
+            if not git:
+                raise RuntimeError("git is required to fetch MV-Adapter multi-view runtime")
+            if repo_dir.exists():
+                shutil.rmtree(repo_dir, ignore_errors=True)
+            self._run_cmd(
+                [git, "clone", "--depth", "1", MV_ADAPTER_GIT, str(repo_dir)],
+                "Downloading MV-Adapter engine",
+                12,
+                "Cloning 3D-consistent multi-view engine…",
+            )
+        py = sculptor_python(r)
+        cache_dir = mv_adapter_cache_dir(r)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        dl_code = (
+            "import os; "
+            f"os.environ['HF_HOME'] = {str(cache_dir)!r}; "
+            "from huggingface_hub import snapshot_download, hf_hub_download; "
+            f"snapshot_download({MV_ADAPTER_BASE_REPO!r}, ignore_patterns=['*.ckpt', '*.bin', '*.onnx', '*.onnx_data', 'flax_*']); "
+            f"hf_hub_download({MV_ADAPTER_REPO!r}, filename={MV_ADAPTER_WEIGHT!r})"
+        )
+        self._run_cmd(
+            [str(py), "-c", dl_code],
+            "Downloading MV-Adapter weights",
+            50,
+            "Fetching SD2.1 + MV-Adapter 3D multi-view weights…",
+        )
+
     def _run(self, components: tuple[str, ...]) -> None:
         r = ml_root()
         r.mkdir(parents=True, exist_ok=True)
@@ -523,6 +601,8 @@ class EngineInstaller:
                 self._install_sculptor(r, hw)
             if "tex_painter" in components:
                 self._install_tex_painter(r, hw)
+            if "mv_adapter" in components:
+                self._install_mv_adapter(r, hw)
             with self._lock:
                 self._state.installing = False
                 self._state.stage = "Ready"

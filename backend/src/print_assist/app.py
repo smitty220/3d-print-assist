@@ -639,11 +639,13 @@ def list_concepts(drawings: bool = True) -> list[dict]:
     """The design's concepts, newest first; `drawings=false` leaves out the SVGs."""
     from .images import inline
 
-    ws().concepts.sync()
-    out = [c.model_dump() for c in reversed(ws().concepts.items)]
+    w = ws()
+    w.concepts.sync()
+    out = [c.model_dump() for c in reversed(w.concepts.items)]
     for c in out:
+        c["has_4view_2d"] = w.concepts.has_multiview(c["id"])
         if drawings:
-            c["svg"] = inline(c["svg"], ws().images)
+            c["svg"] = inline(c["svg"], w.images)
         else:
             c.pop("svg")
     return out
@@ -651,15 +653,16 @@ def list_concepts(drawings: bool = True) -> list[dict]:
 
 @app.get("/api/concepts/{cid}")
 def get_concept(cid: str) -> dict:
-    c = ws().concepts.get(cid)
+    w = ws()
+    c = w.concepts.get(cid)
     if c is None:
-        ws().concepts.sync()
-        c = ws().concepts.get(cid)
+        w.concepts.sync()
+        c = w.concepts.get(cid)
     if c is None:
         raise HTTPException(404, f"No concept {cid!r}")
     from .images import inline
 
-    return c.model_dump() | {"svg": inline(c.svg, ws().images)}
+    return c.model_dump() | {"svg": inline(c.svg, w.images), "has_4view_2d": w.concepts.has_multiview(c.id)}
 
 
 @app.post("/api/concepts")
@@ -1628,7 +1631,7 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
                     body.prompt or body.title,
                     raw_png_bytes,
                     style=resolved_style,
-                    steps=min(8, max(6, body.steps // 2)),
+                    steps=24,
                     seed=body.seed,
                 )
             except Exception:  # noqa: BLE001
