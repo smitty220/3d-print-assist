@@ -314,7 +314,7 @@ export default function App() {
       })
       api.mlStatus().then(setMlStatus).catch(() => {})
       if (res?.status === 'running') {
-        for (let i = 0; i < 120; i++) {
+        for (let i = 0; i < 240; i++) {
           const st = await api.characterJob(5)
           api.mlStatus().then(setMlStatus).catch(() => {})
           if (st.status === 'done') {

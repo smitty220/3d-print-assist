@@ -1633,7 +1633,7 @@ def create_character_design(body: CharacterDesignIn, x_actor: str = Header(defau
                     body.prompt or body.title,
                     raw_png_bytes,
                     style=resolved_style,
-                    steps=24,
+                    steps=4,
                     seed=body.seed,
                 )
             except Exception:  # noqa: BLE001

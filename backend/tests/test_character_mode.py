@@ -1532,19 +1532,20 @@ def test_character_sculpt_passes_all_four_2d_ortho_views_in_verified_hunyuan_ord
 
 
 def test_mv_adapter_turnaround_routing_and_status(tmp_path: Path, monkeypatch):
-    """Verify `generate_character_orthographic_views` delegates to 3D-camera-conditioned `mv_turnaround`
-    (never blind per-view FLUX edits), clamps low FLUX step counts up to MV-Adapter's default 24 steps,
-    and `/api/ml/status` exposes `mv_adapter_ready`."""
+    """Verify `generate_character_orthographic_views` delegates to 3D-camera-controlled `mv_turnaround`
+    (Qwen-Image-Edit-2511 + Multiple-Angles + 4-step Lightning, never blind per-view FLUX edits),
+    normalizes step counts to 4..8, and `/api/ml/status` exposes `mv_adapter_ready` & `qwen_mv_ready`."""
     from print_assist.ml import installer as inst_mod
     from print_assist.ml import mv_turnaround, painter
 
     app_module.reset(tmp_path)
     c = TestClient(app_module.app)
     st = c.get("/api/ml/status").json()
-    assert "mv_adapter_ready" in st
+    assert "mv_adapter_ready" in st and "qwen_mv_ready" in st
     assert isinstance(st["mv_adapter_ready"], bool)
+    assert st["qwen_mv_ready"] == st["mv_adapter_ready"]
 
-    # When MV-Adapter is not installed on an isolated root, returns {} cleanly without invoking sd-cli
+    # When multi-view engine is not installed on an isolated root, returns {} cleanly without invoking sd-cli
     im = Image.new("RGB", (64, 64), (240, 240, 240))
     buf = io.BytesIO()
     im.save(buf, format="PNG")
@@ -1554,10 +1555,10 @@ def test_mv_adapter_turnaround_routing_and_status(tmp_path: Path, monkeypatch):
     assert inst_mod.mv_adapter_ready(tmp_path) is False
     assert painter.generate_character_orthographic_views("grinch", hero_png, root=tmp_path) == {}
 
-    # When MV-Adapter IS ready, routes cleanly through `mv_turnaround.generate_consistent_ortho_views`
+    # When multi-view engine IS ready, routes cleanly through `mv_turnaround.generate_consistent_ortho_views`
     called: dict = {}
 
-    def _fake_mv(prompt: str, hero_png_bytes: bytes, *, steps: int = 24, seed: int = 42, **kw):
+    def _fake_mv(prompt: str, hero_png_bytes: bytes, *, steps: int = 4, seed: int = 42, **kw):
         called["prompt"] = prompt
         called["steps"] = steps
         called["seed"] = seed
@@ -1565,9 +1566,9 @@ def test_mv_adapter_turnaround_routing_and_status(tmp_path: Path, monkeypatch):
 
     monkeypatch.setattr(inst_mod, "mv_adapter_ready", lambda root=None: True)
     monkeypatch.setattr(mv_turnaround, "generate_consistent_ortho_views", _fake_mv)
-    out = painter.generate_character_orthographic_views("grinch", hero_png, steps=8, seed=7, root=tmp_path)
+    out = painter.generate_character_orthographic_views("grinch", hero_png, steps=24, seed=7, root=tmp_path)
     assert set(out.keys()) == {"back", "left", "right"}
-    assert called["steps"] == 24
+    assert called["steps"] == 4
     assert called["seed"] == 7
 
 

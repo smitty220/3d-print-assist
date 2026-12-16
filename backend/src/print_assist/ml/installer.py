@@ -38,10 +38,26 @@ PAINTER_FILES: tuple[tuple[str, str, str, int], ...] = (
 )
 
 HUNYUAN3D_GIT = "https://github.com/Tencent-Hunyuan/Hunyuan3D-2.git"
-MV_ADAPTER_GIT = "https://github.com/huanngzh/MV-Adapter.git"
-MV_ADAPTER_BASE_REPO = "sd2-community/stable-diffusion-2-1-base"
-MV_ADAPTER_REPO = "huanngzh/mv-adapter"
-MV_ADAPTER_WEIGHT = "mvadapter_i2mv_sd21.safetensors"
+# Verified public Apache-2.0 / ungated downloads for Qwen-Image-Edit-2511 + fal Multiple-Angles + 4-step Lightning
+# Tuple: (hf_repo, remote_name, local_rel_path, approx_mb_for_progress_weight)
+QWEN_MV_FILES: tuple[tuple[str, str, str, int], ...] = (
+    ("unsloth/Qwen-Image-Edit-2511-GGUF", "qwen-image-edit-2511-Q4_0.gguf", "qwen-image-edit-2511-Q4_0.gguf", 11853),
+    ("unsloth/Qwen2.5-VL-7B-Instruct-GGUF", "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf", "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf", 4683),
+    ("unsloth/Qwen2.5-VL-7B-Instruct-GGUF", "mmproj-F16.gguf", "mmproj-F16.gguf", 1354),
+    ("Qwen/Qwen-Image-Edit-2511", "vae/diffusion_pytorch_model.safetensors", "qwen_image_vae.safetensors", 254),
+    (
+        "fal/Qwen-Image-Edit-2511-Multiple-Angles-LoRA",
+        "qwen-image-edit-2511-multiple-angles-lora.safetensors",
+        "loras/qwen-image-edit-2511-multiple-angles-lora.safetensors",
+        295,
+    ),
+    (
+        "lightx2v/Qwen-Image-Edit-2511-Lightning",
+        "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors",
+        "loras/Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors",
+        850,
+    ),
+)
 TEX_PAINTER_REPO = "tencent/Hunyuan3D-2"
 TEX_PAINTER_SUBFOLDER = "hunyuan3d-paint-v2-0-turbo"
 
@@ -138,36 +154,24 @@ def tex_painter_ready(root: Path | None = None) -> bool:
     return all((tdir / rel).is_file() and (tdir / rel).stat().st_size > 100 for rel in required)
 
 
-def mv_adapter_repo_dir(root: Path | None = None) -> Path:
-    return (root or ml_root()) / "MV-Adapter"
+def qwen_mv_dir(root: Path | None = None) -> Path:
+    return (root or ml_root()) / "models" / "qwen_mv"
 
 
-def mv_adapter_cache_dir(root: Path | None = None) -> Path:
-    return (root or ml_root()) / "models" / "mv_adapter"
+def qwen_mv_ready(root: Path | None = None) -> bool:
+    r = root or ml_root()
+    if sd_cli_path(r) is None:
+        return False
+    qdir = qwen_mv_dir(r)
+    return all(
+        (qdir / rel).is_file() and (qdir / rel).stat().st_size > 1024
+        for _, _, rel, _ in QWEN_MV_FILES
+    )
 
 
 def mv_adapter_ready(root: Path | None = None) -> bool:
-    r = root or ml_root()
-    if not sculptor_ready(r):
-        return False
-    repo = mv_adapter_repo_dir(r)
-    if not (repo / "mvadapter" / "pipelines" / "pipeline_mvadapter_i2mv_sd.py").is_file():
-        return False
-    hub = mv_adapter_cache_dir(r) / "hub"
-    base_snaps = hub / f"models--{MV_ADAPTER_BASE_REPO.replace('/', '--')}" / "snapshots"
-    adap_snaps = hub / f"models--{MV_ADAPTER_REPO.replace('/', '--')}" / "snapshots"
-    has_base = base_snaps.is_dir() and any(
-        (snap / "unet" / "diffusion_pytorch_model.safetensors").is_file()
-        and (snap / "vae" / "diffusion_pytorch_model.safetensors").is_file()
-        for snap in base_snaps.iterdir()
-        if snap.is_dir()
-    )
-    has_adap = adap_snaps.is_dir() and any(
-        (snap / MV_ADAPTER_WEIGHT).is_file()
-        for snap in adap_snaps.iterdir()
-        if snap.is_dir()
-    )
-    return has_base and has_adap
+    """Backward-compatible readiness check for the Character Mode 3D-consistent multi-view turnaround engine."""
+    return qwen_mv_ready(root)
 
 
 def _dir_size_gb(path: Path) -> float:
@@ -283,6 +287,7 @@ class EngineInstaller:
             "sculptor_ready": s_ok,
             "tex_painter_ready": tp_ok,
             "mv_adapter_ready": mv_ok,
+            "qwen_mv_ready": mv_ok,
             "blender_ready": bl["ready"],
             "blender_version": bl["version"],
             "blender_source": bl["source"],
@@ -558,37 +563,23 @@ class EngineInstaller:
             self._download_file(url, target, rel, p0, p1)
 
     def _install_mv_adapter(self, r: Path, hw: HardwareProfile) -> None:
-        if not sculptor_ready(r):
-            self._install_sculptor(r, hw)
-        repo_dir = mv_adapter_repo_dir(r)
-        if not (repo_dir / "mvadapter" / "pipelines" / "pipeline_mvadapter_i2mv_sd.py").is_file():
-            git = _find_tool("git")
-            if not git:
-                raise RuntimeError("git is required to fetch MV-Adapter multi-view runtime")
-            if repo_dir.exists():
-                shutil.rmtree(repo_dir, ignore_errors=True)
-            self._run_cmd(
-                [git, "clone", "--depth", "1", MV_ADAPTER_GIT, str(repo_dir)],
-                "Downloading MV-Adapter engine",
-                12,
-                "Cloning 3D-consistent multi-view engine…",
-            )
-        py = sculptor_python(r)
-        cache_dir = mv_adapter_cache_dir(r)
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        dl_code = (
-            "import os; "
-            f"os.environ['HF_HOME'] = {str(cache_dir)!r}; "
-            "from huggingface_hub import snapshot_download, hf_hub_download; "
-            f"snapshot_download({MV_ADAPTER_BASE_REPO!r}, ignore_patterns=['*.ckpt', '*.bin', '*.onnx', '*.onnx_data', 'flax_*']); "
-            f"hf_hub_download({MV_ADAPTER_REPO!r}, filename={MV_ADAPTER_WEIGHT!r})"
-        )
-        self._run_cmd(
-            [str(py), "-c", dl_code],
-            "Downloading MV-Adapter weights",
-            50,
-            "Fetching SD2.1 + MV-Adapter 3D multi-view weights…",
-        )
+        if sd_cli_path(r) is None:
+            self._install_painter(r, hw)
+        qdir = qwen_mv_dir(r)
+        qdir.mkdir(parents=True, exist_ok=True)
+        total_mb = sum(weight for _, _, _, weight in QWEN_MV_FILES) or 1
+        cursor = 5.0
+        span = 93.0
+        for repo, remote_name, rel, weight_mb in QWEN_MV_FILES:
+            p0 = cursor
+            p1 = cursor + span * (weight_mb / total_mb)
+            cursor = p1
+            target = qdir / rel
+            if target.is_file() and target.stat().st_size > 1024:
+                self._update("Preparing multi-view model", int(round(p1)), f"{Path(rel).name} already downloaded")
+                continue
+            url = f"https://huggingface.co/{repo}/resolve/main/{remote_name}"
+            self._download_file(url, target, Path(rel).name, p0, p1)
 
     def _run(self, components: tuple[str, ...]) -> None:
         r = ml_root()

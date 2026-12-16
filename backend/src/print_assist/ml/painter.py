@@ -374,17 +374,18 @@ def generate_character_orthographic_views(
     hero_png_bytes: bytes,
     *,
     style: str = "figurine",
-    steps: int = 24,
+    steps: int = 4,
     seed: int = -1,
     on_progress: Callable[[str], None] | None = None,
     root: Path | None = None,
 ) -> dict[str, bytes]:
-    """Synthesize strictly 3D-consistent Back, Left Side, and Right Side orthographic views conditioned on the
-    hero PNG using 3D-camera-conditioned joint multi-view diffusion (`MV-Adapter`), so every Character Mode
-    Design Document shows consistent Front, Back, Left, and Right sides with zero cross-view hallucinations.
+    """Synthesize studio-grade, strictly 3D-consistent Back, Left Side, and Right Side orthographic views
+    conditioned on the hero PNG using `Qwen-Image-Edit-2511` + fal `Multiple-Angles` LoRA + 4-step Lightning,
+    so every Character Mode Design Document shows consistent Front, Back, Left, and Right sides with zero
+    cross-view hallucinations and crisp eyes/hands/fur.
 
-    Never falls back to blind per-view 2D prompt editing (which hallucinates duplicate facing profiles and
-    misplaced asymmetric props); returns `{}` cleanly if the local MV-Adapter runtime is unavailable.
+    Never falls back to blind per-view 2D prompt editing; returns `{}` cleanly if the local multi-view
+    runtime is unavailable.
     """
     from .installer import mv_adapter_ready
     from .mv_turnaround import MVTurnaroundError, generate_consistent_ortho_views
@@ -392,7 +393,7 @@ def generate_character_orthographic_views(
     r = root or ml_root()
     if not mv_adapter_ready(r) and (root is not None or os.environ.get("PRINT_ASSIST_DISABLE_ML_AUTO_INSTALL") == "1"):
         return {}
-    mv_steps = int(steps) if int(steps) >= 16 else 24
+    mv_steps = int(steps) if 4 <= int(steps) <= 8 else 4
     try:
         return generate_consistent_ortho_views(
             prompt=prompt,
@@ -1240,7 +1241,7 @@ def _try_neural_rmbg_alpha(rgb_im: Image.Image) -> Image.Image | None:
             in_p = Path(td) / "in.png"
             out_p = Path(td) / "alpha.png"
             rgb_im.convert("RGB").save(in_p, format="PNG")
-            kw: dict = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "timeout": 35}
+            kw: dict = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "timeout": 60}
             if sys.platform == "win32":
                 kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             rc = subprocess.run([str(py), "-c", script, str(onnx_p), str(in_p), str(out_p)], **kw).returncode
