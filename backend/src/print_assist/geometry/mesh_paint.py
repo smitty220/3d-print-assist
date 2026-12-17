@@ -1123,15 +1123,15 @@ def bucket_fill_triangles(
 # ---------------------------------------------------------------------------
 
 
-def _rasterize_ortho_faces(
+def _rasterize_faces_and_depth(
     u: np.ndarray,
     v: np.ndarray,
     depth: np.ndarray,
     tris: np.ndarray,
     width: int,
     height: int,
-) -> np.ndarray:
-    """Fast vectorized orthographic Z-buffer returning `face_id [height, width] int32` (-1 = background)."""
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fast vectorized Z-buffer returning `(face_id [H, W] int32, zbuf [H, W] float32)`."""
     fbuf = np.full((height, width), -1, dtype=np.int32)
     zbuf = np.full((height, width), np.inf, dtype=np.float32)
     sx, sy, sz = u[tris].astype(np.float32), v[tris].astype(np.float32), depth[tris].astype(np.float32)
@@ -1198,14 +1198,27 @@ def _rasterize_ortho_faces(
             py, px, fz = py[near], px[near], fz[near]
             zbuf[py, px] = fz
             fbuf[py, px] = ti
+    return fbuf, zbuf
+
+
+def _rasterize_ortho_faces(
+    u: np.ndarray,
+    v: np.ndarray,
+    depth: np.ndarray,
+    tris: np.ndarray,
+    width: int,
+    height: int,
+) -> np.ndarray:
+    """Compatibility wrapper returning `face_id [height, width] int32` (-1 = background)."""
+    fbuf, _ = _rasterize_faces_and_depth(u, v, depth, tris, width, height)
     return fbuf
 
 
 def _extract_autopaint_view_fg(img_path) -> tuple[np.ndarray, np.ndarray]:
-    """Extract shadow-free foreground mask + rim-inpainted RGB from an orthographic concept view in ~1s pure NumPy.
+    """Extract shadow-free foreground mask + rim-inpainted RGB from a concept view in ~1s pure NumPy.
 
-    Models each row's studio backdrop gradient from outer left/right margins and excludes soft cool/neutral
-    cast floor shadows (`grad < 19`, `lum > 108`) while preserving crisp white fur, cream trim, and sharp object rims.
+    Models each row's studio backdrop gradient from outer left/right margins plus upper-wall white reference,
+    and strips cast floor shadows (`Y_norm > 0.80`) + enclosed leg-gap floor cutouts without eating fur coat hems.
     """
     from PIL import Image
     from scipy import ndimage
@@ -1216,6 +1229,7 @@ def _extract_autopaint_view_fg(img_path) -> tuple[np.ndarray, np.ndarray]:
     rgb = rgba[..., :3]
     alpha = rgba[..., 3]
     H, W, _ = rgb.shape
+    used_studio_seg = False
 
     if float((alpha < 200).mean()) > 0.08:
         fg = _fill_enclosed_alpha_holes(alpha) > 128.0
@@ -1223,57 +1237,66 @@ def _extract_autopaint_view_fg(img_path) -> tuple[np.ndarray, np.ndarray]:
         border = np.concatenate([rgb[0, :], rgb[-1, :], rgb[:, 0], rgb[:, -1]], axis=0)
         bg_flat = np.median(border, axis=0)
         border_std = float(np.std(border, axis=0).max())
-        if border_std < 2.5:
+        if border_std < 2.2:
             dist = np.linalg.norm(rgb - bg_flat, axis=-1)
             fg = _fill_enclosed_alpha_holes((dist > 8.0).astype(np.float32) * 255.0) > 128.0
         else:
+            used_studio_seg = True
             m = max(3, min(14, W // 32))
             left_m = np.median(rgb[:, :m, :], axis=1)
             right_m = np.median(rgb[:, -m:, :], axis=1)
             t_x = np.linspace(0.0, 1.0, W, dtype=np.float32)[None, :, None]
             bg_2d = left_m[:, None, :] * (1.0 - t_x) + right_m[:, None, :] * t_x
 
-            dist = np.linalg.norm(rgb - bg_2d, axis=-1)
+            top_bg = np.median(
+                np.concatenate([rgb[:max(4, H // 8), :m, :], rgb[:max(4, H // 8), -m:, :]], axis=1),
+                axis=(0, 1),
+            )
+            dist = np.minimum(
+                np.linalg.norm(rgb - bg_2d, axis=-1),
+                np.linalg.norm(rgb - top_bg[None, None, :], axis=-1),
+            )
             bg_chroma = (bg_2d[..., 0] + bg_2d[..., 1]) * 0.5 - bg_2d[..., 2]
             px_chroma = (rgb[..., 0] + rgb[..., 1]) * 0.5 - rgb[..., 2]
             warm_shift = np.abs(px_chroma - bg_chroma)
 
             sat = rgb.max(axis=-1) - rgb.min(axis=-1)
             lum = rgb.mean(axis=-1)
-            bg_lum = bg_2d.mean(axis=-1)
+            bg_lum = np.maximum(bg_2d.mean(axis=-1), float(top_bg.mean()) - 6.0)
             Y_norm = (np.arange(H, dtype=np.float32) / max(1.0, H - 1))[:, None]
 
             gy, gx = np.gradient(ndimage.gaussian_filter(lum, sigma=0.8))
             grad = np.hypot(gx, gy)
 
-            cool_or_neutral = (rgb[..., 2] >= rgb[..., 0] - 6.0) & (rgb[..., 1] <= rgb[..., 2] + 8.0) & (sat < 58.0)
-            cool_blue_shadow = (rgb[..., 2] >= rgb[..., 0] + 5.0) & (rgb[..., 2] >= rgb[..., 1] + 2.0) & (sat < 62.0)
+            cool_or_neutral = ((rgb[..., 2] >= rgb[..., 0] - 6.0) & (sat < 62.0)) | (sat < 22.0)
             is_floor_shadow = (
-                ((Y_norm > 0.70) & cool_or_neutral & (lum > 78.0) & (lum <= bg_lum + 10.0) & (grad < 28.0))
-                | ((Y_norm > 0.82) & cool_blue_shadow & (lum > 48.0) & (lum <= bg_lum + 10.0))
+                ((Y_norm > 0.80) & cool_or_neutral & (lum > 52.0) & (lum <= bg_lum + 10.0) & (grad < 30.0))
+                | ((Y_norm > 0.89) & (sat < 30.0) & (lum > 115.0) & (grad < 26.0))
             )
             is_wall_halo = (sat < 14.0) & (warm_shift < 7.5) & (np.abs(lum - bg_lum) < 28.0) & (dist < 38.0) & (grad < 16.0)
             is_bg_cand = (dist < 14.0) | is_wall_halo | is_floor_shadow
 
             lbl, n_lbl = ndimage.label(is_bg_cand)
             b_lbls = set(np.unique(np.concatenate([lbl[0, :], lbl[-1, :], lbl[:, 0], lbl[:, -1]])).tolist()) - {0}
-            # Also exclude any enclosed cool-tinted studio floor pocket between legs/boots near bottom (`y_max >= 0.88*H`)
-            min_gap_area = max(120, int(0.0025 * H * W))
+            min_gap_area = max(100, int(0.002 * H * W))
             for li in range(1, n_lbl + 1):
                 if li in b_lbls:
                     continue
                 ys_l, xs_l = np.nonzero(lbl == li)
-                if len(ys_l) >= min_gap_area and int(ys_l.max()) >= int(0.88 * H):
+                if len(ys_l) >= min_gap_area and int(ys_l.max()) >= int(0.86 * H):
                     m_rgb = rgb[ys_l, xs_l].mean(axis=0)
-                    if float(m_rgb[2]) >= float(m_rgb[0]) + 3.0 and float(m_rgb.mean()) < 246.0:
+                    if (float(m_rgb[2]) >= float(m_rgb[0]) - 3.0) and float(m_rgb.mean()) < 247.0:
                         b_lbls.add(li)
             ext_bg = np.isin(lbl, list(b_lbls))
             raw_fg = ~ext_bg
             healed_fg = _fill_enclosed_alpha_holes(raw_fg.astype(np.float32) * 255.0) > 128.0
-            # Keep healed holes ONLY above the stance/leg gap zone (`y < 0.74 * H`, e.g. white eyes/teeth/buttons)
-            leg_zone = (Y_norm >= 0.74) & (~raw_fg)
+            leg_zone = (Y_norm >= 0.78) & (~raw_fg)
             fg = healed_fg & (~leg_zone)
 
+    if used_studio_seg:
+        fg_o = ndimage.binary_opening(fg, iterations=1)
+        if int(fg_o.sum()) > 100:
+            fg = fg_o
     fl, nf = ndimage.label(fg)
     if nf > 1:
         sizes = ndimage.sum(fg, fl, range(1, nf + 1))
@@ -1402,8 +1425,8 @@ def _compute_autopaint_pixel_costs(
     fg_2d: np.ndarray,
     pal_rgb: np.ndarray,
     roles: list[str],
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute shading-invariant per-pixel assignment cost `[H, W, K]` + interior edge confidence `[H, W]`."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute shading-invariant per-pixel assignment cost `[H, W, K]`, interior confidence `[H, W]`, and Lab `[H, W, 3]`."""
     from scipy import ndimage
 
     H, W, _ = rgb_img.shape
@@ -1414,9 +1437,14 @@ def _compute_autopaint_pixel_costs(
 
     pure_white_2d = fg_2d & (L_hw > 83.0) & (C_hw < 17.5)
     rich_gold_2d = fg_2d & (C_hw > 37.5) & (b_hw > 25.0) & (np.abs(a_hw) < 22.0)
-    near_white = ndimage.distance_transform_edt(~pure_white_2d) <= 18.0 if np.any(pure_white_2d) else np.zeros((H, W), dtype=bool)
+    fur_rad = max(24.0, 0.046 * float(max(H, W)))
+    near_white = ndimage.distance_transform_edt(~pure_white_2d) <= fur_rad if np.any(pure_white_2d) else np.zeros((H, W), dtype=bool)
     near_gold = ndimage.distance_transform_edt(~rich_gold_2d) <= 8.0 if np.any(rich_gold_2d) else np.zeros((H, W), dtype=bool)
-    warm_fur_shadow = (near_white & (~near_gold) & (L_hw > 48.0) & (C_hw < 36.0)).reshape(-1)
+    warm_fur_shadow = (near_white & (~near_gold) & (L_hw > 46.0) & (C_hw < 37.5)).reshape(-1)
+
+    jet_black_2d = fg_2d & (L_hw < 24.0) & (C_hw < 14.0)
+    near_black = ndimage.distance_transform_edt(~jet_black_2d) <= 7.0 if np.any(jet_black_2d) else np.zeros((H, W), dtype=bool)
+    glossy_black_spec = (near_black & (~near_white) & (C_hw < 16.0) & (L_hw < 78.0)).reshape(-1)
 
     L, a, b, C = L_hw.reshape(-1), a_hw.reshape(-1), b_hw.reshape(-1), C_hw.reshape(-1)
     pal_lab = rgb_to_lab(pal_rgb)
@@ -1429,11 +1457,13 @@ def _compute_autopaint_pixel_costs(
 
         if role == "black":
             c_cost = L * 1.18 + np.maximum(0.0, C - 10.0) * 2.8
-            c_cost = np.where((L > 42.0) | (C > 22.0), c_cost + 90.0, c_cost)
+            c_cost = np.where((L > 44.0) & (~glossy_black_spec), c_cost + 90.0, c_cost)
+            c_cost = np.where(C > 22.0, c_cost + 90.0, c_cost)
+            c_cost = np.where(glossy_black_spec, c_cost * 0.42, c_cost)
             costs[:, k] = c_cost.astype(np.float32)
         elif role == "white":
             c_cost = np.abs(94.0 - L) * 0.42 + np.maximum(0.0, C - 10.0) * 1.55
-            c_cost = np.where((L < 43.0) | (C > 35.5), c_cost + 80.0, c_cost)
+            c_cost = np.where((L < 43.0) | (C > 35.5) | glossy_black_spec, c_cost + 85.0, c_cost)
             c_cost = np.where(warm_fur_shadow, c_cost * 0.45, c_cost)
             costs[:, k] = c_cost.astype(np.float32)
         else:
@@ -1459,92 +1489,452 @@ def _compute_autopaint_pixel_costs(
     edge_2d[:, :-1] |= lbl_2d[:, 1:] != lbl_2d[:, :-1]
     edge_2d[1:, :] |= lbl_2d[1:, :] != lbl_2d[:-1, :]
     edge_2d[:-1, :] |= lbl_2d[1:, :] != lbl_2d[:-1, :]
-    edge_2d |= ~fg_2d
+    fg_core = ndimage.binary_erosion(fg_2d, iterations=2)
+    if int(fg_core.sum()) < 32:
+        fg_core = fg_2d
+    edge_2d |= ~fg_core
     dist_edge = ndimage.distance_transform_edt(~edge_2d).astype(np.float32)
-    pix_conf = np.clip(0.08 + 0.92 * (dist_edge / 3.2), 0.08, 1.0)
-    pix_conf[~fg_2d] = 0.04
-    return costs_hw, pix_conf
+    pix_conf = np.clip(0.06 + 0.94 * (dist_edge / 3.5), 0.06, 1.0)
+    # Zero confidence outside eroded 2D silhouette so 3D rim overshoot never samples studio floor/background!
+    pix_conf[~fg_core] = 0.0
+    return costs_hw, pix_conf, lab_hw
+
+
+def _compute_3d_surface_relief(
+    points: np.ndarray,
+    tris: np.ndarray,
+    f1: np.ndarray,
+    f2: np.ndarray,
+    fn: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute signed per-triangle 3D local protrusion `tri_h` (mm, >0 ridge/dome, <0 groove/cavity) & edge concavity."""
+    n_verts = len(points)
+    n_faces = len(tris)
+    if n_verts == 0 or n_faces == 0:
+        return np.zeros(n_faces, dtype=np.float32), np.zeros(len(f1), dtype=np.float32), np.zeros(n_faces, dtype=np.float32)
+
+    v_adj_sum = np.zeros((n_verts, 3), dtype=np.float64)
+    v_adj_cnt = np.zeros(n_verts, dtype=np.float64)
+    edges = np.vstack([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+    cur = points.copy()
+    for _ in range(14):
+        v_adj_sum.fill(0.0)
+        v_adj_cnt.fill(0.0)
+        np.add.at(v_adj_sum, edges[:, 0], cur[edges[:, 1]])
+        np.add.at(v_adj_sum, edges[:, 1], cur[edges[:, 0]])
+        np.add.at(v_adj_cnt, edges[:, 0], 1.0)
+        np.add.at(v_adj_cnt, edges[:, 1], 1.0)
+        cur = 0.35 * cur + 0.65 * (v_adj_sum / np.maximum(v_adj_cnt[:, None], 1.0))
+
+    vn = np.zeros((n_verts, 3), dtype=np.float64)
+    np.add.at(vn, tris[:, 0], fn)
+    np.add.at(vn, tris[:, 1], fn)
+    np.add.at(vn, tris[:, 2], fn)
+    vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-12)
+
+    v_h = np.einsum("ij,ij->i", points - cur, vn)
+    tri_h = v_h[tris].mean(axis=1).astype(np.float32)
+
+    if len(f1) == 0:
+        return tri_h, np.zeros(0, dtype=np.float32), np.zeros(n_faces, dtype=np.float32)
+    tri_c = points[tris].mean(axis=1)
+    e_vec = tri_c[f2] - tri_c[f1]
+    e_dir = e_vec / np.maximum(np.linalg.norm(e_vec, axis=1, keepdims=True), 1e-9)
+    conc = np.einsum("ij,ij->i", fn[f1] - fn[f2], e_dir).astype(np.float32)
+    face_valley = np.zeros(n_faces, dtype=np.float32)
+    np.maximum.at(face_valley, f1, np.maximum(0.0, conc))
+    np.maximum.at(face_valley, f2, np.maximum(0.0, conc))
+    return tri_h, conc, face_valley
+
+
+def _project_points_persp(
+    pts: np.ndarray,
+    yaw_d: float,
+    pitch_d: float,
+    persp_k: float,
+    center_3d: np.ndarray,
+    radius_3d: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Project 3D points with perspective foreshortening `persp_k` (`0.0` = orthographic, `0.30` ≈ studio perspective)."""
+    yr, pr = math.radians(yaw_d), math.radians(pitch_d)
+    fwd = np.array([math.sin(yr) * math.cos(pr), math.cos(yr) * math.cos(pr), math.sin(pr)], dtype=np.float64)
+    fwd /= np.linalg.norm(fwd)
+    right = np.cross(fwd, np.array([0.0, 0.0, 1.0], dtype=np.float64))
+    right /= np.linalg.norm(right)
+    up = np.cross(right, fwd)
+    up /= np.linalg.norm(up)
+
+    rel = pts - center_3d[None, :]
+    x_c = rel @ right
+    y_c = -(rel @ up)
+    z_c = rel @ fwd
+    if persp_k > 1e-4:
+        denom = np.maximum(0.25, 1.0 + persp_k * (z_c / max(1e-6, radius_3d)))
+        u = x_c / denom
+        v = y_c / denom
+    else:
+        u, v = x_c, y_c
+    return u, v, z_c, fwd
+
+
+def _vertical_silhouette_groove_dtw(
+    sil_3d: np.ndarray,
+    edge_3d: np.ndarray,
+    fg_2d: np.ndarray,
+    edge_2d: np.ndarray,
+) -> np.ndarray:
+    """1D Monotonic Vertical Dynamic Time Warping (`dv_1d[y]` in pixels) matching 3D vs 2D horizontal band profiles."""
+    from scipy import ndimage
+
+    H, W = sil_3d.shape
+    ys3 = np.nonzero(sil_3d.any(axis=1))[0]
+    ys2 = np.nonzero(fg_2d.any(axis=1))[0]
+    if len(ys3) < 20 or len(ys2) < 20:
+        return np.zeros(H, dtype=np.float32)
+
+    y3_0, y3_1 = int(ys3[0]), int(ys3[-1])
+    y2_0, y2_1 = int(ys2[0]), int(ys2[-1])
+    N = 128
+
+    def _build_profile(mask: np.ndarray, edg: np.ndarray, r0: int, r1: int) -> np.ndarray:
+        rows = np.linspace(r0, r1, N)
+        prof = np.zeros((N, 4), dtype=np.float32)
+        for i, rf in enumerate(rows):
+            ri = int(np.clip(round(rf), 0, H - 1))
+            xs = np.nonzero(mask[ri])[0]
+            if len(xs) > 0:
+                x0_n = float(xs[0]) / W
+                x1_n = float(xs[-1]) / W
+                w_n = float(len(xs)) / W
+            else:
+                x0_n, x1_n, w_n = 0.5, 0.5, 0.0
+            e_n = float(edg[max(0, ri - 1):min(H, ri + 2), :].mean()) * 4.0
+            prof[i] = [x0_n, x1_n, w_n, e_n]
+        for c in range(4):
+            prof[:, c] = ndimage.gaussian_filter1d(prof[:, c], sigma=1.2)
+            sd = float(prof[:, c].std())
+            if sd > 1e-4:
+                prof[:, c] = (prof[:, c] - float(prof[:, c].mean())) / sd
+        return prof
+
+    p3 = _build_profile(sil_3d, edge_3d, y3_0, y3_1)
+    p2 = _build_profile(fg_2d, edge_2d, y2_0, y2_1)
+    if float(np.abs(p3).max()) < 1e-3 or float(np.abs(p2).max()) < 1e-3:
+        return np.zeros(H, dtype=np.float32)
+
+    weights = np.array([1.0, 1.0, 1.35, 1.15], dtype=np.float32)
+    diff = (p3[:, None, :] - p2[None, :, :]) * weights[None, None, :]
+    cost_mat = np.sum(diff * diff, axis=-1)
+    idx_n = np.arange(N, dtype=np.float32)
+    cost_mat += 0.0022 * ((idx_n[:, None] - idx_n[None, :]) ** 2)
+
+    INF = 1e12
+    dp = np.full((N, N), INF, dtype=np.float64)
+    back = np.zeros((N, N, 2), dtype=np.int32)
+    dp[0, 0] = float(cost_mat[0, 0])
+    transitions = [(1, 1, 0.0), (1, 2, 0.35), (2, 1, 0.35), (2, 3, 0.45), (3, 2, 0.45)]
+
+    for i in range(N):
+        j_lo = max(0, i - 28)
+        j_hi = min(N, i + 29)
+        for j in range(j_lo, j_hi):
+            cur_v = dp[i, j]
+            if cur_v >= INF * 0.5:
+                continue
+            for di, dj, step_pen in transitions:
+                ni, nj = i + di, j + dj
+                if ni < N and nj < N and abs(ni - nj) <= 28:
+                    nv = cur_v + float(cost_mat[ni, nj]) * 0.5 * (di + dj) + step_pen
+                    if nv < dp[ni, nj]:
+                        dp[ni, nj] = nv
+                        back[ni, nj] = [i, j]
+
+    if dp[N - 1, N - 1] >= INF * 0.5:
+        return np.zeros(H, dtype=np.float32)
+
+    pts_i, pts_j = [N - 1], [N - 1]
+    ci, cj = N - 1, N - 1
+    while ci > 0 or cj > 0:
+        pi, pj = int(back[ci, cj, 0]), int(back[ci, cj, 1])
+        pts_i.append(pi)
+        pts_j.append(pj)
+        if pi == ci and pj == cj:
+            break
+        ci, cj = pi, pj
+    pts_i.reverse()
+    pts_j.reverse()
+
+    rows_3d = y3_0 + (np.asarray(pts_i, dtype=np.float32) / (N - 1)) * (y3_1 - y3_0)
+    rows_2d = y2_0 + (np.asarray(pts_j, dtype=np.float32) / (N - 1)) * (y2_1 - y2_0)
+    all_y = np.arange(H, dtype=np.float32)
+    mapped_y = np.interp(all_y, rows_3d, rows_2d).astype(np.float32)
+    return ndimage.gaussian_filter1d(mapped_y - all_y, sigma=4.5).astype(np.float32)
+
+
+def _warp_2d_edges_to_3d_grooves(
+    edge_3d: np.ndarray,
+    sil_3d: np.ndarray,
+    edge_2d: np.ndarray,
+    fg_2d: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Combine 1D vertical DTW proportion alignment + 2-level coarse-to-fine diffeomorphic local feature warp."""
+    from PIL import Image
+    from scipy import ndimage
+
+    H, W = edge_3d.shape
+    dv_1d = _vertical_silhouette_groove_dtw(sil_3d, edge_3d, fg_2d, edge_2d)
+
+    yy_f, xx_f = np.meshgrid(np.arange(H, dtype=np.float32), np.arange(W, dtype=np.float32), indexing="ij")
+    yy_pre = np.clip(yy_f + dv_1d[:, None], 0.0, H - 1.0)
+    fg_pre = ndimage.map_coordinates(fg_2d.astype(np.float32), [yy_pre, xx_f], order=0, mode="nearest") > 0.5
+
+    du_1d = np.zeros(H, dtype=np.float32)
+    for y in range(H):
+        x3 = np.nonzero(sil_3d[y])[0]
+        x2 = np.nonzero(fg_pre[y])[0]
+        if len(x3) >= 12 and len(x2) >= 12:
+            c3 = 0.5 * float(x3[0] + x3[-1])
+            c2 = 0.5 * float(x2[0] + x2[-1])
+            du_1d[y] = np.clip(c2 - c3, -0.07 * W, 0.07 * W)
+    du_1d = ndimage.gaussian_filter1d(du_1d, sigma=6.0)
+
+    xx_pre = np.clip(xx_f + du_1d[:, None], 0.0, W - 1.0)
+    e2_pre2 = ndimage.map_coordinates(edge_2d, [yy_pre, xx_pre], order=1, mode="nearest")
+    fg_pre2 = ndimage.map_coordinates(fg_2d.astype(np.float32), [yy_pre, xx_pre], order=0, mode="nearest") > 0.5
+
+    S = 224
+    e3 = np.asarray(Image.fromarray((np.clip(edge_3d, 0, 1) * 255).astype(np.uint8)).resize((S, S), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+    e2 = np.asarray(Image.fromarray((np.clip(e2_pre2, 0, 1) * 255).astype(np.uint8)).resize((S, S), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+    s3 = np.asarray(Image.fromarray((sil_3d * 255).astype(np.uint8)).resize((S, S), Image.Resampling.NEAREST)) > 127
+    s2 = np.asarray(Image.fromarray((fg_pre2 * 255).astype(np.uint8)).resize((S, S), Image.Resampling.NEAREST)) > 127
+
+    b3 = (s3 ^ ndimage.binary_erosion(s3, iterations=1)).astype(np.float32)
+    b2 = (s2 ^ ndimage.binary_erosion(s2, iterations=1)).astype(np.float32)
+    feat_3d = ndimage.gaussian_filter(e3 + 0.85 * b3, sigma=0.9)
+    feat_2d = ndimage.gaussian_filter(e2 + 0.85 * b2, sigma=0.9)
+
+    du_s = np.zeros((S, S), dtype=np.float32)
+    dv_s = np.zeros((S, S), dtype=np.float32)
+    yy_s, xx_s = np.meshgrid(np.arange(S, dtype=np.float32), np.arange(S, dtype=np.float32), indexing="ij")
+
+    for G, patch_r, max_r, reg_w, sig in [(12, 12, 6, 0.012, 1.15), (22, 7, 5, 0.018, 1.05)]:
+        cur_f2 = ndimage.map_coordinates(feat_2d, [yy_s + dv_s, xx_s + du_s], order=1, mode="nearest")
+        du_g = np.zeros((G, G), dtype=np.float32)
+        dv_g = np.zeros((G, G), dtype=np.float32)
+        margin = patch_r + max_r
+        gy_c = np.linspace(margin, S - 1 - margin, G)
+        gx_c = np.linspace(margin, S - 1 - margin, G)
+        for iy, cy_f in enumerate(gy_c):
+            cy = int(round(cy_f))
+            for ix, cx_f in enumerate(gx_c):
+                cx = int(round(cx_f))
+                p3 = feat_3d[cy - patch_r:cy + patch_r + 1, cx - patch_r:cx + patch_r + 1]
+                if float(p3.std()) < 0.025:
+                    continue
+                p3_z = p3 - float(p3.mean())
+                n3 = float(np.linalg.norm(p3_z)) + 1e-6
+                best_sc = -1e9
+                best_d = (0.0, 0.0)
+                for dy in range(-max_r, max_r + 1):
+                    for dx in range(-max_r, max_r + 1):
+                        p2 = cur_f2[cy + dy - patch_r:cy + dy + patch_r + 1, cx + dx - patch_r:cx + dx + patch_r + 1]
+                        p2_z = p2 - float(p2.mean())
+                        ncc = float(np.sum(p3_z * p2_z)) / (n3 * (float(np.linalg.norm(p2_z)) + 1e-6))
+                        sc = ncc - reg_w * (dx * dx + dy * dy)
+                        if sc > best_sc:
+                            best_sc = sc
+                            best_d = (float(dx), float(dy))
+                if best_sc > 0.22:
+                    du_g[iy, ix], dv_g[iy, ix] = best_d
+        du_g = ndimage.gaussian_filter(du_g, sigma=sig)
+        dv_g = ndimage.gaussian_filter(dv_g, sigma=sig)
+        du_s += np.asarray(Image.fromarray(du_g).resize((S, S), Image.Resampling.BICUBIC), dtype=np.float32)
+        dv_s += np.asarray(Image.fromarray(dv_g).resize((S, S), Image.Resampling.BICUBIC), dtype=np.float32)
+
+    du_2d = np.asarray(Image.fromarray(du_s).resize((W, H), Image.Resampling.BICUBIC), dtype=np.float32) * (W / float(S))
+    dv_2d = np.asarray(Image.fromarray(dv_s).resize((W, H), Image.Resampling.BICUBIC), dtype=np.float32) * (H / float(S))
+    return du_1d[:, None] + du_2d, dv_1d[:, None] + dv_2d
 
 
 def _align_and_project_ortho_view(
     points: np.ndarray,
     tris: np.ndarray,
     face_normals: np.ndarray,
+    face_valley: np.ndarray,
+    is_valley_tri: np.ndarray,
     base_yaw_deg: float,
+    view_key: str,
     fg_2d: np.ndarray,
     cost_2d: np.ndarray,
     pix_conf: np.ndarray,
+    lab_hw: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Align orthographic view to maximize 2D silhouette IoU and Z-buffer project slot costs onto 3D faces."""
+    """7-DOF perspective + groove-aligned camera registration, DTW+2D feature warp, and depth-occlusion-safe projection."""
     from PIL import Image
     from scipy import ndimage
 
     H, W, K = cost_2d.shape
-    ys_fg, xs_fg = np.nonzero(fg_2d)
-    if len(xs_fg) < 8 or len(ys_fg) < 8:
-        return np.zeros((len(tris), K), dtype=np.float32), np.zeros(len(tris), dtype=np.float32), 0.0
-    u0_2d, u1_2d = float(xs_fg.min()), float(xs_fg.max())
-    v0_2d, v1_2d = float(ys_fg.min()), float(ys_fg.max())
-    w_2d, h_2d = max(1.0, u1_2d - u0_2d), max(1.0, v1_2d - v0_2d)
+    n_faces = len(tris)
+    ys_f, xs_f = np.nonzero(fg_2d)
+    if len(xs_f) < 8 or len(ys_f) < 8 or n_faces == 0:
+        return np.zeros((n_faces, K), dtype=np.float32), np.zeros(n_faces, dtype=np.float32), 0.0
+
+    tri_c = points[tris].mean(axis=1)
+    center_3d = 0.5 * (points.min(axis=0) + points.max(axis=0))
+    span_3d = points.max(axis=0) - points.min(axis=0)
+    diag_mm = max(1e-3, float(np.linalg.norm(span_3d)))
+    radius_3d = 0.5 * diag_mm
+    z_min_3d, z_max_3d = float(points[:, 2].min()), float(points[:, 2].max())
+    H_mm = max(1e-3, z_max_3d - z_min_3d)
+
+    gy_l, gx_l = np.gradient(lab_hw[..., 0])
+    gy_a, gx_a = np.gradient(lab_hw[..., 1])
+    gy_b, gx_b = np.gradient(lab_hw[..., 2])
+    e2_full = np.sqrt(gx_l**2 + gy_l**2 + 1.4 * (gx_a**2 + gy_a**2 + gx_b**2 + gy_b**2))
+    fg_in_full = ndimage.binary_erosion(fg_2d, iterations=3)
+    if int(fg_in_full.sum()) < 24:
+        fg_in_full = fg_2d
+    e2_full = np.where(fg_in_full, e2_full, 0.0)
+    p95 = float(np.percentile(e2_full[fg_in_full], 95)) if np.any(fg_in_full) else 1.0
+    e2_full = np.clip(e2_full / max(1e-4, p95), 0.0, 1.0)
 
     S = 160
     fg_s = np.asarray(Image.fromarray((fg_2d * 255).astype(np.uint8)).resize((S, S), Image.Resampling.NEAREST)) > 127
+    e2_s = ndimage.gaussian_filter(
+        np.asarray(Image.fromarray((e2_full * 255).astype(np.uint8)).resize((S, S), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0,
+        sigma=1.0,
+    )
     ys_s, xs_s = np.nonzero(fg_s)
-    su0, su1 = float(xs_s.min()), float(xs_s.max())
-    sv0, sv1 = float(ys_s.min()), float(ys_s.max())
-    tri_c = points[tris].mean(axis=1)
+    if len(xs_s) < 4 or len(ys_s) < 4:
+        return np.zeros((n_faces, K), dtype=np.float32), np.zeros(n_faces, dtype=np.float32), 0.0
+    su0, su1 = float(np.percentile(xs_s, 0.5)), float(np.percentile(xs_s, 99.5))
+    sv0, sv1 = float(np.percentile(ys_s, 0.5)), float(np.percentile(ys_s, 99.5))
 
-    def _cam_axes(yaw_d: float, pitch_d: float):
-        yr, pr = math.radians(yaw_d), math.radians(pitch_d)
-        fwd = np.array([math.sin(yr) * math.cos(pr), math.cos(yr) * math.cos(pr), math.sin(pr)], dtype=np.float64)
-        fwd /= np.linalg.norm(fwd)
-        right = np.cross(fwd, np.array([0.0, 0.0, 1.0], dtype=np.float64))
-        right /= np.linalg.norm(right)
-        up = np.cross(right, fwd)
-        up /= np.linalg.norm(up)
-        return right, up, fwd
+    if n_faces > 14000:
+        rng = np.random.default_rng(0)
+        sub_idx = rng.choice(n_faces, size=14000, replace=False)
+        sub_c, sub_n, sub_val = tri_c[sub_idx], face_normals[sub_idx], is_valley_tri[sub_idx]
+    else:
+        sub_c, sub_n, sub_val = tri_c, face_normals, is_valley_tri
 
-    best_iou = -1.0
-    best_pose = (base_yaw_deg, 0.0, 1.0, 0.0)
-    for dyaw in (-8.0, -4.0, 0.0, 4.0, 8.0):
-        for dpitch in (-4.0, 0.0, 4.0):
-            right, up, _ = _cam_axes(base_yaw_deg + dyaw, dpitch)
-            cu, cv = tri_c @ right, -(tri_c @ up)
-            cu0, cu1, cv0, cv1 = float(cu.min()), float(cu.max()), float(cv.min()), float(cv.max())
-            su = (su1 - su0) / max(1e-6, cu1 - cu0)
-            sv = (sv1 - sv0) / max(1e-6, cv1 - cv0)
-            for sx_mul in (0.97, 1.0, 1.03):
-                for dx_px in (-2.0, 0.0, 2.0):
-                    px = np.rint(su0 + (cu - cu0) * su * sx_mul + dx_px).astype(np.int32)
-                    py = np.rint(sv0 + (cv - cv0) * sv).astype(np.int32)
-                    ok = (px >= 0) & (px < S) & (py >= 0) & (py < S)
-                    sil = np.zeros((S, S), dtype=bool)
-                    sil[py[ok], px[ok]] = True
-                    sil = ndimage.binary_dilation(sil, iterations=1)
-                    iou = int((sil & fg_s).sum()) / float(max(1, int((sil | fg_s).sum())))
-                    if iou > best_iou:
-                        best_iou = iou
-                        best_pose = (base_yaw_deg + dyaw, dpitch, sx_mul, dx_px / S)
+    def _eval_pose(yaw_d: float, pitch_d: float, pk: float, sx_mul: float = 1.0, sy_mul: float = 1.0, dx_px: float = 0.0, dy_px: float = 0.0):
+        u, v, _, fwd = _project_points_persp(sub_c, yaw_d, pitch_d, pk, center_3d, radius_3d)
+        vis_m = (sub_n @ fwd) < 0.15
+        if int(vis_m.sum()) < 8:
+            vis_m = np.ones(len(sub_c), dtype=bool)
+        u_v, v_v, val_v = u[vis_m], v[vis_m], sub_val[vis_m]
+        u0, u1 = float(np.percentile(u_v, 0.5)), float(np.percentile(u_v, 99.5))
+        v0, v1 = float(np.percentile(v_v, 0.5)), float(np.percentile(v_v, 99.5))
+        sc_u = ((su1 - su0) / max(1e-6, u1 - u0)) * sx_mul
+        sc_v = ((sv1 - sv0) / max(1e-6, v1 - v0)) * sy_mul
+        px = np.rint(0.5 * (su0 + su1) + dx_px + (u_v - 0.5 * (u0 + u1)) * sc_u).astype(np.int32)
+        py = np.rint(0.5 * (sv0 + sv1) + dy_px + (v_v - 0.5 * (v0 + v1)) * sc_v).astype(np.int32)
+        ok = (px >= 0) & (px < S) & (py >= 0) & (py < S)
+        sil = np.zeros((S, S), dtype=bool)
+        sil[py[ok], px[ok]] = True
+        sil = ndimage.binary_closing(ndimage.binary_dilation(sil, iterations=1), iterations=1)
+        iou = int((sil & fg_s).sum()) / float(max(1, int((sil | fg_s).sum())))
+        ok_val = ok & val_v
+        eh = float(e2_s[py[ok_val], px[ok_val]].mean()) if np.any(ok_val) else 0.0
+        return iou + 0.24 * eh, iou
 
-    yaw_b, pitch_b, sx_m, dx_f = best_pose
-    right, up, fwd = _cam_axes(yaw_b, pitch_b)
-    pu_raw, pv_raw, pd_raw = points @ right, -(points @ up), points @ fwd
-    pu0, pu1, pv0, pv1 = float(pu_raw.min()), float(pu_raw.max()), float(pv_raw.min()), float(pv_raw.max())
-    scale_u = (w_2d / max(1e-6, pu1 - pu0)) * sx_m
-    scale_v = h_2d / max(1e-6, pv1 - pv0)
-    u_px = (0.5 * (u0_2d + u1_2d) + dx_f * W) + (pu_raw - 0.5 * (pu0 + pu1)) * scale_u
-    v_px = v0_2d + (pv_raw - pv0) * scale_v
+    best = (-1.0, base_yaw_deg, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0)
+    # Only search wide yaw/perspective on organic sculpts (>= 4000 tris); keep crisp ortho priority on low-poly primitives
+    yaw_range = range(-28, 29, 4) if n_faces >= 4000 else (-8, -4, 0, 4, 8)
+    pitch_range = (-14, -9, -4, 0, 4, 9) if n_faces >= 4000 else (-4, 0, 4)
+    pk_range = (0.0, 0.20, 0.35) if n_faces >= 4000 else (0.0,)
+    for dyaw in yaw_range:
+        for dpitch in pitch_range:
+            for pk in pk_range:
+                sc, iou = _eval_pose(base_yaw_deg + dyaw, dpitch, pk)
+                if sc > best[0]:
+                    best = (sc, base_yaw_deg + dyaw, float(dpitch), pk, 1.0, 1.0, 0.0, 0.0, iou)
 
-    fbuf = _rasterize_ortho_faces(u_px, v_px, pd_raw, tris, W, H)
+    _, yb, pb, pkb, sxm, sym, dxp, dyp, best_iou = best
+    if n_faces >= 4000:
+        for step_ang, step_s, step_d in [(2.0, 0.025, 2.0), (1.0, 0.012, 1.0)]:
+            improved = True
+            while improved:
+                improved = False
+                for dy, dp, dpk, dsx, dsy, ddx, ddy in [
+                    (step_ang, 0, 0, 0, 0, 0, 0), (-step_ang, 0, 0, 0, 0, 0, 0),
+                    (0, step_ang, 0, 0, 0, 0, 0), (0, -step_ang, 0, 0, 0, 0, 0),
+                    (0, 0, 0.08, 0, 0, 0, 0), (0, 0, -0.08, 0, 0, 0, 0),
+                    (0, 0, 0, step_s, 0, 0, 0), (0, 0, 0, -step_s, 0, 0, 0),
+                    (0, 0, 0, 0, step_s, 0, 0), (0, 0, 0, 0, -step_s, 0, 0),
+                    (0, 0, 0, 0, 0, step_d, 0), (0, 0, 0, 0, 0, -step_d, 0),
+                    (0, 0, 0, 0, 0, 0, step_d), (0, 0, 0, 0, 0, 0, -step_d),
+                ]:
+                    npk = max(0.0, min(0.55, pkb + dpk))
+                    nsx = max(0.88, min(1.14, sxm + dsx))
+                    nsy = max(0.88, min(1.14, sym + dsy))
+                    ndx = max(-10.0, min(10.0, dxp + ddx))
+                    ndy = max(-10.0, min(10.0, dyp + ddy))
+                    sc, iou = _eval_pose(yb + dy, pb + dp, npk, nsx, nsy, ndx, ndy)
+                    if sc > best[0] + 1e-4:
+                        best = (sc, yb + dy, pb + dp, npk, nsx, nsy, ndx, ndy, iou)
+                        _, yb, pb, pkb, sxm, sym, dxp, dyp, best_iou = best
+                        improved = True
+
+    fu0, fu1 = float(np.percentile(xs_f, 0.5)), float(np.percentile(xs_f, 99.5))
+    fv0, fv1 = float(np.percentile(ys_f, 0.5)), float(np.percentile(ys_f, 99.5))
+    u_all, v_all, z_all, fwd = _project_points_persp(points, yb, pb, pkb, center_3d, radius_3d)
+    vis_tri = (face_normals @ fwd) < 0.15
+    vis_v = np.unique(tris[vis_tri]) if np.any(vis_tri) else np.arange(len(points))
+    u0, u1 = float(np.percentile(u_all[vis_v], 0.5)), float(np.percentile(u_all[vis_v], 99.5))
+    v0, v1 = float(np.percentile(v_all[vis_v], 0.5)), float(np.percentile(v_all[vis_v], 99.5))
+    sc_u = ((fu1 - fu0) / max(1e-6, u1 - u0)) * sxm
+    sc_v = ((fv1 - fv0) / max(1e-6, v1 - v0)) * sym
+    u_px = 0.5 * (fu0 + fu1) + (dxp / S) * W + (u_all - 0.5 * (u0 + u1)) * sc_u
+    v_px = 0.5 * (fv0 + fv1) + (dyp / S) * H + (v_all - 0.5 * (v0 + v1)) * sc_v
+
+    fbuf, zbuf = _rasterize_faces_and_depth(u_px, v_px, z_all, tris, W, H)
     hit_mask = fbuf >= 0
-    hit_f = fbuf[hit_mask]
-    hit_costs = cost_2d[hit_mask]
-    hit_conf = pix_conf[hit_mask].astype(np.float64)
+    if not np.any(hit_mask):
+        return np.zeros((n_faces, K), dtype=np.float32), np.zeros(n_faces, dtype=np.float32), best_iou
 
-    n_faces = len(tris)
+    # MVS Z-buffer depth-discontinuity occlusion guard (height-split in `front` so deep eye sockets under overhanging
+    # brows stay 100% visible while held props/arms on the torso block chest/sleeve bleed!)
+    occ_rad = max(5, int(round(0.026 * max(H, W))))
+    z_near = ndimage.minimum_filter(zbuf, size=2 * occ_rad + 1)
+    occ_shadow = np.zeros((H, W), dtype=bool)
+    if n_faces >= 4000:
+        hit_z_norm = (tri_c[fbuf[hit_mask], 2] - z_min_3d) / H_mm
+        if view_key == "front":
+            occ_thr = np.where(hit_z_norm >= 0.54, 0.095 * diag_mm, 0.048 * diag_mm)
+        else:
+            occ_thr = 0.050 * diag_mm
+        occ_shadow[hit_mask] = (zbuf[hit_mask] - z_near[hit_mask]) > occ_thr
+
+    if n_faces >= 4000:
+        e3_full = np.zeros((H, W), dtype=np.float32)
+        n_img = np.zeros((H, W, 3), dtype=np.float32)
+        n_img[hit_mask] = face_normals[fbuf[hit_mask]]
+        gn_y, gn_x = np.gradient(n_img[..., 0])[0], np.gradient(n_img[..., 0])[1]
+        gn_y2, gn_x2 = np.gradient(n_img[..., 1])[0], np.gradient(n_img[..., 1])[1]
+        gn_y3, gn_x3 = np.gradient(n_img[..., 2])[0], np.gradient(n_img[..., 2])[1]
+        norm_grad = np.sqrt(gn_x**2 + gn_y**2 + gn_x2**2 + gn_y2**2 + gn_x3**2 + gn_y3**2)
+        e3_full[hit_mask] = np.clip(face_valley[fbuf[hit_mask]] * 3.5 + norm_grad[hit_mask] * 0.85, 0.0, 1.0)
+        e3_full[~ndimage.binary_erosion(hit_mask, iterations=2)] = 0.0
+        du_w, dv_w = _warp_2d_edges_to_3d_grooves(e3_full, hit_mask, e2_full, fg_2d)
+    else:
+        du_w = np.zeros((H, W), dtype=np.float32)
+        dv_w = np.zeros((H, W), dtype=np.float32)
+
+    valid_hit = hit_mask & (~occ_shadow)
+    hy, hx = np.nonzero(valid_hit)
+    if len(hy) == 0:
+        hy, hx = np.nonzero(hit_mask)
+    wx = np.clip(np.rint(hx + du_w[hy, hx]).astype(np.int32), 0, W - 1)
+    wy = np.clip(np.rint(hy + dv_w[hy, hx]).astype(np.int32), 0, H - 1)
+
+    hit_f = fbuf[hy, hx]
+    hit_costs = cost_2d[wy, wx]
+    hit_conf = pix_conf[wy, wx].astype(np.float64)
+
     face_costs = np.zeros((n_faces, K), dtype=np.float64)
     w_sum = np.bincount(hit_f, weights=hit_conf, minlength=n_faces).astype(np.float64)
-    pix_counts = np.bincount(hit_f, minlength=n_faces).astype(np.float64)
+    pix_counts = np.bincount(hit_f, weights=(hit_conf > 0).astype(np.float64), minlength=n_faces).astype(np.float64)
     for k in range(K):
         face_costs[:, k] = np.bincount(hit_f, weights=hit_costs[:, k] * hit_conf, minlength=n_faces)
 
@@ -1555,10 +1945,21 @@ def _align_and_project_ortho_view(
     facing = np.maximum(0.0, -(face_normals @ fwd))
     nz = face_normals[:, 2]
     underside_atten = np.clip(1.0 + 1.35 * np.minimum(0.0, nz + 0.18), 0.12, 1.0)
-    eff_facing = np.maximum(0.0, facing - 0.28)
+    if n_faces < 4000:
+        hemi_atten = np.ones(n_faces, dtype=np.float64)
+        min_facing, base_facing = 0.36, 0.28
+    elif view_key == "front":
+        hemi_atten = np.ones(n_faces, dtype=np.float64)
+        min_facing, base_facing = 0.45, 0.34
+    else:
+        half_span_fwd = 0.5 * max(1e-3, float(z_all.max() - z_all.min()))
+        tri_zc = (tri_c - center_3d[None, :]) @ fwd
+        hemi_atten = np.clip(1.0 - (tri_zc + 0.04 * half_span_fwd) / (0.10 * half_span_fwd), 0.0, 1.0)
+        min_facing, base_facing = 0.44, 0.33
+    eff_facing = np.maximum(0.0, facing - base_facing)
     weights = np.where(
-        vis & (facing >= 0.37),
-        (eff_facing ** 2.3) * avg_conf * underside_atten * np.minimum(1.0, np.sqrt(pix_counts / 3.0)),
+        vis & (facing >= min_facing) & (hemi_atten > 1e-3),
+        (eff_facing ** 2.2) * avg_conf * underside_atten * hemi_atten * np.minimum(1.0, np.sqrt(pix_counts / 3.0)),
         0.0,
     )
     return face_costs.astype(np.float32), weights.astype(np.float32), best_iou
@@ -1573,11 +1974,11 @@ def auto_paint_sculpt_multiview(
     max_colors: int = 5,
     protected_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[int, str], list[str]]:
-    """4-View Albedo-Normalized, Valley-Snapped 3D Auto-Painter for MMU3 / AMS sculpts.
+    """4-View 3D-Geometry-First Multi-View Auto-Painter for MMU3 / AMS sculpts.
 
-    Projects Front (`concept_image_path`) + optional Back, Left Side, and Right Side 2D concept renders
-    directly onto the 3D mesh with silhouette IoU registration, bounce-shadow de-lighting, grazing-angle
-    protection, harmonic crevice/underside fill, and concave-valley-snapped Potts graph smoothing.
+    Combines 7-DOF perspective & groove-aligned camera registration, 1D vertical DTW + 2-level diffeomorphic
+    feature warping, MVS depth-discontinuity occlusion guarding, observation-anchored harmonic fill across
+    convex corners, and concave-valley-locked Potts & lobe snapping.
     """
     from pathlib import Path
 
@@ -1602,42 +2003,63 @@ def auto_paint_sculpt_multiview(
 
     prot = np.zeros(n_faces, dtype=bool) if protected_mask is None else np.asarray(protected_mask, dtype=bool)
     f1, f2, dots, fn = build_face_adjacency(points, tris)
+    tri_h, edge_conc, face_valley = _compute_3d_surface_relief(points, tris, f1, f2, fn)
+    is_valley_tri = (face_valley > 0.10) | (tri_h < -0.22)
 
-    # Detect elongated X-axis creatures (e.g. horizontal flexi shark/scorpion where head faces -X)
     span = points.max(axis=0) - points.min(axis=0)
     x_elongated = (float(span[0]) > float(span[1]) * 1.15) and (float(span[0]) > float(span[2]) * 1.35)
     if x_elongated:
         yaw_map = {"front": 90.0, "left": 0.0, "back": 270.0, "right": 180.0}
     else:
         yaw_map = {"front": 0.0, "left": 90.0, "back": 180.0, "right": 270.0}
-    boost_map = {"front": 1.60, "back": 1.15, "left": 1.0, "right": 1.0}
+    boost_map = {"front": 1.65, "back": 1.15, "left": 1.30, "right": 1.10}
 
     tot_cost = np.zeros((n_faces, K), dtype=np.float64)
     tot_w = np.zeros(n_faces, dtype=np.float64)
     ious: list[str] = []
 
     for vk, (fg_v, rgb_v) in views_data.items():
-        c2d, conf2d = _compute_autopaint_pixel_costs(rgb_v, fg_v, pal_rgb, roles)
-        fc, fw, iou = _align_and_project_ortho_view(points, tris, fn, yaw_map[vk], fg_v, c2d, conf2d)
+        c2d, conf2d, lab_hw = _compute_autopaint_pixel_costs(rgb_v, fg_v, pal_rgb, roles)
+        fc, fw, iou = _align_and_project_ortho_view(
+            points, tris, fn, face_valley, is_valley_tri, yaw_map[vk], vk, fg_v, c2d, conf2d, lab_hw
+        )
         w_v = fw.astype(np.float64) * boost_map.get(vk, 1.0)
         tot_cost += fc.astype(np.float64) * w_v[:, None]
         tot_w += w_v
         ious.append(f"{vk}={iou:.2f}")
 
     tri_c = points[tris].mean(axis=1)
+    center_3d = 0.5 * (points.min(axis=0) + points.max(axis=0))
+    z_min, z_max = float(points[:, 2].min()), float(points[:, 2].max())
+    H_mm = max(1e-3, z_max - z_min)
+    z_norm = (tri_c[:, 2] - z_min) / H_mm
+
     if len(f1) > 0:
-        e_vec = tri_c[f2] - tri_c[f1]
-        e_dir = e_vec / np.maximum(np.linalg.norm(e_vec, axis=1, keepdims=True), 1e-9)
-        concavity = np.einsum("ij,ij->i", fn[f1] - fn[f2], e_dir)
         ang_deg = np.degrees(np.arccos(np.clip(dots, -1.0, 1.0)))
-        is_valley = (concavity > 0.045) & (ang_deg >= 6.5)
-        is_sharp = ang_deg >= 23.0
-        edge_aff = np.where(is_valley | is_sharp, 0.003, np.exp(-((ang_deg / 15.5) ** 2))).astype(np.float32)
+        edge_h = 0.5 * (tri_h[f1] + tri_h[f2])
+        is_concave_groove = (
+            ((edge_conc > 0.030) & (ang_deg >= 4.5))
+            | ((edge_conc > 0.016) & (edge_h < -0.15))
+        )
+        is_convex_corner = (~is_concave_groove) & (edge_conc < -0.025) & (ang_deg >= 14.0)
+        is_horiz_wall_corner = is_convex_corner & (np.abs(fn[f1, 2]) < 0.38) & (np.abs(fn[f2, 2]) < 0.38)
+        is_convex_smooth = (~is_concave_groove) & (~is_convex_corner) & (edge_conc <= 0.014) & (edge_h >= -0.06) & (ang_deg < 14.0)
+        edge_aff = np.where(
+            is_concave_groove,
+            0.0006,
+            np.where(
+                is_convex_smooth,
+                1.55,
+                np.where(is_horiz_wall_corner, 2.20, np.where(is_convex_corner, 0.22, np.exp(-((ang_deg / 16.0) ** 2)))),
+            ),
+        ).astype(np.float32)
         valid_e = (~prot[f1]) & (~prot[f2])
         ef1, ef2, eaff = f1[valid_e], f2[valid_e], edge_aff[valid_e]
+        non_groove_valid = valid_e & (~is_concave_groove)
     else:
         ef1 = ef2 = np.zeros(0, dtype=np.int32)
         eaff = np.zeros(0, dtype=np.float32)
+        non_groove_valid = np.zeros(0, dtype=bool)
 
     obs_w = tot_w.astype(np.float32)
     obs_w[prot] = 0.0
@@ -1645,50 +2067,135 @@ def auto_paint_sculpt_multiview(
     has_obs = obs_w > 1e-6
     obs_cost[has_obs] = (tot_cost[has_obs] / tot_w[has_obs, None]).astype(np.float32)
 
+    pal_lab = rgb_to_lab(pal_rgb)
+    red_slots = [i for i in range(K) if float(pal_lab[i, 1]) > 35.0 and roles[i] not in ("white", "black")]
+    black_idx = next((i for i, r in enumerate(roles) if r == "black"), -1)
+    white_idx = next((i for i, r in enumerate(roles) if r == "white"), -1)
+
+    if n_faces >= 4000:
+        # 1. Ambient-occlusion crevice de-shadowing (strictly concave crevices `tri_h < -0.07`, never protruding nose/brow domes!)
+        if black_idx >= 0:
+            ao_crevice = has_obs & (z_norm > 0.24) & (tri_h < -0.07)
+            obs_cost[ao_crevice, black_idx] += 48.0
+            if not x_elongated:
+                back_upper_shadow = has_obs & (z_norm > 0.50) & (tri_c[:, 1] > center_3d[1] + 4.0)
+                obs_cost[back_upper_shadow, black_idx] += 55.0
+
+        # 2. Protruding fur-puff protection against smooth hat/coat grazing bleed
+        if white_idx >= 0 and red_slots:
+            puffy_white_cand = has_obs & (tri_h > 0.16) & (obs_cost[:, white_idx] < 38.0)
+            for rs in red_slots:
+                near_tie = puffy_white_cand & ((obs_cost[:, white_idx] - obs_cost[:, rs]) < 18.0) & (z_norm > 0.20)
+                obs_cost[near_tie, white_idx] -= 14.0
+
+        # 3. Recessed mouth pocket vs convex protruding lips prior
+        head_m = (z_norm >= 0.55) & (z_norm <= 0.78) & has_obs
+        if np.any(head_m) and red_slots and not x_elongated:
+            head_dom = int(np.bincount(np.argmin(obs_cost[head_m], axis=1), minlength=K).argmax())
+            if head_dom not in red_slots:
+                lip_convex = (z_norm >= 0.50) & (z_norm <= 0.66) & (fn[:, 1] < -0.25) & (tri_h > 0.14)
+                for rs in red_slots:
+                    obs_cost[lip_convex, rs] += 28.0 * np.minimum(2.0, tri_h[lip_convex] / 0.25)
+
     cur_c = obs_cost.copy()
-    cur_conf = np.minimum(1.0, obs_w / 0.32).astype(np.float32)
+    cur_conf = np.minimum(1.0, obs_w / 0.22).astype(np.float32)
     if len(ef1) > 0:
-        diff_lambda = 2.0
-        for _ in range(65):
-            acc_c = obs_cost * (obs_w[:, None] * 2.6)
-            acc_w = obs_w * 2.6
-            w12 = eaff * (0.15 + 0.85 * cur_conf[ef2]) * diff_lambda
-            w21 = eaff * (0.15 + 0.85 * cur_conf[ef1]) * diff_lambda
+        anchor_w = obs_w * 24.0
+        for _ in range(95):
+            acc_c = obs_cost * anchor_w[:, None]
+            acc_w = anchor_w.copy()
+            w12 = eaff * (0.12 + 0.88 * cur_conf[ef2]) * 1.8
+            w21 = eaff * (0.12 + 0.88 * cur_conf[ef1]) * 1.8
             np.add.at(acc_c, ef1, cur_c[ef2] * w12[:, None])
             np.add.at(acc_c, ef2, cur_c[ef1] * w21[:, None])
             np.add.at(acc_w, ef1, w12)
             np.add.at(acc_w, ef2, w21)
             ok = (~prot) & (acc_w > 1e-6)
             cur_c[ok] = acc_c[ok] / acc_w[ok, None]
-            cur_conf = np.clip(cur_conf + 0.25 * (acc_w > 1e-4).astype(np.float32), 0.0, 1.0)
+            cur_conf = np.clip(cur_conf + 0.22 * (acc_w > 1e-4).astype(np.float32), 0.0, 1.0)
 
     labels = np.argmin(cur_c, axis=1).astype(np.int32)
     labels[prot] = 0
+    v0, v1, v2 = points[tris[:, 0]], points[tris[:, 1]], points[tris[:, 2]]
+    areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
+    tot_area = max(1e-8, float(areas.sum()))
+
     if len(ef1) > 0:
-        smooth_lambda = 20.0
-        for _ in range(11):
+        lam_per_face = np.where(obs_w >= 0.12, 15.0, 36.0).astype(np.float32)[:, None]
+        for _ in range(16):
             votes = np.zeros((n_faces, K), dtype=np.float32)
             np.add.at(votes, (ef1, labels[ef2]), eaff)
             np.add.at(votes, (ef2, labels[ef1]), eaff)
             v_sum = np.maximum(votes.sum(axis=1, keepdims=True), 1e-6)
-            energy = cur_c - smooth_lambda * (votes / v_sum)
+            energy = cur_c - lam_per_face * (votes / v_sum)
             nxt = np.argmin(energy, axis=1).astype(np.int32)
             nxt[prot] = 0
             if np.array_equal(nxt, labels):
                 break
             labels = nxt
 
-        # Despeckle tiny disconnected islands while preserving crisp eye pupils & sclera on upper head
-        z_min, z_max = float(points[:, 2].min()), float(points[:, 2].max())
-        z_face_lo = z_min + 0.52 * (z_max - z_min)
-        black_idx = next((i for i, r in enumerate(roles) if r == "black"), -1)
-        white_idx = next((i for i, r in enumerate(roles) if r == "white"), -1)
+        # 3D Concave-Valley-Bounded Lobe Purification on sculpted organic meshes
+        if n_faces >= 4000:
+            lobe_adj: list[list[int]] = [[] for _ in range(n_faces)]
+            for a_i, b_i in zip(f1[non_groove_valid].tolist(), f2[non_groove_valid].tolist()):
+                lobe_adj[a_i].append(b_i)
+                lobe_adj[b_i].append(a_i)
+            vis_lobe = prot.copy()
+            for s in range(n_faces):
+                if vis_lobe[s]:
+                    continue
+                comp = [s]
+                vis_lobe[s] = True
+                q = deque([s])
+                while q:
+                    c = q.popleft()
+                    for nb in lobe_adj[c]:
+                        if not vis_lobe[nb]:
+                            vis_lobe[nb] = True
+                            comp.append(nb)
+                            q.append(nb)
+                c_arr = np.asarray(comp, dtype=np.int32)
+                lobe_area = float(areas[c_arr].sum())
+                if lobe_area > 0.035 * tot_area or len(c_arr) < 4:
+                    continue
+                z_m = float(z_norm[c_arr].mean())
+                l_cnts = np.bincount(labels[c_arr], weights=areas[c_arr], minlength=K)
+                dom_l = int(l_cnts.argmax())
+                dom_frac = float(l_cnts[dom_l]) / max(1e-8, lobe_area)
+                has_eye_pair = (
+                    0.58 <= z_m <= 0.78
+                    and white_idx >= 0
+                    and black_idx >= 0
+                    and l_cnts[white_idx] > 0.08 * lobe_area
+                    and l_cnts[black_idx] > 0.04 * lobe_area
+                )
+                if has_eye_pair:
+                    continue
+                has_white_here = (white_idx >= 0) and (l_cnts[white_idx] >= 0.03 * lobe_area)
+                if (
+                    not x_elongated
+                    and not has_white_here
+                    and 0.55 <= z_m <= 0.67
+                    and black_idx >= 0
+                    and float(tri_c[c_arr, 1].mean()) < center_3d[1] - 12.0
+                    and abs(float(tri_c[c_arr, 0].mean()) - center_3d[0]) < 13.0
+                    and float(tri_h[c_arr].mean()) > 0.12
+                    and l_cnts[black_idx] >= 0.22 * lobe_area
+                ):
+                    labels[c_arr] = black_idx
+                    continue
+                if dom_frac >= 0.56:
+                    labels[c_arr] = dom_l
 
+        # Connected-component despeckle preserving crisp eye pupils, sclera, and nose on front head
+        z_face_lo = z_min + 0.54 * H_mm
         adj_lists: list[list[int]] = [[] for _ in range(n_faces)]
         for a_i, b_i in zip(ef1.tolist(), ef2.tolist()):
             adj_lists[a_i].append(b_i)
             adj_lists[b_i].append(a_i)
         visited = prot.copy()
+        base_min = max(3, min(45, int(round(n_faces * 0.00060))))
+        eye_min = max(2, min(8, int(round(n_faces * 0.00011))))
         for s in range(n_faces):
             if visited[s]:
                 continue
@@ -1708,18 +2215,17 @@ def auto_paint_sculpt_multiview(
                     else:
                         nl = int(labels[nb])
                         b_cnt[nl] = b_cnt.get(nl, 0) + 1
-            is_eye_detail = (ls in (black_idx, white_idx)) and (float(tri_c[comp, 2].mean()) >= z_face_lo)
-            base_min = max(3, min(30, int(round(n_faces * 0.00042))))
-            eye_min = max(2, min(7, int(round(n_faces * 0.00010))))
-            min_tris = eye_min if is_eye_detail else base_min
+            is_face_detail = (
+                (ls in (black_idx, white_idx))
+                and (float(tri_c[comp, 2].mean()) >= z_face_lo)
+                and (x_elongated or float(tri_c[comp, 1].mean()) < center_3d[1])
+            )
+            min_tris = eye_min if is_face_detail else base_min
             if len(comp) < min_tris and b_cnt:
                 best_nb = max(b_cnt.items(), key=lambda kv: kv[1])[0]
                 for fi in comp:
                     labels[fi] = best_nb
 
-    # Sort surviving slots by outer surface area so Slot 1 is always primary body (protects flexi internal hinges!)
-    v0, v1, v2 = points[tris[:, 0]], points[tris[:, 1]], points[tris[:, 2]]
-    areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
     used_old = sorted(set(labels[~prot].tolist())) if np.any(~prot) else sorted(set(labels.tolist()))
     if not used_old:
         used_old = [0]

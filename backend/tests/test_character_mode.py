@@ -1769,15 +1769,46 @@ def test_valley_smart_fill_and_batch_drag_brush_stroke(tmp_path: Path):
     assert undone.json()["paint"]["can_undo"] is False
 
 
+def test_autopaint_out_of_mask_zero_conf_and_sculpt_cache_reuse(tmp_path: Path, monkeypatch):
+    """Verify out-of-silhouette studio floor pixels get zero projection confidence (no white boot soles)
+    and `update_sculpt_prep` populates `_sculpt_cache` directly so `/api/mesh` does not recompute `prepare_print_mesh`.
+    """
+    import numpy as np
+    from print_assist.geometry.mesh_paint import _compute_autopaint_pixel_costs
 
+    rgb = np.full((64, 64, 3), 248.0, dtype=np.float32)  # bright white studio floor
+    fg = np.zeros((64, 64), dtype=bool)
+    fg[12:52, 16:48] = True
+    rgb[fg] = [18.0, 18.0, 18.0]  # jet-black boot silhouette
+    pal = np.array([[18.0, 18.0, 18.0], [250.0, 250.0, 245.0]], dtype=np.float32)
+    _, pix_conf, _ = _compute_autopaint_pixel_costs(rgb, fg, pal, ["black", "white"])
+    assert float(pix_conf[~fg].max()) == 0.0, "Out-of-silhouette background pixels must have strictly 0.0 confidence!"
+    assert float(pix_conf[24:40, 24:40].min()) > 0.5
 
+    # Verify update_sculpt_prep stores exact _sculpt_cache key so subsequent _prepared_sculpts() is an O(1) cache hit
+    app_module.reset(tmp_path)
+    client = TestClient(app_module.app)
+    client.post("/api/projects", json={"name": "Cache Hit Test", "creation_mode": "character"})
+    sphere = trimesh.creation.icosphere(subdivisions=2, radius=15.0)
+    up = client.post("/api/sculpts/upload?target_height_mm=30", files={"file": ("s.glb", sphere.export(file_type="glb"), "model/gltf-binary")})
+    assert up.status_code == 200
 
+    import print_assist.geometry.mesh_prep as mp_mod
+    real_prep = mp_mod.prepare_print_mesh
+    calls = []
 
+    def _counted_prep(*args, **kwargs):
+        calls.append(1)
+        return real_prep(*args, **kwargs)
 
-
-
-
-
-
+    monkeypatch.setattr(mp_mod, "prepare_print_mesh", _counted_prep)
+    r_prep = client.post("/api/sculpts/M1/prep", json={"target_height_mm": 35.0})
+    assert r_prep.status_code == 200
+    assert len(calls) == 1
+    # Fetching /api/part and /api/sculpts/M1/paint immediately afterward must hit _sculpt_cache without calling prepare_print_mesh a 2nd time!
+    r_part = client.get("/api/part")
+    r_paint = client.get("/api/sculpts/M1/paint")
+    assert r_part.status_code == 200 and r_paint.status_code == 200
+    assert len(calls) == 1, f"Expected 1 prepare_print_mesh call (cache hit on /api/part & /paint), got {len(calls)}"
 
 

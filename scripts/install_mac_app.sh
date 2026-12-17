@@ -106,7 +106,7 @@ echo "Installed and verified: $INSTALL_APP"
 # 6. Relaunch from /Applications unless --no-launch was passed.
 if [[ "$NO_LAUNCH" -eq 0 ]]; then
   open "$INSTALL_APP"
-  for _ in $(seq 1 30); do
+  for _ in $(seq 1 200); do
     if curl -sf http://127.0.0.1:8010/api/health >/dev/null 2>&1; then
       echo "3D Print Assist is running from $INSTALL_APP"
       break

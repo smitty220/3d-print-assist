@@ -630,12 +630,32 @@ class Workspace:
             out.extend([int(rle[i])] * int(rle[i + 1]))
         return out
 
+    def _sculpt_cache_key(self, sm, raw_path: Path, color: str, c_img: Path | None, ortho_views: dict[str, Path]) -> tuple:
+        good_id = id(self.last_good) if (self.last_good and self.last_good.parts) else 0
+        uses_cad = bool(sm.prep.cut_bodies or sm.prep.union_bodies)
+        multi_ex = self.project.printer.slots > 1
+        ortho_key = tuple(sorted((k, str(v), v.stat().st_mtime) for k, v in (ortho_views or {}).items() if v.is_file()))
+        pp = self._sculpt_paint_path(sm.id)
+        paint_mtime = pp.stat().st_mtime if pp.is_file() else 0.0
+        return (
+            sm.source_file,
+            raw_path.stat().st_mtime,
+            sm.prep.model_dump_json(),
+            sm.name,
+            color,
+            sm.filament,
+            good_id if uses_cad else 0,
+            str(c_img) if c_img else "",
+            ortho_key,
+            multi_ex,
+            paint_mtime,
+        )
+
     def _prepared_sculpts(self):
         from ..geometry.mesh_prep import MeshPrepError, prepare_print_mesh
 
         out = []
         d = self.design
-        good_id = id(self.last_good) if (self.last_good and self.last_good.parts) else 0
         multi_ex = self.project.printer.slots > 1
         for sm in d.sculpts:
             p = self.sculpts_dir / sm.source_file
@@ -643,25 +663,10 @@ class Workspace:
                 continue
             fil = d.filament(sm.filament)
             color = fil.color if fil else (sm.color or "#b8c2cc")
-            uses_cad = bool(sm.prep.cut_bodies or sm.prep.union_bodies)
             c_img = self._sculpt_concept_image(sm)
             ortho_views = self._sculpt_ortho_views(sm)
-            ortho_key = tuple(sorted((k, str(v), v.stat().st_mtime) for k, v in ortho_views.items() if v.is_file()))
-            pp = self._sculpt_paint_path(sm.id)
-            paint_mtime = pp.stat().st_mtime if pp.is_file() else 0.0
-            key = (
-                sm.source_file,
-                p.stat().st_mtime,
-                sm.prep.model_dump_json(),
-                sm.name,
-                color,
-                sm.filament,
-                good_id if uses_cad else 0,
-                str(c_img) if c_img else "",
-                ortho_key,
-                multi_ex,
-                paint_mtime,
-            )
+            key = self._sculpt_cache_key(sm, p, color, c_img, ortho_views)
+            paint_mtime = key[-1]
             cached = self._sculpt_cache.get(sm.id)
             if cached is None or cached[0] != key:
                 cuts, unions = self._cad_tool_meshes(sm.prep)
@@ -950,9 +955,8 @@ class Workspace:
             self._checks = None
             self._mesh = None
             cp = self._record_checkpoint(before_json, self.working.model_dump_json(), label, actor)
-            good_id = id(self.last_good) if (self.last_good and self.last_good.parts and (use_prep.cut_bodies or use_prep.union_bodies)) else 0
             self._sculpt_cache[sid] = (
-                (fname, raw_path.stat().st_mtime, use_prep.model_dump_json(), sm.name, color or "#b8c2cc", filament, good_id, str(c_img) if c_img else "", multi_ex),
+                self._sculpt_cache_key(sm, raw_path, color or "#b8c2cc", c_img, c_ortho),
                 prepared,
             )
             self.built_rev = self.rev
@@ -986,6 +990,8 @@ class Workspace:
             c_img = self._sculpt_concept_image(sm)
             c_ortho = self._sculpt_ortho_views(sm)
             multi_ex = self.project.printer.slots > 1
+            pp = self._sculpt_paint_path(sid)
+            paint_ov = self._load_sculpt_paint(sid) if pp.is_file() else None
             prepared = prepare_print_mesh(
                 raw_path, new_prep, name=sm.name, color=color, filament=sm.filament,
                 cad_cuts=cuts, cad_unions=unions,
@@ -993,6 +999,7 @@ class Workspace:
                 extra_view_paths=c_ortho or None,
                 multi_extruder=multi_ex,
                 printer_slots=self.project.printer.slots,
+                paint_override=paint_ov,
             )
             sm.prep = new_prep
             sm.watertight = prepared.watertight
@@ -1004,7 +1011,10 @@ class Workspace:
             del self.undo_stack[:-UNDO_LIMIT]
             self.redo_stack.clear()
             self._set(trial)
-            self._sculpt_cache.pop(sid, None)
+            self._sculpt_cache[sid] = (
+                self._sculpt_cache_key(sm, raw_path, color, c_img, c_ortho),
+                prepared,
+            )
             self._checks = None
             self._mesh = None
             self.built_rev = self.rev
