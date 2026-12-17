@@ -1785,6 +1785,19 @@ def test_autopaint_out_of_mask_zero_conf_and_sculpt_cache_reuse(tmp_path: Path, 
     assert float(pix_conf[~fg].max()) == 0.0, "Out-of-silhouette background pixels must have strictly 0.0 confidence!"
     assert float(pix_conf[24:40, 24:40].min()) > 0.5
 
+    # Studio-lit charcoal eyebrow ([82, 86, 80]) separated by green forehead ([56, 182, 13]) from white fur ([248, 248, 242])
+    # must classify as Black (slot 0), while connected warm white-fur shadow ([190, 178, 148]) classifies as White (slot 1), not Gold (slot 3)!
+    face_rgb = np.full((64, 64, 3), [56.0, 182.0, 13.0], dtype=np.float32)
+    face_fg = np.ones((64, 64), dtype=bool)
+    face_rgb[6:18, 8:56] = [248.0, 248.0, 242.0]   # pure white hat brim top
+    face_rgb[18:24, 8:56] = [192.0, 180.0, 148.0]  # connected warm shadow inside white hat brim
+    face_rgb[29:35, 16:48] = [82.0, 86.0, 80.0]    # studio-lit charcoal eyebrow across green forehead gap
+    pal4 = np.array([[18.0, 18.0, 18.0], [250.0, 250.0, 242.0], [56.0, 182.0, 13.0], [237.0, 199.0, 98.0]], dtype=np.float32)
+    c4, _, _ = _compute_autopaint_pixel_costs(face_rgb, face_fg, pal4, ["black", "white", "hue_135", "hue_85"])
+    lbl4 = np.argmin(c4, axis=-1)
+    assert int(lbl4[32, 32]) == 0, f"Expected studio-lit charcoal eyebrow to classify as black (0), got {int(lbl4[32, 32])}"
+    assert int(lbl4[21, 32]) == 1, f"Expected connected warm fur shadow to classify as white (1), got {int(lbl4[21, 32])}"
+
     # Verify update_sculpt_prep stores exact _sculpt_cache key so subsequent _prepared_sculpts() is an O(1) cache hit
     app_module.reset(tmp_path)
     client = TestClient(app_module.app)

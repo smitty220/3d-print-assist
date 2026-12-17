@@ -8,6 +8,7 @@ native PrusaSlicer / OrcaSlicer / Bambu Studio `slic3rpe:mmu_segmentation` attri
 
 from __future__ import annotations
 
+import heapq
 import math
 from collections import deque
 from typing import Iterable
@@ -1435,20 +1436,29 @@ def _compute_autopaint_pixel_costs(
     L_hw, a_hw, b_hw = lab_hw[..., 0], lab_hw[..., 1], lab_hw[..., 2]
     C_hw = np.hypot(a_hw, b_hw)
 
-    pure_white_2d = fg_2d & (L_hw > 83.0) & (C_hw < 17.5)
-    rich_gold_2d = fg_2d & (C_hw > 37.5) & (b_hw > 25.0) & (np.abs(a_hw) < 22.0)
-    fur_rad = max(24.0, 0.046 * float(max(H, W)))
-    near_white = ndimage.distance_transform_edt(~pure_white_2d) <= fur_rad if np.any(pure_white_2d) else np.zeros((H, W), dtype=bool)
-    near_gold = ndimage.distance_transform_edt(~rich_gold_2d) <= 8.0 if np.any(rich_gold_2d) else np.zeros((H, W), dtype=bool)
-    warm_fur_shadow = (near_white & (~near_gold) & (L_hw > 46.0) & (C_hw < 37.5)).reshape(-1)
+    gy_l, gx_l = np.gradient(ndimage.gaussian_filter(L_hw, sigma=0.7))
+    grad_l = np.hypot(gx_l, gy_l)
+    pure_white_seed = fg_2d & (L_hw > 82.0) & (C_hw < 19.0)
+    white_fur_medium = fg_2d & (L_hw > 53.0) & (C_hw < 38.5) & ((L_hw > 70.0) | (grad_l < 11.5))
+    if np.any(pure_white_seed):
+        connected_white_fur = ndimage.binary_propagation(pure_white_seed, mask=white_fur_medium)
+        connected_white_fur = ndimage.binary_closing(connected_white_fur, iterations=2) & fg_2d & (L_hw > 48.0) & (C_hw < 40.0)
+    else:
+        connected_white_fur = np.zeros((H, W), dtype=bool)
 
-    jet_black_2d = fg_2d & (L_hw < 24.0) & (C_hw < 14.0)
-    near_black = ndimage.distance_transform_edt(~jet_black_2d) <= 7.0 if np.any(jet_black_2d) else np.zeros((H, W), dtype=bool)
-    glossy_black_spec = (near_black & (~near_white) & (C_hw < 16.0) & (L_hw < 78.0)).reshape(-1)
+    jet_black_seed = fg_2d & (L_hw < 24.0) & (C_hw < 14.5)
+    near_black = ndimage.distance_transform_edt(~jet_black_seed) <= 7.0 if np.any(jet_black_seed) else np.zeros((H, W), dtype=bool)
+    glossy_black_spec = near_black & (~connected_white_fur) & (C_hw < 20.0) & (L_hw < 78.0)
+    charcoal_dark = fg_2d & (~connected_white_fur) & (L_hw < 54.0) & (C_hw < 16.5)
 
     L, a, b, C = L_hw.reshape(-1), a_hw.reshape(-1), b_hw.reshape(-1), C_hw.reshape(-1)
+    conn_w_flat = connected_white_fur.reshape(-1)
+    spec_b_flat = glossy_black_spec.reshape(-1)
+    charc_flat = charcoal_dark.reshape(-1)
+
     pal_lab = rgb_to_lab(pal_rgb)
     costs = np.zeros((len(L), K), dtype=np.float32)
+    gold_slots: list[int] = []
 
     for k in range(K):
         Lk, ak, bk = float(pal_lab[k, 0]), float(pal_lab[k, 1]), float(pal_lab[k, 2])
@@ -1456,33 +1466,57 @@ def _compute_autopaint_pixel_costs(
         role = roles[k]
 
         if role == "black":
-            c_cost = L * 1.18 + np.maximum(0.0, C - 10.0) * 2.8
-            c_cost = np.where((L > 44.0) & (~glossy_black_spec), c_cost + 90.0, c_cost)
-            c_cost = np.where(C > 22.0, c_cost + 90.0, c_cost)
-            c_cost = np.where(glossy_black_spec, c_cost * 0.42, c_cost)
+            c_cost = L * 1.05 + np.maximum(0.0, C - 11.0) * 3.1
+            c_cost = np.where((L > 54.0) & (~spec_b_flat), c_cost + 95.0, c_cost)
+            c_cost = np.where(C > 20.0, c_cost + 95.0, c_cost)
+            c_cost = np.where(conn_w_flat, c_cost + 85.0, c_cost)
+            c_cost = np.where(spec_b_flat | charc_flat, c_cost * 0.38, c_cost)
             costs[:, k] = c_cost.astype(np.float32)
         elif role == "white":
-            c_cost = np.abs(94.0 - L) * 0.42 + np.maximum(0.0, C - 10.0) * 1.55
-            c_cost = np.where((L < 43.0) | (C > 35.5) | glossy_black_spec, c_cost + 85.0, c_cost)
-            c_cost = np.where(warm_fur_shadow, c_cost * 0.45, c_cost)
+            c_cost = np.abs(94.0 - L) * 0.44 + np.maximum(0.0, C - 10.0) * 1.60
+            c_cost = np.where((L < 53.0) | (C > 38.5) | spec_b_flat | charc_flat, c_cost + 95.0, c_cost)
+            c_cost = np.where(conn_w_flat, c_cost * 0.32, c_cost)
             costs[:, k] = c_cost.astype(np.float32)
         else:
-            ux_k, uy_k = ak / max(Ck, 1e-4), bk / max(Ck, 1e-4)
-            ux, uy = a / np.maximum(C, 8.0), b / np.maximum(C, 8.0)
-            hue_cos = ux * ux_k + uy * uy_k
-            hue_pen = (1.0 - hue_cos) * 44.0
-            scale_c = np.clip(C / max(Ck, 14.0), 0.40, 1.15)
-            ab_dist = np.hypot(a - ak * scale_c, b - bk * scale_c) * 0.62
-            l_dist = np.abs(L - Lk) * 0.24
-            is_gold_slot = (bk > 20.0) and (abs(ak) < 20.0) and (Ck >= 28.0)
-            min_c_req = 33.5 if is_gold_slot else min(16.5, Ck * 0.55)
-            low_c_pen = np.maximum(0.0, min_c_req - C) * 3.6
-            c_cost = hue_pen + ab_dist + l_dist + low_c_pen
+            is_gold_slot = (bk > 20.0) and (abs(ak) < 22.0) and (Ck >= 26.0)
             if is_gold_slot:
-                c_cost = np.where(warm_fur_shadow, c_cost + 55.0, c_cost)
+                gold_slots.append(k)
+            ux_k, uy_k = ak / max(Ck, 1e-4), bk / max(Ck, 1e-4)
+            ux, uy = a / np.maximum(C, 6.0), b / np.maximum(C, 6.0)
+            hue_cos = ux * ux_k + uy * uy_k
+            hue_pen = (1.0 - hue_cos) * 64.0
+            scale_c = np.clip(C / max(Ck, 14.0), 0.32, 1.15)
+            ab_dist = np.hypot(a - ak * scale_c, b - bk * scale_c) * 0.48
+            l_diff = L - Lk
+            l_dist = np.where(l_diff < 0.0, (-l_diff) * 0.09, l_diff * 0.22)
+            min_c_req = 20.0 if is_gold_slot else min(16.5, Ck * 0.45)
+            low_c_pen = np.maximum(0.0, min_c_req - C) * 3.8
+            c_cost = hue_pen + ab_dist + l_dist + low_c_pen
+            c_cost = np.where(charc_flat | spec_b_flat, c_cost + 65.0, c_cost)
+            if is_gold_slot:
+                c_cost = np.where(conn_w_flat, c_cost + 75.0, c_cost)
             costs[:, k] = c_cost.astype(np.float32)
 
     costs_hw = costs.reshape(H, W, K)
+
+    # Strip 1-3px false-Gold CIE-Lab color-mixing boundary halos (e.g. 0.5*Green + 0.5*Red -> yellow-gold) while keeping true gold objects
+    if gold_slots and H >= 96 and W >= 96:
+        lbl0 = np.argmin(costs_hw, axis=-1)
+        fg_er = ndimage.binary_erosion(fg_2d, iterations=4)
+        if int(fg_er.sum()) < 32:
+            fg_er = fg_2d
+        for gs in gold_slots:
+            raw_g = (lbl0 == gs) & fg_2d
+            core_g = ndimage.binary_opening(raw_g & fg_er, iterations=2)
+            cl, nc = ndimage.label(core_g)
+            if nc > 0:
+                sz = ndimage.sum(core_g, cl, range(1, nc + 1))
+                keep_lbls = [i + 1 for i, s in enumerate(sz) if s >= 22]
+                true_gold_obj = ndimage.binary_dilation(np.isin(cl, keep_lbls), iterations=4) & raw_g
+            else:
+                true_gold_obj = np.zeros((H, W), dtype=bool)
+            fake_gold = raw_g & (~true_gold_obj)
+            costs_hw[fake_gold, gs] += 65.0
     lbl_2d = np.argmin(costs_hw, axis=-1)
     edge_2d = np.zeros((H, W), dtype=bool)
     edge_2d[:, 1:] |= lbl_2d[:, 1:] != lbl_2d[:, :-1]
@@ -1506,25 +1540,30 @@ def _compute_3d_surface_relief(
     f1: np.ndarray,
     f2: np.ndarray,
     fn: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute signed per-triangle 3D local protrusion `tri_h` (mm, >0 ridge/dome, <0 groove/cavity) & edge concavity."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute multi-scale 3D surface protrusion `(h_fine, h_med)` in mm, `edge_conc`, `face_conc`, and `valley_score`."""
     n_verts = len(points)
     n_faces = len(tris)
     if n_verts == 0 or n_faces == 0:
-        return np.zeros(n_faces, dtype=np.float32), np.zeros(len(f1), dtype=np.float32), np.zeros(n_faces, dtype=np.float32)
+        z_f = np.zeros(n_faces, dtype=np.float32)
+        return z_f, z_f, np.zeros(len(f1), dtype=np.float32), z_f, z_f
 
     v_adj_sum = np.zeros((n_verts, 3), dtype=np.float64)
     v_adj_cnt = np.zeros(n_verts, dtype=np.float64)
     edges = np.vstack([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
     cur = points.copy()
-    for _ in range(14):
+    cur_fine = cur
+    for it in range(20):
         v_adj_sum.fill(0.0)
         v_adj_cnt.fill(0.0)
         np.add.at(v_adj_sum, edges[:, 0], cur[edges[:, 1]])
         np.add.at(v_adj_sum, edges[:, 1], cur[edges[:, 0]])
         np.add.at(v_adj_cnt, edges[:, 0], 1.0)
         np.add.at(v_adj_cnt, edges[:, 1], 1.0)
-        cur = 0.35 * cur + 0.65 * (v_adj_sum / np.maximum(v_adj_cnt[:, None], 1.0))
+        cur = 0.30 * cur + 0.70 * (v_adj_sum / np.maximum(v_adj_cnt[:, None], 1.0))
+        if it == 4:
+            cur_fine = cur.copy()
+    cur_med = cur
 
     vn = np.zeros((n_verts, 3), dtype=np.float64)
     np.add.at(vn, tris[:, 0], fn)
@@ -1532,19 +1571,25 @@ def _compute_3d_surface_relief(
     np.add.at(vn, tris[:, 2], fn)
     vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-12)
 
-    v_h = np.einsum("ij,ij->i", points - cur, vn)
-    tri_h = v_h[tris].mean(axis=1).astype(np.float32)
+    h_fine = np.einsum("ij,ij->i", points - cur_fine, vn)[tris].mean(axis=1).astype(np.float32)
+    h_med = np.einsum("ij,ij->i", points - cur_med, vn)[tris].mean(axis=1).astype(np.float32)
 
     if len(f1) == 0:
-        return tri_h, np.zeros(0, dtype=np.float32), np.zeros(n_faces, dtype=np.float32)
+        z_f = np.zeros(n_faces, dtype=np.float32)
+        return h_fine, h_med, np.zeros(0, dtype=np.float32), z_f, np.maximum(0.0, -h_fine)
     tri_c = points[tris].mean(axis=1)
     e_vec = tri_c[f2] - tri_c[f1]
     e_dir = e_vec / np.maximum(np.linalg.norm(e_vec, axis=1, keepdims=True), 1e-9)
     conc = np.einsum("ij,ij->i", fn[f1] - fn[f2], e_dir).astype(np.float32)
-    face_valley = np.zeros(n_faces, dtype=np.float32)
-    np.maximum.at(face_valley, f1, np.maximum(0.0, conc))
-    np.maximum.at(face_valley, f2, np.maximum(0.0, conc))
-    return tri_h, conc, face_valley
+    face_conc = np.zeros(n_faces, dtype=np.float32)
+    np.maximum.at(face_conc, f1, np.maximum(0.0, conc))
+    np.maximum.at(face_conc, f2, np.maximum(0.0, conc))
+    valley_score = (
+        np.maximum(0.0, -h_fine) * 1.35
+        + np.maximum(0.0, -h_med) * 0.85
+        + face_conc * 1.60
+    ).astype(np.float32)
+    return h_fine, h_med, conc, face_conc, valley_score
 
 
 def _project_points_persp(
@@ -1768,6 +1813,8 @@ def _align_and_project_ortho_view(
     cost_2d: np.ndarray,
     pix_conf: np.ndarray,
     lab_hw: np.ndarray,
+    *,
+    has_multiview: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """7-DOF perspective + groove-aligned camera registration, DTW+2D feature warp, and depth-occlusion-safe projection."""
     from PIL import Image
@@ -1816,13 +1863,14 @@ def _align_and_project_ortho_view(
         sub_c, sub_n, sub_val = tri_c[sub_idx], face_normals[sub_idx], is_valley_tri[sub_idx]
     else:
         sub_c, sub_n, sub_val = tri_c, face_normals, is_valley_tri
+    sub_head = ((sub_c[:, 2] - z_min_3d) / H_mm) >= 0.54
 
     def _eval_pose(yaw_d: float, pitch_d: float, pk: float, sx_mul: float = 1.0, sy_mul: float = 1.0, dx_px: float = 0.0, dy_px: float = 0.0):
         u, v, _, fwd = _project_points_persp(sub_c, yaw_d, pitch_d, pk, center_3d, radius_3d)
         vis_m = (sub_n @ fwd) < 0.15
         if int(vis_m.sum()) < 8:
             vis_m = np.ones(len(sub_c), dtype=bool)
-        u_v, v_v, val_v = u[vis_m], v[vis_m], sub_val[vis_m]
+        u_v, v_v, val_v, head_v = u[vis_m], v[vis_m], sub_val[vis_m], sub_head[vis_m]
         u0, u1 = float(np.percentile(u_v, 0.5)), float(np.percentile(u_v, 99.5))
         v0, v1 = float(np.percentile(v_v, 0.5)), float(np.percentile(v_v, 99.5))
         sc_u = ((su1 - su0) / max(1e-6, u1 - u0)) * sx_mul
@@ -1836,13 +1884,30 @@ def _align_and_project_ortho_view(
         iou = int((sil & fg_s).sum()) / float(max(1, int((sil | fg_s).sum())))
         ok_val = ok & val_v
         eh = float(e2_s[py[ok_val], px[ok_val]].mean()) if np.any(ok_val) else 0.0
-        return iou + 0.24 * eh, iou
+        ok_head_val = ok_val & head_v
+        eh_head = float(e2_s[py[ok_head_val], px[ok_head_val]].mean()) if np.any(ok_head_val) else eh
+        groove_bonus = (0.16 * eh + 0.22 * eh_head) if view_key == "front" else (0.24 * eh)
+        return iou + groove_bonus, iou
 
     best = (-1.0, base_yaw_deg, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0)
-    # Only search wide yaw/perspective on organic sculpts (>= 4000 tris); keep crisp ortho priority on low-poly primitives
-    yaw_range = range(-28, 29, 4) if n_faces >= 4000 else (-8, -4, 0, 4, 8)
-    pitch_range = (-14, -9, -4, 0, 4, 9) if n_faces >= 4000 else (-4, 0, 4)
-    pk_range = (0.0, 0.20, 0.35) if n_faces >= 4000 else (0.0,)
+    # When a 4-view orthographic turnaround is present, `front` is canonical 0° front (clamp yaw to ±1.5° so
+    # asymmetric hand props / hat pom-poms never twist the symmetric 3D eye sockets & eyebrows sideways!).
+    if n_faces < 4000:
+        yaw_range: Iterable[int] = (-8, -4, 0, 4, 8)
+        pitch_range: Iterable[int] = (-4, 0, 4)
+        pk_range: Iterable[float] = (0.0,)
+        max_yaw_dev = 8.0
+    elif view_key == "front" and has_multiview:
+        yaw_range = (-1, 0, 1)
+        pitch_range = (-12, -8, -4, 0, 4, 8)
+        pk_range = (0.0, 0.18, 0.32)
+        max_yaw_dev = 1.5
+    else:
+        yaw_range = range(-28, 29, 4)
+        pitch_range = (-12, -8, -4, 0, 4, 8)
+        pk_range = (0.0, 0.18, 0.32)
+        max_yaw_dev = 32.0
+
     for dyaw in yaw_range:
         for dpitch in pitch_range:
             for pk in pk_range:
@@ -1859,20 +1924,23 @@ def _align_and_project_ortho_view(
                 for dy, dp, dpk, dsx, dsy, ddx, ddy in [
                     (step_ang, 0, 0, 0, 0, 0, 0), (-step_ang, 0, 0, 0, 0, 0, 0),
                     (0, step_ang, 0, 0, 0, 0, 0), (0, -step_ang, 0, 0, 0, 0, 0),
-                    (0, 0, 0.08, 0, 0, 0, 0), (0, 0, -0.08, 0, 0, 0, 0),
+                    (0, 0, 0.07, 0, 0, 0, 0), (0, 0, -0.07, 0, 0, 0, 0),
                     (0, 0, 0, step_s, 0, 0, 0), (0, 0, 0, -step_s, 0, 0, 0),
                     (0, 0, 0, 0, step_s, 0, 0), (0, 0, 0, 0, -step_s, 0, 0),
                     (0, 0, 0, 0, 0, step_d, 0), (0, 0, 0, 0, 0, -step_d, 0),
                     (0, 0, 0, 0, 0, 0, step_d), (0, 0, 0, 0, 0, 0, -step_d),
                 ]:
-                    npk = max(0.0, min(0.55, pkb + dpk))
+                    nyaw = yb + dy
+                    if abs(nyaw - base_yaw_deg) > max_yaw_dev:
+                        continue
+                    npk = max(0.0, min(0.50, pkb + dpk))
                     nsx = max(0.88, min(1.14, sxm + dsx))
                     nsy = max(0.88, min(1.14, sym + dsy))
                     ndx = max(-10.0, min(10.0, dxp + ddx))
                     ndy = max(-10.0, min(10.0, dyp + ddy))
-                    sc, iou = _eval_pose(yb + dy, pb + dp, npk, nsx, nsy, ndx, ndy)
+                    sc, iou = _eval_pose(nyaw, pb + dp, npk, nsx, nsy, ndx, ndy)
                     if sc > best[0] + 1e-4:
-                        best = (sc, yb + dy, pb + dp, npk, nsx, nsy, ndx, ndy, iou)
+                        best = (sc, nyaw, pb + dp, npk, nsx, nsy, ndx, ndy, iou)
                         _, yb, pb, pkb, sxm, sym, dxp, dyp, best_iou = best
                         improved = True
 
@@ -1895,7 +1963,8 @@ def _align_and_project_ortho_view(
 
     # MVS Z-buffer depth-discontinuity occlusion guard (height-split in `front` so deep eye sockets under overhanging
     # brows stay 100% visible while held props/arms on the torso block chest/sleeve bleed!)
-    occ_rad = max(5, int(round(0.026 * max(H, W))))
+    occ_rad_frac = 0.026 if view_key == "front" else 0.044
+    occ_rad = max(5, int(round(occ_rad_frac * max(H, W))))
     z_near = ndimage.minimum_filter(zbuf, size=2 * occ_rad + 1)
     occ_shadow = np.zeros((H, W), dtype=bool)
     if n_faces >= 4000:
@@ -1903,7 +1972,7 @@ def _align_and_project_ortho_view(
         if view_key == "front":
             occ_thr = np.where(hit_z_norm >= 0.54, 0.095 * diag_mm, 0.048 * diag_mm)
         else:
-            occ_thr = 0.050 * diag_mm
+            occ_thr = 0.044 * diag_mm
         occ_shadow[hit_mask] = (zbuf[hit_mask] - z_near[hit_mask]) > occ_thr
 
     if n_faces >= 4000:
@@ -1917,6 +1986,18 @@ def _align_and_project_ortho_view(
         e3_full[hit_mask] = np.clip(face_valley[fbuf[hit_mask]] * 3.5 + norm_grad[hit_mask] * 0.85, 0.0, 1.0)
         e3_full[~ndimage.binary_erosion(hit_mask, iterations=2)] = 0.0
         du_w, dv_w = _warp_2d_edges_to_3d_grooves(e3_full, hit_mask, e2_full, fg_2d)
+        if view_key == "front":
+            hy_all, hx_all = np.nonzero(hit_mask)
+            f_hit_all = fbuf[hy_all, hx_all]
+            hz_all = (tri_c[f_hit_all, 2] - z_min_3d) / H_mm
+            hx_mm = np.abs(tri_c[f_hit_all, 0] - center_3d[0])
+            face_core_pix = (hz_all >= 0.58) & (hz_all <= 0.78) & (hx_mm <= 0.22 * float(span_3d[0]))
+            if np.any(face_core_pix):
+                band_2d = np.zeros((H, W), dtype=np.float32)
+                band_2d[hy_all[face_core_pix], hx_all[face_core_pix]] = 1.0
+                band_2d = ndimage.gaussian_filter(band_2d, sigma=7.0)
+                band_2d = np.clip(band_2d / max(1e-4, float(band_2d.max())), 0.0, 1.0)
+                du_w = du_w * (1.0 - 0.68 * band_2d)
     else:
         du_w = np.zeros((H, W), dtype=np.float32)
         dv_w = np.zeros((H, W), dtype=np.float32)
@@ -2003,8 +2084,8 @@ def auto_paint_sculpt_multiview(
 
     prot = np.zeros(n_faces, dtype=bool) if protected_mask is None else np.asarray(protected_mask, dtype=bool)
     f1, f2, dots, fn = build_face_adjacency(points, tris)
-    tri_h, edge_conc, face_valley = _compute_3d_surface_relief(points, tris, f1, f2, fn)
-    is_valley_tri = (face_valley > 0.10) | (tri_h < -0.22)
+    h_fine, h_med, edge_conc, face_conc, valley_score = _compute_3d_surface_relief(points, tris, f1, f2, fn)
+    is_valley_tri = (valley_score > 0.32) | (h_med < -0.20)
 
     span = points.max(axis=0) - points.min(axis=0)
     x_elongated = (float(span[0]) > float(span[1]) * 1.15) and (float(span[0]) > float(span[2]) * 1.35)
@@ -2012,20 +2093,37 @@ def auto_paint_sculpt_multiview(
         yaw_map = {"front": 90.0, "left": 0.0, "back": 270.0, "right": 180.0}
     else:
         yaw_map = {"front": 0.0, "left": 90.0, "back": 180.0, "right": 270.0}
-    boost_map = {"front": 1.65, "back": 1.15, "left": 1.30, "right": 1.10}
+    has_multiview = len(views_data) >= 3
+    boost_map = (
+        {"front": 1.45, "back": 1.15, "left": 1.05, "right": 1.05}
+        if n_faces >= 4000
+        else {"front": 1.65, "back": 1.15, "left": 1.30, "right": 1.10}
+    )
 
     tot_cost = np.zeros((n_faces, K), dtype=np.float64)
     tot_w = np.zeros(n_faces, dtype=np.float64)
+    best_w = np.zeros(n_faces, dtype=np.float32)
+    wta_cost = np.zeros((n_faces, K), dtype=np.float32)
+    front_w = np.zeros(n_faces, dtype=np.float32)
+    front_cost = np.zeros((n_faces, K), dtype=np.float32)
     ious: list[str] = []
 
     for vk, (fg_v, rgb_v) in views_data.items():
         c2d, conf2d, lab_hw = _compute_autopaint_pixel_costs(rgb_v, fg_v, pal_rgb, roles)
         fc, fw, iou = _align_and_project_ortho_view(
-            points, tris, fn, face_valley, is_valley_tri, yaw_map[vk], vk, fg_v, c2d, conf2d, lab_hw
+            points, tris, fn, face_conc, is_valley_tri, yaw_map[vk], vk, fg_v, c2d, conf2d, lab_hw,
+            has_multiview=has_multiview,
         )
         w_v = fw.astype(np.float64) * boost_map.get(vk, 1.0)
         tot_cost += fc.astype(np.float64) * w_v[:, None]
         tot_w += w_v
+        w_vf = w_v.astype(np.float32)
+        if vk == "front":
+            front_w = w_vf.copy()
+            front_cost = fc.copy()
+        take = w_vf > best_w
+        best_w[take] = w_vf[take]
+        wta_cost[take] = fc[take]
         ious.append(f"{vk}={iou:.2f}")
 
     tri_c = points[tris].mean(axis=1)
@@ -2036,71 +2134,102 @@ def auto_paint_sculpt_multiview(
 
     if len(f1) > 0:
         ang_deg = np.degrees(np.arccos(np.clip(dots, -1.0, 1.0)))
-        edge_h = 0.5 * (tri_h[f1] + tri_h[f2])
-        is_concave_groove = (
-            ((edge_conc > 0.030) & (ang_deg >= 4.5))
-            | ((edge_conc > 0.016) & (edge_h < -0.15))
+        edge_h_fine = 0.5 * (h_fine[f1] + h_fine[f2])
+        edge_h_med = 0.5 * (h_med[f1] + h_med[f2])
+        edge_val = 0.5 * (valley_score[f1] + valley_score[f2])
+        genuinely_concave = (edge_conc > 0.008) | (edge_h_med < -0.10)
+        is_concave_groove = genuinely_concave & (
+            ((edge_conc > 0.026) & (ang_deg >= 4.0))
+            | ((edge_val > 0.34) & (edge_h_med < -0.02))
+            | (edge_h_med < -0.16)
+            | ((edge_h_fine < -0.09) & (edge_conc > 0.012))
         )
-        is_convex_corner = (~is_concave_groove) & (edge_conc < -0.025) & (ang_deg >= 14.0)
-        is_horiz_wall_corner = is_convex_corner & (np.abs(fn[f1, 2]) < 0.38) & (np.abs(fn[f2, 2]) < 0.38)
-        is_convex_smooth = (~is_concave_groove) & (~is_convex_corner) & (edge_conc <= 0.014) & (edge_h >= -0.06) & (ang_deg < 14.0)
+        is_convex_corner = (~is_concave_groove) & (
+            ((edge_conc < -0.020) & (ang_deg >= 11.0))
+            | ((edge_h_med > 0.14) & (edge_conc < -0.008) & (ang_deg >= 9.0))
+        )
+        is_horiz_wall_corner = is_convex_corner & (np.abs(fn[f1, 2]) < 0.42) & (np.abs(fn[f2, 2]) < 0.42)
+        is_top_to_wall = (~is_concave_groove) & (n_faces >= 4000) & (
+            ((fn[f1, 2] > 0.46) & (np.abs(fn[f2, 2]) < 0.40))
+            | ((fn[f2, 2] > 0.46) & (np.abs(fn[f1, 2]) < 0.40))
+        )
+        is_convex_smooth = (~is_concave_groove) & (~is_convex_corner) & (~is_top_to_wall) & (edge_val < 0.20) & (ang_deg < 14.0)
         edge_aff = np.where(
             is_concave_groove,
-            0.0006,
+            0.00015,
             np.where(
-                is_convex_smooth,
-                1.55,
-                np.where(is_horiz_wall_corner, 2.20, np.where(is_convex_corner, 0.22, np.exp(-((ang_deg / 16.0) ** 2)))),
+                is_horiz_wall_corner,
+                3.20,
+                np.where(
+                    is_top_to_wall,
+                    0.06,
+                    np.where(
+                        is_convex_smooth,
+                        1.65,
+                        np.where(is_convex_corner, 0.20, np.exp(-((ang_deg / 15.0) ** 2))),
+                    ),
+                ),
             ),
         ).astype(np.float32)
         valid_e = (~prot[f1]) & (~prot[f2])
         ef1, ef2, eaff = f1[valid_e], f2[valid_e], edge_aff[valid_e]
-        non_groove_valid = valid_e & (~is_concave_groove)
     else:
         ef1 = ef2 = np.zeros(0, dtype=np.int32)
         eaff = np.zeros(0, dtype=np.float32)
-        non_groove_valid = np.zeros(0, dtype=bool)
+        edge_h_med = np.zeros(0, dtype=np.float32)
+        is_concave_groove = np.zeros(0, dtype=bool)
+        valid_e = np.zeros(0, dtype=bool)
 
-    obs_w = tot_w.astype(np.float32)
-    obs_w[prot] = 0.0
-    obs_cost = np.zeros((n_faces, K), dtype=np.float32)
-    has_obs = obs_w > 1e-6
-    obs_cost[has_obs] = (tot_cost[has_obs] / tot_w[has_obs, None]).astype(np.float32)
+    # Winner-Take-All Best-View MVS on sculpted meshes eliminates multi-view double-ribbon ghosting & cross-view halo fighting
+    if n_faces >= 4000:
+        obs_w = best_w.copy()
+        obs_w[prot] = 0.0
+        obs_cost = wta_cost.copy()
+        has_obs = obs_w > 1e-6
+    else:
+        obs_w = tot_w.astype(np.float32)
+        obs_w[prot] = 0.0
+        obs_cost = np.zeros((n_faces, K), dtype=np.float32)
+        has_obs = obs_w > 1e-6
+        obs_cost[has_obs] = (tot_cost[has_obs] / tot_w[has_obs, None]).astype(np.float32)
 
     pal_lab = rgb_to_lab(pal_rgb)
     red_slots = [i for i in range(K) if float(pal_lab[i, 1]) > 35.0 and roles[i] not in ("white", "black")]
+    green_slots = [i for i in range(K) if float(pal_lab[i, 1]) < -20.0 and roles[i] not in ("white", "black")]
     black_idx = next((i for i, r in enumerate(roles) if r == "black"), -1)
     white_idx = next((i for i, r in enumerate(roles) if r == "white"), -1)
 
     if n_faces >= 4000:
-        # 1. Ambient-occlusion crevice de-shadowing (strictly concave crevices `tri_h < -0.07`, never protruding nose/brow domes!)
+        # 1. Ambient-occlusion crevice de-shadowing (strictly concave crevices, NEVER protruding brow ridges or nose button!)
         if black_idx >= 0:
-            ao_crevice = has_obs & (z_norm > 0.24) & (tri_h < -0.07)
-            obs_cost[ao_crevice, black_idx] += 48.0
+            ao_crevice = has_obs & (z_norm > 0.24) & ((h_fine < -0.08) | ((h_med < -0.20) & (h_fine < -0.02)))
+            obs_cost[ao_crevice, black_idx] += 54.0
             if not x_elongated:
                 back_upper_shadow = has_obs & (z_norm > 0.50) & (tri_c[:, 1] > center_3d[1] + 4.0)
                 obs_cost[back_upper_shadow, black_idx] += 55.0
 
-        # 2. Protruding fur-puff protection against smooth hat/coat grazing bleed
-        if white_idx >= 0 and red_slots:
-            puffy_white_cand = has_obs & (tri_h > 0.16) & (obs_cost[:, white_idx] < 38.0)
-            for rs in red_slots:
-                near_tie = puffy_white_cand & ((obs_cost[:, white_idx] - obs_cost[:, rs]) < 18.0) & (z_norm > 0.20)
-                obs_cost[near_tie, white_idx] -= 14.0
-
-        # 3. Recessed mouth pocket vs convex protruding lips prior
+        # 2. Recessed mouth pocket vs convex protruding lips prior + eye-socket temple rim guard
         head_m = (z_norm >= 0.55) & (z_norm <= 0.78) & has_obs
-        if np.any(head_m) and red_slots and not x_elongated:
+        if np.any(head_m) and not x_elongated:
             head_dom = int(np.bincount(np.argmin(obs_cost[head_m], axis=1), minlength=K).argmax())
-            if head_dom not in red_slots:
-                lip_convex = (z_norm >= 0.50) & (z_norm <= 0.66) & (fn[:, 1] < -0.25) & (tri_h > 0.14)
+            if red_slots and head_dom not in red_slots:
+                lip_convex = (z_norm >= 0.50) & (z_norm <= 0.66) & (fn[:, 1] < -0.25) & ((h_fine > 0.10) | (h_med > 0.18))
                 for rs in red_slots:
-                    obs_cost[lip_convex, rs] += 28.0 * np.minimum(2.0, tri_h[lip_convex] / 0.25)
+                    obs_cost[lip_convex, rs] += 34.0
+            if white_idx >= 0 and head_dom != white_idx:
+                temple_ridge = (
+                    (z_norm >= 0.60)
+                    & (z_norm <= 0.76)
+                    & (np.abs(tri_c[:, 0] - center_3d[0]) > 0.14 * float(span[0]))
+                    & (h_fine > 0.05)
+                    & (h_med > 0.10)
+                )
+                obs_cost[temple_ridge, white_idx] += 36.0
 
     cur_c = obs_cost.copy()
     cur_conf = np.minimum(1.0, obs_w / 0.22).astype(np.float32)
     if len(ef1) > 0:
-        anchor_w = obs_w * 24.0
+        anchor_w = obs_w * 20.0
         for _ in range(95):
             acc_c = obs_cost * anchor_w[:, None]
             acc_w = anchor_w.copy()
@@ -2121,7 +2250,7 @@ def auto_paint_sculpt_multiview(
     tot_area = max(1e-8, float(areas.sum()))
 
     if len(ef1) > 0:
-        lam_per_face = np.where(obs_w >= 0.12, 15.0, 36.0).astype(np.float32)[:, None]
+        lam_per_face = np.where(obs_w >= 0.12, 16.0, 38.0).astype(np.float32)[:, None]
         for _ in range(16):
             votes = np.zeros((n_faces, K), dtype=np.float32)
             np.add.at(votes, (ef1, labels[ef2]), eaff)
@@ -2134,67 +2263,207 @@ def auto_paint_sculpt_multiview(
                 break
             labels = nxt
 
-        # 3D Concave-Valley-Bounded Lobe Purification on sculpted organic meshes
+        # Vincent-Soille Multi-Scale 3D Cavity Watershed Superfacet Purification & Groove-Center Snapping
         if n_faces >= 4000:
-            lobe_adj: list[list[int]] = [[] for _ in range(n_faces)]
-            for a_i, b_i in zip(f1[non_groove_valid].tolist(), f2[non_groove_valid].tolist()):
-                lobe_adj[a_i].append(b_i)
-                lobe_adj[b_i].append(a_i)
-            vis_lobe = prot.copy()
+            front_lbl = np.argmin(front_cost, axis=1)
+            is_front_face_feature = (
+                (~prot)
+                & (z_norm >= 0.615)
+                & (z_norm <= 0.78)
+                & (x_elongated or (tri_c[:, 1] < center_3d[1] - 6.0))
+                & (front_w >= 0.12)
+                & np.isin(front_lbl, [i for i in (black_idx, white_idx) if i >= 0])
+            )
+
+            is_valley_moat = prot | (valley_score >= 0.28) | (h_med <= -0.15) | (h_fine <= -0.078)
+            basin_edge = valid_e & (~is_valley_moat[f1]) & (~is_valley_moat[f2]) & (~is_concave_groove)
+            full_adj: list[list[int]] = [[] for _ in range(n_faces)]
+            for a_i, b_i in zip(ef1.tolist(), ef2.tolist()):
+                full_adj[a_i].append(b_i)
+                full_adj[b_i].append(a_i)
+            basin_adj: list[list[int]] = [[] for _ in range(n_faces)]
+            for a_i, b_i in zip(f1[basin_edge].tolist(), f2[basin_edge].tolist()):
+                basin_adj[a_i].append(b_i)
+                basin_adj[b_i].append(a_i)
+
+            basin_idx = np.full(n_faces, -1, dtype=np.int32)
+            basins: list[np.ndarray] = []
+            seeded = prot.copy()
+
             for s in range(n_faces):
-                if vis_lobe[s]:
+                if is_valley_moat[s] or basin_idx[s] >= 0:
                     continue
+                b_id = len(basins)
                 comp = [s]
-                vis_lobe[s] = True
+                basin_idx[s] = b_id
                 q = deque([s])
                 while q:
                     c = q.popleft()
-                    for nb in lobe_adj[c]:
-                        if not vis_lobe[nb]:
-                            vis_lobe[nb] = True
+                    for nb in basin_adj[c]:
+                        if not is_valley_moat[nb] and basin_idx[nb] < 0:
+                            basin_idx[nb] = b_id
                             comp.append(nb)
                             q.append(nb)
                 c_arr = np.asarray(comp, dtype=np.int32)
-                lobe_area = float(areas[c_arr].sum())
-                if lobe_area > 0.035 * tot_area or len(c_arr) < 4:
-                    continue
-                z_m = float(z_norm[c_arr].mean())
-                l_cnts = np.bincount(labels[c_arr], weights=areas[c_arr], minlength=K)
-                dom_l = int(l_cnts.argmax())
-                dom_frac = float(l_cnts[dom_l]) / max(1e-8, lobe_area)
-                has_eye_pair = (
-                    0.58 <= z_m <= 0.78
-                    and white_idx >= 0
-                    and black_idx >= 0
-                    and l_cnts[white_idx] > 0.08 * lobe_area
-                    and l_cnts[black_idx] > 0.04 * lobe_area
-                )
-                if has_eye_pair:
-                    continue
-                has_white_here = (white_idx >= 0) and (l_cnts[white_idx] >= 0.03 * lobe_area)
-                if (
-                    not x_elongated
-                    and not has_white_here
-                    and 0.55 <= z_m <= 0.67
-                    and black_idx >= 0
-                    and float(tri_c[c_arr, 1].mean()) < center_3d[1] - 12.0
-                    and abs(float(tri_c[c_arr, 0].mean()) - center_3d[0]) < 13.0
-                    and float(tri_h[c_arr].mean()) > 0.12
-                    and l_cnts[black_idx] >= 0.22 * lobe_area
-                ):
-                    labels[c_arr] = black_idx
-                    continue
-                if dom_frac >= 0.56:
-                    labels[c_arr] = dom_l
+                basins.append(c_arr)
+                seeded[c_arr] = True
 
-        # Connected-component despeckle preserving crisp eye pupils, sclera, and nose on front head
-        z_face_lo = z_min + 0.54 * H_mm
+            n_b = len(basins)
+            if n_b > 0:
+                b_areas = np.array([float(areas[c].sum()) for c in basins], dtype=np.float64)
+                b_hmed = np.array([float(h_med[c].mean()) for c in basins], dtype=np.float64)
+                b_z = np.array([float(z_norm[c].mean()) for c in basins], dtype=np.float64)
+                b_cent = np.array([tri_c[c].mean(axis=0) for c in basins], dtype=np.float64)
+                b_votes = np.zeros((n_b, K), dtype=np.float64)
+                for bi, c_arr in enumerate(basins):
+                    wv = areas[c_arr] * (0.15 + obs_w[c_arr])
+                    b_votes[bi] = np.bincount(labels[c_arr], weights=wv, minlength=K)
+
+                # Connect adjacent protruding trim puffs (`h_med > +0.06`) across shallow internal puff dimples (`h_med > -0.045`)
+                shallow_owner = basin_idx.copy()
+                sq = deque(np.nonzero(shallow_owner >= 0)[0].tolist())
+                dist_sh = np.where(shallow_owner >= 0, 0, 99)
+                while sq:
+                    cf = sq.popleft()
+                    if dist_sh[cf] >= 6:
+                        continue
+                    for nb in full_adj[cf]:
+                        if not prot[nb] and h_med[nb] > -0.085 and shallow_owner[nb] < 0:
+                            shallow_owner[nb] = shallow_owner[cf]
+                            dist_sh[nb] = dist_sh[cf] + 1
+                            sq.append(nb)
+
+                same_band_adj: list[set[int]] = [set() for _ in range(n_b)]
+                sh_diff = (
+                    valid_e
+                    & (shallow_owner[f1] >= 0)
+                    & (shallow_owner[f2] >= 0)
+                    & (shallow_owner[f1] != shallow_owner[f2])
+                    & (edge_h_med > -0.08)
+                    & (edge_conc < 0.095)
+                )
+                max_puff_dist = 0.14 * H_mm
+                for b1, b2 in zip(shallow_owner[f1[sh_diff]].tolist(), shallow_owner[f2[sh_diff]].tolist()):
+                    if (
+                        b_hmed[b1] > 0.06 and b_hmed[b2] > 0.06
+                        and b_areas[b1] < 0.035 * tot_area and b_areas[b2] < 0.035 * tot_area
+                        and float(np.linalg.norm(b_cent[b1] - b_cent[b2])) < max_puff_dist
+                    ):
+                        same_band_adj[b1].add(b2)
+                        same_band_adj[b2].add(b1)
+
+                b_dom_raw = np.argmax(b_votes, axis=1)
+                b_votes_band = b_votes.copy()
+                for bi in range(n_b):
+                    self_tot = float(b_votes[bi].sum())
+                    if self_tot <= 1e-8 or not same_band_adj[bi]:
+                        continue
+                    if white_idx >= 0 and (b_votes[bi, white_idx] / self_tot) >= 0.36:
+                        continue
+                    nbs = list(same_band_adj[bi])
+                    nb_doms = [int(b_dom_raw[nj]) for nj in nbs]
+                    nb_dom_counts = np.bincount(nb_doms, minlength=K)
+                    top_nb_c = int(nb_dom_counts.argmax())
+                    top_nb_area = sum(float(b_areas[nj]) for nj in nbs if int(b_dom_raw[nj]) == top_nb_c)
+                    unanimous_larger_white = (
+                        top_nb_c == white_idx
+                        and nb_dom_counts[top_nb_c] == len(nbs)
+                        and top_nb_area >= 1.25 * float(b_areas[bi])
+                    )
+                    if nb_dom_counts[top_nb_c] >= 2 or unanimous_larger_white:
+                        nb_sum = sum((b_votes[nj] for nj in nbs if int(b_dom_raw[nj]) == top_nb_c), np.zeros(K, dtype=np.float64))
+                        nb_tot = float(nb_sum.sum())
+                        if nb_tot > 1e-8:
+                            blend_k = 0.90 if unanimous_larger_white else 0.65
+                            b_votes_band[bi] = b_votes[bi] + blend_k * self_tot * (nb_sum / nb_tot)
+
+                for bi, c_arr in enumerate(basins):
+                    b_area = b_areas[bi]
+                    if len(c_arr) < 3 or b_area > 0.048 * tot_area:
+                        continue
+                    n_coherence = float(np.linalg.norm(fn[c_arr].mean(axis=0)))
+                    if n_coherence > 0.940 and b_area > 0.0010 * tot_area:
+                        continue
+
+                    z_m = b_z[bi]
+                    l_cnts = b_votes_band[bi]
+                    w_tot = max(1e-8, float(l_cnts.sum()))
+
+                    has_eye_pair = (
+                        0.59 <= z_m <= 0.78
+                        and white_idx >= 0
+                        and black_idx >= 0
+                        and float(areas[c_arr][labels[c_arr] == white_idx].sum()) > 0.07 * b_area
+                        and float(areas[c_arr][labels[c_arr] == black_idx].sum()) > 0.03 * b_area
+                    )
+                    if has_eye_pair:
+                        continue
+
+                    has_white_here = (white_idx >= 0) and (float(areas[c_arr][labels[c_arr] == white_idx].sum()) >= 0.03 * b_area)
+                    if (
+                        not x_elongated
+                        and not has_white_here
+                        and 0.58 <= z_m <= 0.67
+                        and black_idx >= 0
+                        and float(tri_c[c_arr, 1].mean()) < center_3d[1] - 12.0
+                        and abs(float(tri_c[c_arr, 0].mean()) - center_3d[0]) < 13.0
+                        and b_hmed[bi] > 0.15
+                        and float(areas[c_arr][labels[c_arr] == black_idx].sum()) >= 0.20 * b_area
+                    ):
+                        labels[c_arr] = black_idx
+                        continue
+
+                    if white_idx >= 0 and b_hmed[bi] > 0.055 and (l_cnts[white_idx] / w_tot) >= 0.36:
+                        editable = c_arr[~is_front_face_feature[c_arr]]
+                        labels[editable] = white_idx
+                        continue
+
+                    if red_slots and green_slots and b_hmed[bi] > 0.18 and b_area < 0.012 * tot_area:
+                        best_rs = max(red_slots, key=lambda r_i: float(l_cnts[r_i]))
+                        if (l_cnts[best_rs] / w_tot) >= 0.26 and int(l_cnts.argmax()) in green_slots:
+                            editable = c_arr[~is_front_face_feature[c_arr]]
+                            labels[editable] = best_rs
+                            continue
+
+                    dom_l = int(l_cnts.argmax())
+                    if (float(l_cnts[dom_l]) / w_tot) >= 0.48:
+                        editable = c_arr[~is_front_face_feature[c_arr]]
+                        labels[editable] = dom_l
+
+            pq: list[tuple[float, int]] = []
+            in_ws = seeded.copy()
+            in_ws[is_front_face_feature] = True
+            for fi in np.nonzero(in_ws)[0].tolist():
+                for nb in full_adj[fi]:
+                    if not in_ws[nb]:
+                        heapq.heappush(pq, (float(valley_score[nb]), nb))
+
+            while pq:
+                _, cur_f = heapq.heappop(pq)
+                if in_ws[cur_f]:
+                    continue
+                nb_votes = np.zeros(K, dtype=np.float64)
+                for nb in full_adj[cur_f]:
+                    if in_ws[nb] and not prot[nb]:
+                        d_cos = max(0.05, float(np.dot(fn[cur_f], fn[nb])) + 0.5)
+                        nb_votes[labels[nb]] += d_cos
+                if nb_votes.max() > 0:
+                    labels[cur_f] = int(nb_votes.argmax())
+                in_ws[cur_f] = True
+                for nb in full_adj[cur_f]:
+                    if not in_ws[nb]:
+                        heapq.heappush(pq, (float(valley_score[nb]), nb))
+
+        # Connected-component despeckle preserving crisp eye pupils, sclera, eyebrows, and nose on front head
+        slot_area_frac = np.array([float(areas[(labels == k) & (~prot)].sum()) / tot_area for k in range(K)], dtype=np.float64)
+        z_face_lo = z_min + (0.61 if n_faces >= 4000 else 0.54) * H_mm
         adj_lists: list[list[int]] = [[] for _ in range(n_faces)]
         for a_i, b_i in zip(ef1.tolist(), ef2.tolist()):
             adj_lists[a_i].append(b_i)
             adj_lists[b_i].append(a_i)
         visited = prot.copy()
-        base_min = max(3, min(45, int(round(n_faces * 0.00060))))
+        base_min = max(3, min(75, int(round(n_faces * 0.00095))))
+        major_bleed_min = max(base_min, int(round(n_faces * 0.0042))) if n_faces >= 4000 else base_min
         eye_min = max(2, min(8, int(round(n_faces * 0.00011))))
         for s in range(n_faces):
             if visited[s]:
@@ -2218,10 +2487,22 @@ def auto_paint_sculpt_multiview(
             is_face_detail = (
                 (ls in (black_idx, white_idx))
                 and (float(tri_c[comp, 2].mean()) >= z_face_lo)
-                and (x_elongated or float(tri_c[comp, 1].mean()) < center_3d[1])
+                and (x_elongated or float(tri_c[comp, 1].mean()) < center_3d[1] - (5.0 if n_faces >= 4000 else 0.0))
             )
-            min_tris = eye_min if is_face_detail else base_min
-            if len(comp) < min_tris and b_cnt:
+            comp_area = float(areas[comp].sum())
+            is_hat_trim_skin_bleed = (
+                n_faces >= 4000
+                and (not is_face_detail)
+                and white_idx >= 0
+                and ls != white_idx
+                and ls not in (black_idx,)
+                and slot_area_frac[ls] >= 0.16
+                and comp_area < 0.022 * tot_area
+                and float(z_norm[comp].mean()) >= 0.60
+                and b_cnt.get(white_idx, 0) >= 0.65 * max(1, sum(b_cnt.values()))
+            )
+            min_tris = eye_min if is_face_detail else (major_bleed_min if slot_area_frac[ls] >= 0.14 else base_min)
+            if (len(comp) < min_tris or is_hat_trim_skin_bleed) and b_cnt:
                 best_nb = max(b_cnt.items(), key=lambda kv: kv[1])[0]
                 for fi in comp:
                     labels[fi] = best_nb
