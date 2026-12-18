@@ -1375,12 +1375,23 @@ def _discover_multiview_filament_palette(
         picked_degs: list[float] = []
         for bi in np.argsort(sm)[::-1]:
             peak_deg = float(bi * 10.0 + 5.0)
-            if any(min(abs(peak_deg - pd), 360.0 - abs(peak_deg - pd)) < 28.0 for pd in picked_degs):
+            # Avoid picking yellow-green fur highlight shoulders (94°..118°) when vivid green (118°..165°) is already picked,
+            # and avoid picking dark maroon red-hat shadows (335°..360° / 0°..25°) as a separate slot when vivid red is picked!
+            has_vivid_green = any(118.0 <= pd <= 165.0 for pd in picked_degs)
+            has_vivid_red = any(pd <= 42.0 or pd >= 338.0 for pd in picked_degs)
+            if has_vivid_green and 94.0 < peak_deg <= 118.0:
+                continue
+            min_sep = 44.0 if (has_vivid_red and (peak_deg <= 42.0 or peak_deg >= 330.0)) else 28.0
+            if any(min(abs(peak_deg - pd), 360.0 - abs(peak_deg - pd)) < min_sep for pd in picked_degs):
                 continue
             ang_diff = np.minimum(np.abs(hue_deg - peak_deg), 360.0 - np.abs(hue_deg - peak_deg))
             in_sector = ang_diff <= 16.0
+            is_warm_gold_bin = 65.0 <= peak_deg <= 94.0
+            if has_vivid_green and is_warm_gold_bin:
+                in_sector = in_sector & (hue_deg <= 93.0)
             frac = float(in_sector.sum()) / float(n_tot)
-            if frac < 0.0015:
+            min_frac = 0.00025 if is_warm_gold_bin else 0.0015
+            if frac < min_frac:
                 continue
             sec_px, sec_L, sec_C = c_px[in_sector], c_L[in_sector], c_C[in_sector]
             vivid_score = 0.50 * sec_L + 0.80 * sec_C
@@ -1439,17 +1450,29 @@ def _compute_autopaint_pixel_costs(
     gy_l, gx_l = np.gradient(ndimage.gaussian_filter(L_hw, sigma=0.7))
     grad_l = np.hypot(gx_l, gy_l)
     pure_white_seed = fg_2d & (L_hw > 82.0) & (C_hw < 19.0)
-    white_fur_medium = fg_2d & (L_hw > 53.0) & (C_hw < 38.5) & ((L_hw > 70.0) | (grad_l < 11.5))
+    # Exclude cool/neutral dark charcoal strictly in the upper head region (`y < y0 + 0.44 * H_fg`, e.g. studio-lit eyebrows
+    # touching a white hat brim) so body collars & sleeve cuffs keep 100% unbroken white-fur shadow propagation!
+    fg_rows = np.nonzero(fg_2d.any(axis=1))[0]
+    head_y_cut = int(fg_rows[0] + 0.44 * max(1, fg_rows[-1] - fg_rows[0])) if len(fg_rows) >= 4 else H
+    in_head_rows = (np.arange(H)[:, None] <= head_y_cut)
+    is_neutral_charcoal_band = in_head_rows & (L_hw < 65.0) & (C_hw < 13.5) & (b_hw < 8.0)
+    white_fur_medium = fg_2d & (~is_neutral_charcoal_band) & (L_hw > 53.0) & (C_hw < 38.5) & ((L_hw > 70.0) | (grad_l < 11.5))
     if np.any(pure_white_seed):
         connected_white_fur = ndimage.binary_propagation(pure_white_seed, mask=white_fur_medium)
-        connected_white_fur = ndimage.binary_closing(connected_white_fur, iterations=2) & fg_2d & (L_hw > 48.0) & (C_hw < 40.0)
+        connected_white_fur = (
+            ndimage.binary_closing(connected_white_fur, iterations=2)
+            & fg_2d
+            & (~is_neutral_charcoal_band)
+            & (L_hw > 48.0)
+            & (C_hw < 40.0)
+        )
     else:
         connected_white_fur = np.zeros((H, W), dtype=bool)
 
     jet_black_seed = fg_2d & (L_hw < 24.0) & (C_hw < 14.5)
     near_black = ndimage.distance_transform_edt(~jet_black_seed) <= 7.0 if np.any(jet_black_seed) else np.zeros((H, W), dtype=bool)
     glossy_black_spec = near_black & (~connected_white_fur) & (C_hw < 20.0) & (L_hw < 78.0)
-    charcoal_dark = fg_2d & (~connected_white_fur) & (L_hw < 54.0) & (C_hw < 16.5)
+    charcoal_dark = fg_2d & (~connected_white_fur) & (L_hw < 62.0) & (C_hw < 16.5)
 
     L, a, b, C = L_hw.reshape(-1), a_hw.reshape(-1), b_hw.reshape(-1), C_hw.reshape(-1)
     conn_w_flat = connected_white_fur.reshape(-1)
@@ -1467,7 +1490,7 @@ def _compute_autopaint_pixel_costs(
 
         if role == "black":
             c_cost = L * 1.05 + np.maximum(0.0, C - 11.0) * 3.1
-            c_cost = np.where((L > 54.0) & (~spec_b_flat), c_cost + 95.0, c_cost)
+            c_cost = np.where((L > 62.0) & (~spec_b_flat), c_cost + 95.0, c_cost)
             c_cost = np.where(C > 20.0, c_cost + 95.0, c_cost)
             c_cost = np.where(conn_w_flat, c_cost + 85.0, c_cost)
             c_cost = np.where(spec_b_flat | charc_flat, c_cost * 0.38, c_cost)
@@ -1897,16 +1920,25 @@ def _align_and_project_ortho_view(
         pitch_range: Iterable[int] = (-4, 0, 4)
         pk_range: Iterable[float] = (0.0,)
         max_yaw_dev = 8.0
+        max_pitch_dev = 6.0
     elif view_key == "front" and has_multiview:
         yaw_range = (-1, 0, 1)
         pitch_range = (-12, -8, -4, 0, 4, 8)
         pk_range = (0.0, 0.18, 0.32)
         max_yaw_dev = 1.5
+        max_pitch_dev = 12.5
+    elif has_multiview:
+        yaw_range = range(-20, 21, 4)
+        pitch_range = (-4, -2, 0, 2, 4)
+        pk_range = (0.0, 0.18, 0.32)
+        max_yaw_dev = 22.0
+        max_pitch_dev = 4.5
     else:
         yaw_range = range(-28, 29, 4)
         pitch_range = (-12, -8, -4, 0, 4, 8)
         pk_range = (0.0, 0.18, 0.32)
         max_yaw_dev = 32.0
+        max_pitch_dev = 14.0
 
     for dyaw in yaw_range:
         for dpitch in pitch_range:
@@ -1931,16 +1963,17 @@ def _align_and_project_ortho_view(
                     (0, 0, 0, 0, 0, 0, step_d), (0, 0, 0, 0, 0, 0, -step_d),
                 ]:
                     nyaw = yb + dy
-                    if abs(nyaw - base_yaw_deg) > max_yaw_dev:
+                    npitch = pb + dp
+                    if abs(nyaw - base_yaw_deg) > max_yaw_dev or abs(npitch) > max_pitch_dev:
                         continue
                     npk = max(0.0, min(0.50, pkb + dpk))
                     nsx = max(0.88, min(1.14, sxm + dsx))
                     nsy = max(0.88, min(1.14, sym + dsy))
                     ndx = max(-10.0, min(10.0, dxp + ddx))
                     ndy = max(-10.0, min(10.0, dyp + ddy))
-                    sc, iou = _eval_pose(nyaw, pb + dp, npk, nsx, nsy, ndx, ndy)
+                    sc, iou = _eval_pose(nyaw, npitch, npk, nsx, nsy, ndx, ndy)
                     if sc > best[0] + 1e-4:
-                        best = (sc, nyaw, pb + dp, npk, nsx, nsy, ndx, ndy, iou)
+                        best = (sc, nyaw, npitch, npk, nsx, nsy, ndx, ndy, iou)
                         _, yb, pb, pkb, sxm, sym, dxp, dyp, best_iou = best
                         improved = True
 
@@ -2053,7 +2086,7 @@ def _align_and_project_ortho_view(
         az_facing = np.maximum(0.0, -(face_normals[:, :2] @ fwd_xy) / fn_xy_norm)
         facing_eff = np.where(
             nz > 0.38,
-            np.maximum(facing, 0.68 * az_facing * np.clip(facing / 0.16, 0.0, 1.0)),
+            np.maximum(facing, 0.84 * az_facing * np.clip(facing / 0.14, 0.0, 1.0)),
             facing,
         )
     else:
@@ -2217,19 +2250,30 @@ def auto_paint_sculpt_multiview(
     pal_lab = rgb_to_lab(pal_rgb)
     red_slots = [i for i in range(K) if float(pal_lab[i, 1]) > 35.0 and roles[i] not in ("white", "black")]
     green_slots = [i for i in range(K) if float(pal_lab[i, 1]) < -20.0 and roles[i] not in ("white", "black")]
+    gold_slots = [
+        i
+        for i in range(K)
+        if roles[i] not in ("white", "black")
+        and float(pal_lab[i, 2]) > 22.0
+        and abs(float(pal_lab[i, 1])) < 22.0
+        and math.hypot(float(pal_lab[i, 1]), float(pal_lab[i, 2])) >= 26.0
+    ]
     black_idx = next((i for i, r in enumerate(roles) if r == "black"), -1)
     white_idx = next((i for i, r in enumerate(roles) if r == "white"), -1)
 
     if n_faces >= 4000:
         # 1. Ambient-occlusion crevice de-shadowing: must add >= +175 to overcome the ~130-pt `charcoal_dark` gap on pitch-black
-        #    2D cast-shadow cracks (mouth corners, hair-over-collar shadows, under-brim creases) while protecting recessed eye sockets!
+        #    2D cast-shadow cracks (mouth corners, hair-over-collar shadows, under-brim creases) while protecting convex eyeballs!
         if black_idx >= 0:
             is_eye_socket = (
                 (not x_elongated)
-                & (z_norm >= 0.635)
+                & (z_norm >= 0.615)
                 & (z_norm <= 0.745)
                 & (tri_c[:, 1] < center_3d[1] - 8.0)
-                & (h_fine > -0.075)
+                & (
+                    ((np.abs(tri_c[:, 0] - center_3d[0]) <= 0.11 * float(span[0])) & (h_fine > -0.065))
+                    | (h_fine > -0.032)
+                )
             )
             ao_crevice = (
                 has_obs
@@ -2261,6 +2305,12 @@ def auto_paint_sculpt_multiview(
                 lip_convex = (z_norm >= 0.50) & (z_norm <= 0.66) & (fn[:, 1] < -0.25) & ((h_fine > 0.10) | (h_med > 0.18))
                 for rs in red_slots:
                     obs_cost[lip_convex, rs] += 34.0
+            if gold_slots and head_dom not in gold_slots:
+                head_zone = (z_norm >= 0.52) & (z_norm <= 0.80) & has_obs
+                for gs in gold_slots:
+                    raw_head_gold = float((np.argmin(obs_cost[head_zone], axis=1) == gs).mean()) if np.any(head_zone) else 0.0
+                    if raw_head_gold < 0.05:
+                        obs_cost[(z_norm >= 0.515) & (z_norm <= 0.82), gs] += 110.0
             if white_idx >= 0 and head_dom != white_idx:
                 temple_ridge = (
                     (z_norm >= 0.60)
@@ -2271,7 +2321,8 @@ def auto_paint_sculpt_multiview(
                 )
                 obs_cost[temple_ridge, white_idx] += 36.0
 
-        # 3. Un-anchor 2D bottom-fur-hem vertical overshoot onto upward-flaring smooth conical coat skirts (`fn_z > 0.58`)
+        # 3. Un-anchor 2D bottom-fur-hem vertical overshoot onto upward-flaring smooth conical coat skirts (`fn_z > 0.50`)
+        #    and prevent white boot-cuff / hem bleed onto smooth chromatic leg cylinders (`0.145 <= z_norm <= 0.192`).
         torso_m = (z_norm >= 0.26) & (z_norm <= 0.48) & has_obs
         if white_idx >= 0 and (not x_elongated) and np.any(torso_m):
             raw_best = np.argmin(obs_cost, axis=1)
@@ -2281,13 +2332,20 @@ def auto_paint_sculpt_multiview(
                     has_obs
                     & (raw_best == white_idx)
                     & (z_norm >= 0.268)
-                    & (z_norm <= 0.315)
-                    & (fn[:, 2] > 0.58)
-                    & (h_med < 0.25)
-                    & (h_fine < 0.085)
+                    & (z_norm <= 0.318)
+                    & (fn[:, 2] > 0.50)
+                    & (h_med < 0.28)
+                    & (h_fine < 0.095)
                     & (tri_c[:, 1] > center_3d[1] - 14.0)
                 )
                 obs_w[overshot_conical_skirt] = 0.0
+            leg_m = (z_norm >= 0.145) & (z_norm <= 0.192) & has_obs
+            if np.any(leg_m):
+                leg_cnts = np.bincount(raw_best[leg_m], minlength=K)
+                leg_dom = int(leg_cnts.argmax())
+                if leg_dom not in (white_idx, black_idx) and (float(leg_cnts[leg_dom]) / max(1, int(leg_m.sum()))) >= 0.65:
+                    smooth_leg_wall = (z_norm >= 0.145) & (z_norm <= 0.192) & (h_med < 0.30)
+                    obs_cost[smooth_leg_wall, white_idx] += 55.0
 
     cur_c = obs_cost.copy()
     cur_conf = np.minimum(1.0, obs_w / 0.22).astype(np.float32)
@@ -2335,11 +2393,12 @@ def auto_paint_sculpt_multiview(
                 (z_norm >= 0.645) | (central_nose_x & (z_norm >= 0.595)),
                 z_norm >= 0.635,
             )
+            face_hfine_ok = np.where(central_nose_x, h_fine >= -0.060, h_fine >= -0.032)
             is_front_face_feature = (
                 (~prot)
                 & valid_face_z
                 & (z_norm <= 0.785)
-                & (h_fine >= -0.055)
+                & face_hfine_ok
                 & (x_elongated or (tri_c[:, 1] < center_3d[1] - 6.0))
                 & (front_w >= 0.12)
                 & np.isin(front_lbl, [i for i in (black_idx, white_idx) if i >= 0])
@@ -2385,7 +2444,6 @@ def auto_paint_sculpt_multiview(
                 b_z = np.array([float(z_norm[c].mean()) for c in basins], dtype=np.float64)
                 b_cent = np.array([tri_c[c].mean(axis=0) for c in basins], dtype=np.float64)
                 b_votes = np.zeros((n_b, K), dtype=np.float64)
-                cur_min_c = cur_c.min(axis=1)
 
                 for bi, c_arr in enumerate(basins):
                     wv = areas[c_arr] * (0.15 + obs_w[c_arr])
@@ -2454,6 +2512,40 @@ def auto_paint_sculpt_multiview(
                             b_votes_band[bi] = b_votes[bi] + blend_k * self_tot * (nb_sum / nb_tot)
 
                 cur_min_c = cur_c.min(axis=1)
+                puff_ring_mask = (~prot) & (h_med > 0.25)
+                chest_button_bi = -1
+                if gold_slots and (not x_elongated):
+                    gs0 = gold_slots[0]
+                    torso_obs_m = (z_norm >= 0.28) & (z_norm <= 0.48) & has_obs
+                    coat_dom = int(np.bincount(labels[torso_obs_m], minlength=K).argmax()) if np.any(torso_obs_m) else -1
+                    front_chest_gold = (
+                        (front_w >= 0.08)
+                        & (front_lbl == gs0)
+                        & (z_norm >= 0.26)
+                        & (z_norm <= 0.50)
+                        & (tri_c[:, 1] < center_3d[1] - 8.0)
+                    )
+                    # Only snap a single small sculpted chest button boss if no large gold prop (>= 2.5% area, e.g. gift box) already exists on torso!
+                    existing_gold_frac = float(areas[(~prot) & (labels == gs0)].sum()) / tot_area
+                    if int(front_chest_gold.sum()) >= 12 and existing_gold_frac < 0.025 and coat_dom not in (-1, white_idx, black_idx):
+                        y_front_most = float(tri_c[~prot, 1].min()) if np.any(~prot) else float(tri_c[:, 1].min())
+                        best_btn_dx = 1e9
+                        for cand_bi, cand_arr in enumerate(basins):
+                            if not (16 <= len(cand_arr) <= 215 and 0.405 <= b_z[cand_bi] <= 0.460 and b_hmed[cand_bi] > 0.48):
+                                continue
+                            cx_b, cy_b = float(b_cent[cand_bi, 0]), float(b_cent[cand_bi, 1])
+                            # Exclude forward crossed-arm sleeve cuffs (`cy_b < y_front_most + 9 mm`) and require non-white coat boss!
+                            if cy_b >= center_3d[1] - 11.0 or cy_b < y_front_most + 9.0:
+                                continue
+                            dx_b = abs(cx_b - float(center_3d[0]))
+                            if dx_b > 0.105 * float(span[0]):
+                                continue
+                            cand_tot = max(1e-8, float(b_votes[cand_bi].sum()))
+                            w_frac_b = (float(b_votes[cand_bi, white_idx]) / cand_tot) if white_idx >= 0 else 0.0
+                            blk_frac_b = (float(b_votes[cand_bi, black_idx]) / cand_tot) if black_idx >= 0 else 0.0
+                            if w_frac_b < 0.30 and (1.0 - w_frac_b - blk_frac_b) >= 0.65 and dx_b < best_btn_dx:
+                                best_btn_dx = dx_b
+                                chest_button_bi = cand_bi
 
                 for bi, c_arr in enumerate(basins):
                     b_area = b_areas[bi]
@@ -2477,7 +2569,7 @@ def auto_paint_sculpt_multiview(
                     if has_eye_pair:
                         continue
 
-                    has_white_here = (white_idx >= 0) and (float(areas[c_arr][labels[c_arr] == white_idx].sum()) >= 0.03 * b_area)
+                    has_white_here = (white_idx >= 0) and (float(areas[c_arr][labels[c_arr] == white_idx].sum()) >= 0.18 * b_area)
                     if (
                         not x_elongated
                         and not has_white_here
@@ -2486,22 +2578,60 @@ def auto_paint_sculpt_multiview(
                         and float(tri_c[c_arr, 1].mean()) < center_3d[1] - 12.0
                         and abs(float(tri_c[c_arr, 0].mean()) - center_3d[0]) < 13.0
                         and b_hmed[bi] > 0.15
-                        and float(areas[c_arr][labels[c_arr] == black_idx].sum()) >= 0.20 * b_area
+                        and float(areas[c_arr][labels[c_arr] == black_idx].sum()) >= 0.16 * b_area
                     ):
                         labels[c_arr] = black_idx
                         continue
 
-                    if white_idx >= 0 and b_hmed[bi] > 0.055 and (l_cnts[white_idx] / w_tot) >= 0.36:
-                        # Do not overwrite adjacent lower-garment/skirt cloth (`z_norm < 0.55`) that merged across a soft fillet
-                        # into a fur-hem puff when direct MVS + harmonic cost strongly confirms a vivid non-white cloth color!
+                    # Single verified sculpted 3D front chest button boss (never white collar/cuff puffs!)
+                    if bi == chest_button_bi and gold_slots:
+                        btn_center = tri_c[c_arr].mean(axis=0)
+                        btn_disc = (
+                            (~prot)
+                            & (np.linalg.norm(tri_c - btn_center[None, :], axis=1) <= 3.4)
+                            & (h_med > 0.20)
+                            & (labels != white_idx)
+                        )
+                        labels[c_arr] = gold_slots[0]
+                        labels[btn_disc] = gold_slots[0]
+                        seeded[btn_disc] = True
+                        continue
+
+                    # 360° Protruding White Fur-Ring Azimuthal Consensus: if >= 58% of all protruding puff area (`h_med > 0.25`)
+                    # around this exact Z slice (`|z_norm - z_m| <= 0.026`) is already White, purify any small (`< 0.85%` area)
+                    # misaligned puff lobe (`b_hmed > 0.30`) connected to a same-ring white puff neighbor!
+                    is_ring_white_puff = False
+                    if (
+                        white_idx >= 0
+                        and (not x_elongated)
+                        and b_hmed[bi] > 0.30
+                        and b_area < 0.0085 * tot_area
+                        and any(int(b_dom_raw[nj]) == white_idx and abs(b_z[nj] - z_m) < 0.038 for nj in same_band_adj[bi])
+                    ):
+                        ring_slice = puff_ring_mask & (np.abs(z_norm - z_m) <= 0.026)
+                        ring_area = float(areas[ring_slice].sum())
+                        if ring_area > 0.008 * tot_area:
+                            ring_w_frac = float(areas[ring_slice & (labels == white_idx)].sum()) / ring_area
+                            is_ring_white_puff = ring_w_frac >= 0.58
+
+                    if white_idx >= 0 and (
+                        is_ring_white_puff
+                        or (b_hmed[bi] > 0.055 and (l_cnts[white_idx] / w_tot) >= 0.36)
+                    ):
+                        # Do not overwrite adjacent lower-garment/skirt cloth (`z_norm < 0.52`) or smooth leg cylinders
+                        # that merged across a soft fillet into a fur puff when MVS + harmonic cost confirms non-white cloth!
                         cur_best_b = np.argmin(cur_c[c_arr], axis=1)
+                        not_gold_shadow_b = ~np.isin(cur_best_b, gold_slots) if gold_slots else np.ones(len(c_arr), dtype=bool)
                         strong_garment_obs = (
-                            (
+                            (not is_ring_white_puff)
+                            & not_gold_shadow_b
+                            & ((h_med[c_arr] < 0.36) | ((fn[c_arr, 2] > 0.48) & (tri_c[c_arr, 1] > center_3d[1] - 10.0)))
+                            & (
                                 ((z_norm[c_arr] >= 0.25) & (z_norm[c_arr] <= 0.52))
                                 | ((z_norm[c_arr] >= 0.14) & (z_norm[c_arr] < 0.25) & (cur_best_b != black_idx))
                             )
-                            & (obs_w[c_arr] >= 0.18)
-                            & ((cur_c[c_arr, white_idx] - cur_min_c[c_arr]) > 42.0)
+                            & (obs_w[c_arr] >= 0.09)
+                            & ((cur_c[c_arr, white_idx] - cur_min_c[c_arr]) > 36.0)
                         )
                         editable = c_arr[(~is_front_face_feature[c_arr]) & (~strong_garment_obs)]
                         labels[editable] = white_idx
@@ -2526,16 +2656,19 @@ def auto_paint_sculpt_multiview(
                 # Preserve narrow smooth garment bands (e.g. lower Red coat skirt sandwiched between a belt and wide fur hem)
                 # that fell inside 20-ring `is_valley_moat` despite smooth local curvature (`h_fine > -0.045`) and strong MVS color!
                 cur_best_all = np.argmin(cur_c, axis=1)
+                not_gold_shadow_all = ~np.isin(cur_best_all, gold_slots) if gold_slots else np.ones(n_faces, dtype=bool)
                 confident_moat_garment = (
                     (~prot)
                     & (~in_ws)
+                    & not_gold_shadow_all
+                    & ((h_med < 0.36) | ((fn[:, 2] > 0.48) & (tri_c[:, 1] > center_3d[1] - 10.0)))
                     & (
                         ((z_norm >= 0.25) & (z_norm <= 0.52))
                         | ((z_norm >= 0.14) & (z_norm < 0.25) & (cur_best_all != black_idx))
                     )
                     & (h_fine > -0.055)
-                    & (obs_w >= 0.16)
-                    & ((cur_c[:, white_idx] - cur_c.min(axis=1)) > 42.0)
+                    & (obs_w >= 0.09)
+                    & ((cur_c[:, white_idx] - cur_c.min(axis=1)) > 36.0)
                 )
                 if np.any(confident_moat_garment):
                     labels[confident_moat_garment] = np.argmin(cur_c[confident_moat_garment], axis=1).astype(np.int32)
@@ -2610,7 +2743,21 @@ def auto_paint_sculpt_multiview(
                     or (comp_area < 0.012 * tot_area and float(h_med[comp].mean()) > 0.15 and white_border_frac >= 0.66)
                 )
             )
-            min_tris = eye_min if is_face_detail else (major_bleed_min if slot_area_frac[ls] >= 0.14 else base_min)
+            is_centered_chest_button = (
+                n_faces >= 4000
+                and (ls in gold_slots)
+                and slot_area_frac[ls] < 0.04
+                and float(h_med[comp].mean()) > 0.40
+                and 0.38 <= float(z_norm[comp].mean()) <= 0.49
+                and float(tri_c[comp, 1].mean()) < center_3d[1] - 14.0
+                and abs(float(tri_c[comp, 0].mean()) - center_3d[0]) <= 0.11 * float(span[0])
+                and len(comp) >= max(16, int(round(n_faces * 0.00025)))
+            )
+            min_tris = (
+                eye_min
+                if (is_face_detail or is_centered_chest_button)
+                else (major_bleed_min if slot_area_frac[ls] >= 0.14 else base_min)
+            )
             if (len(comp) < min_tris or is_hat_trim_skin_bleed) and b_cnt:
                 best_nb = max(b_cnt.items(), key=lambda kv: kv[1])[0]
                 for fi in comp:
