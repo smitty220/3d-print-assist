@@ -523,8 +523,8 @@ renderer.load_mesh(mesh)
 
 azims = [0, 90, 180, 270, 0, 180]
 elevs = [0, 0, 0, 0, 90, -90]
-# Give BOTH sides (0°, 180°) AND the dead-on front face (270°: eyes, teeth, open mouth/tongue) full 1.0 bake priority!
-view_weights = [1.0, 0.65, 1.0, 1.0, 0.25, 0.25]
+# Balanced 360° bake priority across front (0°), left (90°), back (180°), and right (270°)!
+view_weights = [1.20, 0.90, 1.00, 0.90, 0.18, 0.12]
 
 emit("Rendering 3D geometry maps", 24, "Projecting 6-view normals & positions…")
 normal_maps = [renderer.render_normal(el, az, use_abs_coor=True, return_type="pl") for el, az in zip(elevs, azims)]
@@ -690,13 +690,24 @@ emit("Baking 3D UV texture", 82, "Projecting 6 views onto 3D UV atlas…")
 renderer.set_default_render_resolution(bake_size)
 renderer.bake_unreliable_kernel_size = int((2 / 512) * bake_size)
 
+# Restrict bottom (-90°) camera strictly to the bottom 5.5% foot/base plane so upward-looking ambient occlusion
+# never bakes black shadows into chins, underarms, coat hems, or crotches (`uv_inpaint` fills unseen overhangs smoothly!).
+uv_pos = renderer.render_uvpos(return_type="th")
+z_min_uv = float((renderer.vtx_pos[:, 2].min() * 0.5 + 0.5).item())
+z_max_uv = float((renderer.vtx_pos[:, 2].max() * 0.5 + 0.5).item())
+sole_cut = z_max_uv - 0.055 * max(1e-4, z_max_uv - z_min_uv)
+bottom_sole_mask = (uv_pos[..., 2] >= sole_cut).unsqueeze(-1).float()
+
 proj_textures = []
 proj_weights = []
 for view_im, el, az, w in zip(mvd_images, elevs, azims, view_weights):
     view_hi = view_im.convert("RGB").resize((bake_size, bake_size), Image.Resampling.LANCZOS)
     p_tex, p_cos, _ = renderer.back_project(view_hi, el, az)
+    wt = w * (p_cos ** 4)
+    if el == -90:
+        wt = wt * bottom_sole_mask
     proj_textures.append(p_tex)
-    proj_weights.append(w * (p_cos ** 4))
+    proj_weights.append(wt)
 
 texture, trust_mask = renderer.fast_bake_texture(proj_textures, proj_weights)
 mask_np = (trust_mask.squeeze(-1).cpu().numpy() * 255).astype(np.uint8)
@@ -788,10 +799,48 @@ def _extract_hero_panel(image_path: Path, out_path: Path) -> Path:
     return out_path
 
 
+def _prepare_clean_rgba_refs(
+    image_path: Path,
+    extra_views: dict[str, Path] | None,
+    out_dir: Path,
+) -> list[Path]:
+    """Prepare up to 5 shadow-free RGBA reference views (`front`, `left`, `back`, `right`) for `Hunyuan3D-Paint`."""
+    from ..geometry.mesh_paint import _extract_autopaint_view_fg
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    raw_candidates: list[Path] = []
+    if extra_views:
+        raw_candidates.append(image_path)
+        for vk in ("left", "back", "right"):
+            vp = extra_views.get(vk)
+            if vp is not None and Path(vp).is_file():
+                raw_candidates.append(Path(vp))
+    if len(raw_candidates) <= 1:
+        raw_candidates = _extract_ref_panels(image_path, out_dir / "raw_panels")
+
+    clean_paths: list[Path] = []
+    for idx, rp in enumerate(raw_candidates[:5]):
+        try:
+            fg, rgb = _extract_autopaint_view_fg(rp)
+            if int(fg.sum()) >= 128:
+                rgba = np.zeros((rgb.shape[0], rgb.shape[1], 4), dtype=np.uint8)
+                rgba[..., :3] = np.clip(np.rint(rgb), 0, 255).astype(np.uint8)
+                rgba[..., 3] = np.where(fg, 255, 0).astype(np.uint8)
+                cp = out_dir / f"clean_ref_{idx}.png"
+                Image.fromarray(rgba, "RGBA").save(cp, format="PNG")
+                clean_paths.append(cp)
+                continue
+        except Exception:  # noqa: BLE001
+            pass
+        clean_paths.append(rp)
+    return clean_paths or [image_path]
+
+
 def paint_mesh_from_image(
     mesh_path: Path,
     image_path: Path,
     *,
+    extra_views: dict[str, Path] | None = None,
     input_is_z_up: bool = True,
     rot_y_deg: float = 0.0,
     seed: int = 0,
@@ -821,7 +870,7 @@ def paint_mesh_from_image(
     with gpu_job("sculpting", "Painting 3D surface colors", "Unwrapping UV atlas…"):
         with tempfile.TemporaryDirectory(prefix="pa_texpaint_") as td:
             td_path = Path(td)
-            ref_imgs = _extract_ref_panels(image_path, td_path / "refs")
+            ref_imgs = _prepare_clean_rgba_refs(image_path, extra_views, td_path / "refs")
             out_glb = td_path / "painted.glb"
             worker = td_path / "worker.py"
             worker.write_text(_WORKER_SCRIPT, encoding="utf-8")

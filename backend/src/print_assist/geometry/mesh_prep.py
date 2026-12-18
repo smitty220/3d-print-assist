@@ -726,8 +726,25 @@ def repair_to_manifold(mesh: trimesh.Trimesh, max_voxel_res: int = 128) -> tuple
     """Repair an arbitrary triangle mesh into a guaranteed watertight `manifold3d.Manifold`."""
     notes: list[str] = []
 
+    # Weld UV-seam-split vertices FIRST if the mesh carries UV islands (e.g. from xatlas / Hunyuan3D-Paint / Blender),
+    # otherwise `_drop_tiny_debris` would treat unwelded UV island patches as disconnected debris and trigger voxel fallback!
+    src_mesh = mesh
+    vis_in = getattr(mesh, "visual", None)
+    if vis_in is not None and getattr(vis_in, "uv", None) is not None and not mesh.is_watertight:
+        welded = trimesh.Trimesh(
+            vertices=np.asarray(mesh.vertices, dtype=np.float64).copy(),
+            faces=np.asarray(mesh.faces, dtype=np.int64).copy(),
+            process=False,
+        )
+        welded.merge_vertices()
+        welded.update_faces(welded.nondegenerate_faces())
+        welded.update_faces(welded.unique_faces())
+        welded.remove_unreferenced_vertices()
+        if len(welded.faces) > 0:
+            src_mesh = welded
+
     # Always strip microscopic disconnected SDF/boolean crumb islands before direct/surgical manifold conversion!
-    cleaned_in = _drop_tiny_debris(mesh) if len(mesh.faces) >= 4000 else mesh
+    cleaned_in = _drop_tiny_debris(src_mesh) if len(src_mesh.faces) >= 4000 else src_mesh
 
     # Fast exact path: if the raw mesh is already a valid manifold (e.g. from Blender 4.5 MANIFOLD solver),
     # convert directly BEFORE running trimesh's fuzzy `merge_vertices()` which can collapse narrow boolean triangles.
@@ -2664,8 +2681,10 @@ def prepare_print_mesh(
 ) -> PreparedSculpt:
     """Load, repair, orient, scale, flatten bottom, apply hybrid CAD booleans, and cut flexi/hardware finishing."""
     from .mesh_paint import (
+        auto_paint_sculpt_from_baked_uv,
         auto_paint_sculpt_multiview,
         compute_clean_sweeping_belly_paint,
+        extract_mesh_uv_texture,
         normalize_hex,
         quantize_face_colors_to_filaments,
         refine_color_boundaries_watertight,
@@ -2685,10 +2704,28 @@ def prepare_print_mesh(
     if len(raw_parts) == 1 and raw_parts[0].color and (not color or color.lower() == "#b8c2cc"):
         color = raw_parts[0].color
 
-    # Sample baked 3D UV texture or vertex/face colors BEFORE manifold repair strips UVs!
-    raw_face_rgb = sample_mesh_face_rgb(raw)
-    tex_pts = np.asarray(raw.vertices, dtype=np.float64).copy() if raw_face_rgb is not None else None
-    tex_tris = np.asarray(raw.faces, dtype=np.int32) if raw_face_rgb is not None else None
+    # Prefer baked 3D UV texture sidecar (`{stem}.uvtex.glb` from Hunyuan3D-Paint, preserving pristine raw geometry!)
+    # or embedded UV texture on `raw`, falling back to per-face/vertex colors BEFORE manifold repair strips UVs!
+    uv_tex_data: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+    uv_sidecar = raw_path.with_name(f"{raw_path.stem}.uvtex.glb")
+    if uv_sidecar.is_file():
+        try:
+            uv_tm = load_raw_mesh(uv_sidecar)
+            uv_tex_data = extract_mesh_uv_texture(uv_tm)
+        except Exception:  # noqa: BLE001
+            uv_tex_data = None
+    if uv_tex_data is None:
+        uv_tex_data = extract_mesh_uv_texture(raw)
+
+    tex_uv: np.ndarray | None = None
+    tex_rgb_img: np.ndarray | None = None
+    if uv_tex_data is not None:
+        tex_pts, tex_tris, tex_uv, tex_rgb_img = uv_tex_data
+        raw_face_rgb = None
+    else:
+        raw_face_rgb = sample_mesh_face_rgb(raw)
+        tex_pts = np.asarray(raw.vertices, dtype=np.float64).copy() if raw_face_rgb is not None else None
+        tex_tris = np.asarray(raw.faces, dtype=np.int32) if raw_face_rgb is not None else None
 
     mf, notes = repair_to_manifold(raw)
 
@@ -2854,14 +2891,15 @@ def prepare_print_mesh(
     # Strictly honor explicit `prep.max_colors` (never override explicit max_colors=2 back to 5!)
     eff_slots = max(2, min(8, int(printer_slots) if int(printer_slots) > 1 else 5))
     has_extra_views = bool(extra_view_paths and any(Path(v).is_file() for v in extra_view_paths.values()))
-    is_1view_flexi = int(prep.flexi_segments) >= 2 and not has_extra_views and raw_face_rgb is None
+    has_baked_3d_color = (uv_tex_data is not None) or (raw_face_rgb is not None)
+    is_1view_flexi = int(prep.flexi_segments) >= 2 and not has_extra_views and not has_baked_3d_color
     if prep.color_mode == "single":
         eff_max_colors = 1
     elif int(prep.max_colors) >= 2:
         eff_max_colors = min(8, int(prep.max_colors))
     elif prep.color_mode == "multicolor":
         eff_max_colors = eff_slots
-    elif prep.color_mode == "auto" and multi_extruder and (raw_face_rgb is not None or ((is_organic_sculpt or has_extra_views) and concept_image_path is not None)):
+    elif prep.color_mode == "auto" and multi_extruder and (has_baked_3d_color or ((is_organic_sculpt or has_extra_views) and concept_image_path is not None)):
         eff_max_colors = 2 if is_1view_flexi else eff_slots
     else:
         eff_max_colors = 1
@@ -2870,10 +2908,12 @@ def prepare_print_mesh(
     palette: dict[int, str] | None = None
     pre_refine_tris_count = len(final_tris)
 
-    # Parse any persisted user viewport paint override (Smart-Fill / Brush edits in `{sid}_paint.json`).
-    # We support BOTH current post-refinement triangle counts AND legacy pre-refinement counts cleanly!
+    # Parse any persisted user viewport paint override (Smart-Fill / Brush / Height-Range edits in `{sid}_paint.json`).
+    # Supports custom subdivided topology (`custom_points` / `custom_tris`), current post-refinement counts, AND legacy pre-refinement counts!
     ov_fils_arr: np.ndarray | None = None
     ov_pal_clean: dict[int, str] | None = None
+    ov_pts_arr: np.ndarray | None = None
+    ov_tris_arr: np.ndarray | None = None
     if paint_override and isinstance(paint_override, dict) and len(final_tris) > 0:
         ov_raw = paint_override.get("face_filaments")
         ov_pal_raw = paint_override.get("palette") or {}
@@ -2881,21 +2921,81 @@ def prepare_print_mesh(
         if ov_raw is not None and ov_pal_tmp:
             ov_fils_arr = np.asarray(ov_raw, dtype=np.int32)
             ov_pal_clean = ov_pal_tmp
+            cp_raw = paint_override.get("custom_points")
+            ct_raw = paint_override.get("custom_tris")
+            if cp_raw is not None and ct_raw is not None:
+                cp_a = np.asarray(cp_raw, dtype=np.float64)
+                ct_a = np.asarray(ct_raw, dtype=np.int32)
+                if cp_a.ndim == 2 and cp_a.shape[1] == 3 and ct_a.ndim == 2 and ct_a.shape[1] == 3 and len(ct_a) == len(ov_fils_arr):
+                    ov_pts_arr = cp_a
+                    ov_tris_arr = ct_a
 
-    # Legacy pre-refinement override match (apply directly without altering topology)
-    if ov_fils_arr is not None and ov_pal_clean and len(ov_fils_arr) == pre_refine_tris_count and eff_max_colors == 1:
-        face_filaments = ov_fils_arr
-        palette = ov_pal_clean
-        notes.append(f"applied custom {len(set(face_filaments.tolist()))}-color MMU3 paint")
+    # Fast short-circuit when persisted custom paint already carries its exact matching mesh topology!
+    if ov_fils_arr is not None and ov_pal_clean:
+        if ov_pts_arr is not None and ov_tris_arr is not None:
+            final_pts = ov_pts_arr
+            final_tris = ov_tris_arr
+            final_tm = trimesh.Trimesh(vertices=final_pts, faces=final_tris, process=False)
+            face_filaments = ov_fils_arr
+            palette = ov_pal_clean
+            notes.append(f"applied custom {len(set(face_filaments.tolist()))}-color MMU3 paint")
+        elif len(ov_fils_arr) == pre_refine_tris_count:
+            face_filaments = ov_fils_arr
+            palette = ov_pal_clean
+            notes.append(f"applied custom {len(set(face_filaments.tolist()))}-color MMU3 paint")
 
-    # 1. Real 3D Baked UV Texture -> Crisp Per-Triangle MMU3 Painting + Watertight Smooth Isoline Borders!
+    # 1a. Real Geometry-Conditioned 3D Baked UV Texture (`Hunyuan3D-Paint` / UV `.glb`) ->
+    #     2-Pass Adaptive UV-Contour Sub-Triangle Splitting + Exact Alpha-Expansion Graph-Cut!
+    if (
+        face_filaments is None
+        and eff_max_colors >= 2
+        and tex_uv is not None
+        and tex_rgb_img is not None
+        and tex_pts is not None
+        and tex_tris is not None
+    ):
+        r_pts, r_tris, r_fils, uv_pal, uv_notes = auto_paint_sculpt_from_baked_uv(
+            final_pts,
+            final_tris,
+            tex_pts,
+            tex_tris,
+            tex_uv,
+            tex_rgb_img,
+            concept_image_path=concept_image_path,
+            extra_view_paths=extra_view_paths,
+            max_colors=eff_max_colors,
+            protected_mask=hinge_box_mask,
+            subdivide_passes=2,
+            fair_iters=10,
+        )
+        r_tm = trimesh.Trimesh(vertices=r_pts, faces=r_tris, process=False)
+        if r_tm.is_watertight:
+            final_pts, final_tris, face_filaments, palette, final_tm = r_pts, r_tris, r_fils, uv_pal, r_tm
+        else:
+            r_pts0, r_tris0, r_fils0, uv_pal0, _ = auto_paint_sculpt_from_baked_uv(
+                final_pts,
+                final_tris,
+                tex_pts,
+                tex_tris,
+                tex_uv,
+                tex_rgb_img,
+                concept_image_path=concept_image_path,
+                extra_view_paths=extra_view_paths,
+                max_colors=eff_max_colors,
+                protected_mask=hinge_box_mask,
+                subdivide_passes=0,
+                fair_iters=0,
+            )
+            face_filaments, palette = r_fils0, uv_pal0
+        notes.append(f"segmented 3D baked UV texture into {len(palette)}-color MMU3 paint via graph-cut ({', '.join(uv_notes)})")
+
+    # 1b. Vertex/Face-Colored 3D Mesh (non-UV) -> Per-Triangle MMU3 Painting + Smooth Isoline Borders!
     if (
         face_filaments is None
         and eff_max_colors >= 2
         and raw_face_rgb is not None
         and tex_pts is not None
         and tex_tris is not None
-        and not has_extra_views
     ):
         dst_rgb, dist_mm = transfer_face_rgb_to_target(tex_pts, tex_tris, raw_face_rgb, final_pts, final_tris)
         # Lock ONLY internal mechanical hinge pins, chain-link tongues & vaulted pockets to Slot 1 Body!
@@ -3175,17 +3275,21 @@ def to_viewer_mesh(part: PreparedPart, bid: str) -> dict:
     """
     bmin, bmax = part.bounds()
     centroid = [round(float(v), 4) for v in ((bmin + bmax) / 2.0)]
-    pts, tris = _split_sharp_edges(part.points, part.tris, angle_deg=40.0)
-
-    # Precompute silky area-weighted smooth vertex normals on the unified crease-split mesh
-    tv0, tv1, tv2 = pts[tris[:, 0]], pts[tris[:, 1]], pts[tris[:, 2]]
-    fn_raw = np.cross(tv1 - tv0, tv2 - tv0)
-    vn = np.zeros_like(pts, dtype=np.float64)
-    np.add.at(vn, tris[:, 0], fn_raw)
-    np.add.at(vn, tris[:, 1], fn_raw)
-    np.add.at(vn, tris[:, 2], fn_raw)
-    vn_len = np.linalg.norm(vn, axis=1, keepdims=True)
-    vn = np.divide(vn, np.maximum(vn_len, 1e-12))
+    cache_key = (id(part.points), id(part.tris), len(part.points), len(part.tris))
+    cached_split = getattr(part, "_viewer_split_cache", None)
+    if cached_split is not None and cached_split[0] == cache_key:
+        pts, tris, vn = cached_split[1], cached_split[2], cached_split[3]
+    else:
+        pts, tris = _split_sharp_edges(part.points, part.tris, angle_deg=40.0)
+        tv0, tv1, tv2 = pts[tris[:, 0]], pts[tris[:, 1]], pts[tris[:, 2]]
+        fn_raw = np.cross(tv1 - tv0, tv2 - tv0)
+        vn = np.zeros_like(pts, dtype=np.float64)
+        np.add.at(vn, tris[:, 0], fn_raw)
+        np.add.at(vn, tris[:, 1], fn_raw)
+        np.add.at(vn, tris[:, 2], fn_raw)
+        vn_len = np.linalg.norm(vn, axis=1, keepdims=True)
+        vn = np.divide(vn, np.maximum(vn_len, 1e-12))
+        setattr(part, "_viewer_split_cache", (cache_key, pts, tris, vn))
 
     if part.face_filaments is not None and part.palette and len(part.face_filaments) == len(tris):
         fils = np.asarray(part.face_filaments, dtype=np.int32)

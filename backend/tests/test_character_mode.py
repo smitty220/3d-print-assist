@@ -1192,7 +1192,8 @@ def test_sculpt_color_mode_auto_respects_character_multicolor_setting(tmp_path: 
     assert len(tex_calls) == 0
     assert len(autopaint_calls) == 0
 
-    # Explicit color_mode='multicolor' -> triggers deterministic 4-view auto-painter (zero slow 1-view tex_painter calls!)
+    # Explicit color_mode='multicolor' -> invokes geometry-conditioned 3D `tex_painter` (with extra_views) when ready,
+    # and falls back gracefully to deterministic 4-view auto-painter when mocked `.glb` carries no UV texture!
     r2 = c.post(
         "/api/character/sculpt",
         json={"concept_id": k.id, "replace_sculpt_id": "M1", "target_height_mm": 60.0, "color_mode": "multicolor", "wait_s": -1},
@@ -1200,8 +1201,8 @@ def test_sculpt_color_mode_auto_respects_character_multicolor_setting(tmp_path: 
     assert r2.status_code == 200, r2.text
     assert r2.json()["sculpt"]["prep"]["color_mode"] == "multicolor"
     assert r2.json()["sculpt"]["prep"]["max_colors"] >= 2
+    assert len(tex_calls) == 1
     assert len(autopaint_calls) >= 1
-    assert len(tex_calls) == 0
 
 
 def test_flexi_prompt_subject_first_and_zero_shark_leakage_for_scorpion():
@@ -1898,6 +1899,216 @@ def test_autopaint_cast_shadow_deshadowing_preserves_nose_and_boots(tmp_path: Pa
     nose_blk = int(((slots == blk_s) & (np.abs(tri_c[:, 0]) < 6.0) & (tri_c[:, 1] < -12.0) & (z_norm >= 0.59) & (z_norm <= 0.68)).sum())
     assert boots_blk > 150, f"Expected black boots to stay black, got {boots_blk}"
     assert nose_blk > 5, f"Expected central black nose to stay black, got {nose_blk}"
+
+
+def test_uv_graphcut_autopaint_and_subtriangle_contour_splitting(tmp_path: Path, monkeypatch):
+    """Verify `UVSurfaceSampler`, `alpha_expansion_graph_cut`, `auto_paint_sculpt_from_baked_uv`, and `{stem}.uvtex.glb`
+    sidecar loading in `POST /api/sculpts/{sid}/paint/ai` produce watertight sub-triangle-refined MMU3 meshes."""
+    import io
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from print_assist.geometry.mesh_paint import (
+        alpha_expansion_graph_cut,
+        auto_paint_sculpt_from_baked_uv,
+        build_face_adjacency,
+    )
+
+    # 1. Verify alpha_expansion_graph_cut strictly decreases energy and recovers clean regions
+    sph = trimesh.creation.icosphere(subdivisions=2, radius=15.0)
+    pts = np.asarray(sph.vertices, dtype=np.float64)
+    tris = np.asarray(sph.faces, dtype=np.int32)
+    f1, f2, _, _ = build_face_adjacency(pts, tris)
+    cz = pts[tris, 2].mean(axis=1)
+    true_lbl = np.where(cz > 5.0, 0, np.where(cz > -5.0, 1, 2)).astype(np.int32)
+    rng = np.random.default_rng(7)
+    data_cost = np.full((len(tris), 3), 24.0, dtype=np.float32)
+    for fi, tl in enumerate(true_lbl):
+        data_cost[fi, tl] = 2.0
+    # Add isolated single-triangle noisy spikes that graph-cut smoothness must clean up
+    noisy_idx = rng.choice(len(tris), size=12, replace=False)
+    for ni in noisy_idx:
+        data_cost[ni, (true_lbl[ni] + 1) % 3] = 0.5
+    ew = np.full(len(f1), 14.0, dtype=np.float32)
+    init_lbl = np.argmin(data_cost, axis=1).astype(np.int32)
+    gc_lbl = alpha_expansion_graph_cut(data_cost, f1, f2, ew, max_sweeps=3)
+    e_init = float(data_cost[np.arange(len(tris)), init_lbl].sum() + ew[init_lbl[f1] != init_lbl[f2]].sum())
+    e_gc = float(data_cost[np.arange(len(tris)), gc_lbl].sum() + ew[gc_lbl[f1] != gc_lbl[f2]].sum())
+    assert e_gc <= e_init + 1e-3
+    assert float((gc_lbl == true_lbl).mean()) > 0.96
+
+    # 2. Verify UV texture -> 2-pass adaptive UV-contour sub-triangle splitting + Graph-Cut via `/api/sculpts/M1/paint/ai`
+    uv_u = 0.5 + np.arctan2(pts[:, 0], -pts[:, 1]) / (2.0 * np.pi)
+    uv_v = np.clip((pts[:, 2] + 15.0) / 30.0, 0.0, 1.0)
+    uv_coords = np.stack([uv_u, uv_v], axis=-1).astype(np.float32)
+    tex = Image.new("RGB", (256, 256), (48, 175, 24))  # Green body
+    dr_t = ImageDraw.Draw(tex)
+    dr_t.rectangle([0, 0, 255, 84], fill=(215, 26, 28))     # Red top cap (v near 1 -> py near 0)
+    dr_t.rectangle([0, 180, 255, 255], fill=(16, 16, 18))   # Black boots base
+    dr_t.ellipse([104, 100, 152, 148], fill=(248, 248, 240))  # Crisp white emblem straddling coarse triangles
+
+    r_pts, r_tris, r_fils, r_pal, _ = auto_paint_sculpt_from_baked_uv(
+        pts, tris, pts, tris, uv_coords, np.asarray(tex, dtype=np.float32), max_colors=4, subdivide_passes=2
+    )
+    assert len(r_tris) > len(tris), "Expected sub-triangle UV contour splitting along color borders"
+    assert trimesh.Trimesh(vertices=r_pts, faces=r_tris, process=False).is_watertight
+    assert len(set(r_fils.tolist())) >= 3 and len(r_pal) >= 3
+
+    # Also test end-to-end `/api/sculpts/M1/paint/ai` sidecar `{stem}.uvtex.glb` flow
+    uv_mesh = trimesh.Trimesh(
+        vertices=pts,
+        faces=tris,
+        visual=trimesh.visual.TextureVisuals(uv=uv_coords, image=tex),
+        process=False,
+    )
+    uv_glb_bytes = uv_mesh.export(file_type="glb")
+    raw_glb_bytes = sph.export(file_type="glb")
+
+    app_module.reset(tmp_path)
+    c = TestClient(app_module.app)
+    c.post("/api/projects", json={"name": "UV GraphCut AI Endpoint", "creation_mode": "character"})
+    c.put("/api/settings", json={"printer": "prusa_mk4s_mmu3", "character_multicolor": False})
+
+    c_im = Image.new("RGB", (256, 256), (255, 255, 255))
+    dc = ImageDraw.Draw(c_im)
+    dc.rectangle([60, 25, 196, 95], fill=(215, 26, 28))
+    dc.rectangle([60, 95, 196, 175], fill=(48, 175, 24))
+    dc.ellipse([105, 110, 151, 156], fill=(248, 248, 242))
+    dc.rectangle([60, 175, 196, 230], fill=(16, 16, 18))
+    cbuf = io.BytesIO()
+    c_im.save(cbuf, format="PNG")
+    c_png = cbuf.getvalue()
+
+    w = app_module.ws()
+    k = w.propose_concept("claude", title="UV Character", summary="uv", mode="character", image_bytes=c_png, clean_image_bytes=c_png)
+    w.answer_concept(k.id, "approve", "ok")
+
+    monkeypatch.setattr("print_assist.ml.sculptor.sculpt_mesh_from_image", lambda *a, **kw: raw_glb_bytes)
+    monkeypatch.setattr("print_assist.ml.installer.tex_painter_ready", lambda *a, **kw: True)
+    seen_extra: list[dict | None] = []
+
+    def _mock_texpaint(mesh_p, img_p, *, extra_views=None, **kw):
+        seen_extra.append(extra_views)
+        return uv_glb_bytes
+
+    monkeypatch.setattr("print_assist.ml.tex_painter.paint_mesh_from_image", _mock_texpaint)
+
+    r_sc = c.post("/api/character/sculpt", json={"concept_id": k.id, "target_height_mm": 60.0, "color_mode": "single", "wait_s": -1})
+    assert r_sc.status_code == 200
+    r_ai = c.post("/api/sculpts/M1/paint/ai?wait_s=-1")
+    assert r_ai.status_code == 200, r_ai.text
+    assert len(seen_extra) == 1
+    sc_out = r_ai.json()["sculpt"]
+    assert sc_out["watertight"] is True
+    assert sc_out["triangles"] > len(tris)
+    assert (w.sculpts_dir / f"{Path(sc_out['source_file']).stem}.uvtex.glb").is_file()
+
+
+def test_slicer_parity_paint_tools_height_range_gap_fill_pick_and_adaptive_brush(tmp_path: Path, monkeypatch):
+    """Verify `height_range`, `gap_fill`, `pick` (Eyedropper), `same_color_only` (Edge Lock), adaptive
+    sub-triangle brush/band splitting, and lossless topology+color Undo via `/api/sculpts/{sid}/paint/*`."""
+    import io
+    from PIL import Image, ImageDraw
+
+    app_module.reset(tmp_path)
+    c = TestClient(app_module.app)
+    c.post("/api/projects", json={"name": "Slicer Paint Tools", "creation_mode": "character"})
+    c.put("/api/settings", json={"printer": "prusa_mk4s_mmu3", "character_multicolor": False})
+
+    im = Image.new("RGB", (128, 128), (255, 255, 255))
+    ImageDraw.Draw(im).ellipse([24, 24, 104, 104], fill=(60, 140, 210))
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    w = app_module.ws()
+    k = w.propose_concept("claude", title="Orb", summary="orb", mode="character", image_bytes=buf.getvalue(), clean_image_bytes=buf.getvalue())
+    w.answer_concept(k.id, "approve", "go")
+
+    sph = trimesh.creation.icosphere(subdivisions=2, radius=20.0)
+    glb = sph.export(file_type="glb")
+    monkeypatch.setattr("print_assist.ml.sculptor.sculpt_mesh_from_image", lambda *a, **kw: glb)
+    c.post("/api/character/sculpt", json={"concept_id": k.id, "target_height_mm": 60.0, "color_mode": "single", "wait_s": -1})
+
+    st0 = c.get("/api/sculpts/M1/paint").json()
+    base_tris = st0["triangles"]
+
+    # 1. Height Range at Z=30 mm (band 8 mm) -> subdivides coarse straddling triangles & paints horizontal belt with Slot 4!
+    r_hr = c.post("/api/sculpts/M1/paint/stroke", json={
+        "mode": "height_range",
+        "hit_point": [0.0, -30.0, 30.0],
+        "filament": 4,
+        "band_mm": 8.0,
+    })
+    assert r_hr.status_code == 200, r_hr.text
+    st_hr = r_hr.json()["paint"]
+    assert st_hr["painted_triangles"] > 0
+    assert st_hr["triangles"] > base_tris, "Expected adaptive sub-triangle Z-plane subdivision on coarse sphere"
+    assert st_hr["slot_counts"].get("4", 0) > 0
+
+    # 2. Eyedropper Pick at Z=30 mm -> returns picked_filament == 4 without changing triangles
+    r_pk = c.post("/api/sculpts/M1/paint/stroke", json={
+        "mode": "pick",
+        "hit_point": [0.0, -30.0, 30.0],
+        "filament": 1,
+    })
+    assert r_pk.status_code == 200
+    assert r_pk.json()["paint"]["picked_filament"] == 4
+
+    # 3. Brush with Edge Lock (`same_color_only=True`) starting inside Slot 4 belt -> must NEVER bleed onto Slot 1!
+    slot1_before = st_hr["slot_counts"].get("1", 0)
+    r_br = c.post("/api/sculpts/M1/paint/stroke", json={
+        "mode": "brush",
+        "hit_point": [0.0, -30.0, 30.0],
+        "filament": 5,
+        "radius_mm": 14.0,
+        "same_color_only": True,
+    })
+    assert r_br.status_code == 200
+    st_br = r_br.json()["paint"]
+    assert st_br["slot_counts"].get("5", 0) > 0
+    assert st_br["slot_counts"].get("1", 0) >= slot1_before, "Edge Lock must prevent brush from painting over Slot 1!"
+
+    # 4. Tiny isolated 1-dab speckle + Gap Fill absorbs it cleanly
+    c.post("/api/sculpts/M1/paint/stroke", json={
+        "mode": "brush",
+        "hit_point": [0.0, -25.0, 52.0],
+        "filament": 6,
+        "radius_mm": 0.6,
+    })
+    r_gf = c.post("/api/sculpts/M1/paint/stroke", json={"mode": "gap_fill", "filament": 1})
+    assert r_gf.status_code == 200
+
+    # 5. Undo all the way back restores original unsubdivided triangle count & single-slot state!
+    for _ in range(4):
+        st_u = c.post("/api/sculpts/M1/paint/undo").json()["paint"]
+        if not st_u["can_undo"]:
+            break
+    st_final = c.get("/api/sculpts/M1/paint").json()
+    assert st_final["triangles"] == base_tris
+    assert st_final["slot_counts"].get("4", 0) == 0
+
+
+def test_repair_to_manifold_welds_uv_seams_before_debris_drop():
+    """Regression test: unwelded multi-island UV meshes (e.g. from xatlas / Hunyuan3D-Paint) must weld coincident
+    UV-seam vertices BEFORE `_drop_tiny_debris` so small UV islands are never dropped or voxelized."""
+    import numpy as np
+    from print_assist.geometry.mesh_prep import _manifold_to_trimesh, repair_to_manifold
+
+    sph = trimesh.creation.icosphere(subdivisions=4, radius=25.0)  # 5,120 faces (>= 4000 threshold)
+    # Unweld every single triangle into soup (simulating extreme UV island splits) with UV coordinates attached
+    soup_v = sph.vertices[sph.faces].reshape(-1, 3)
+    soup_f = np.arange(len(soup_v), dtype=np.int64).reshape(-1, 3)
+    fake_uv = np.zeros((len(soup_v), 2), dtype=np.float32)
+    unwelded = trimesh.Trimesh(
+        vertices=soup_v,
+        faces=soup_f,
+        visual=trimesh.visual.TextureVisuals(uv=fake_uv),
+        process=False,
+    )
+    mf, _ = repair_to_manifold(unwelded)
+    out_tm = _manifold_to_trimesh(mf)
+    assert out_tm.is_watertight
+    # Exact welded icosphere has 5,120 faces (voxel fallback would explode to > 30,000 terraced faces!)
+    assert len(out_tm.faces) == len(sph.faces)
+
 
 
 

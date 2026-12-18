@@ -215,6 +215,7 @@ export interface SculptPaintState {
   can_undo: boolean
   has_custom_paint: boolean
   painted_triangles?: number
+  picked_filament?: number
 }
 
 export interface SculptMesh {
@@ -626,8 +627,17 @@ export const api = {
   sculptPaint: (id: string) => get<SculptPaintState>(`/sculpts/${encodeURIComponent(id)}/paint`),
   sculptPaintStroke: (
     id: string,
-    body: { mode: 'smart_fill' | 'brush' | 'bucket'; hit_point?: Vec3; hit_points?: Vec3[]; filament: number; crease_deg?: number; radius_mm?: number },
-  ) => send<{ paint: SculptPaintState; part: PartState }>('POST', `/sculpts/${encodeURIComponent(id)}/paint/stroke`, body),
+    body: {
+      mode: 'smart_fill' | 'brush' | 'height_range' | 'bucket' | 'gap_fill' | 'pick'
+      hit_point?: Vec3
+      hit_points?: Vec3[]
+      filament: number
+      crease_deg?: number
+      radius_mm?: number
+      band_mm?: number
+      same_color_only?: boolean
+    },
+  ) => send<{ paint: SculptPaintState; part?: PartState }>('POST', `/sculpts/${encodeURIComponent(id)}/paint/stroke`, body),
   sculptPaintPalette: (id: string, palette: Record<string, string>) =>
     send<{ paint: SculptPaintState; part: PartState }>('POST', `/sculpts/${encodeURIComponent(id)}/paint/palette`, { palette }),
   sculptPaintUndo: (id: string) =>

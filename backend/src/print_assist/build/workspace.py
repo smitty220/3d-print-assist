@@ -594,16 +594,40 @@ class Workspace:
             return None
         try:
             data = json.loads(pp.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and "rle" in data and "face_filaments" not in data:
-                # Decode compact run-length encoding `[slot, count, slot, count, ...]`
-                fils: list[int] = []
-                rle = data["rle"]
-                for i in range(0, len(rle) - 1, 2):
-                    fils.extend([int(rle[i])] * int(rle[i + 1]))
-                data["face_filaments"] = fils
+            if isinstance(data, dict):
+                if "rle" in data and "face_filaments" not in data:
+                    data["face_filaments"] = self._decode_rle(data["rle"])
+                if "pts_z" in data and "tris_z" in data and "custom_points" not in data:
+                    pts_a, tris_a = self._decode_mesh_b64(str(data["pts_z"]), str(data["tris_z"]))
+                    if pts_a is not None and tris_a is not None:
+                        data["custom_points"] = pts_a
+                        data["custom_tris"] = tris_a
             return data
         except Exception:  # noqa: BLE001
             return None
+
+    @staticmethod
+    def _encode_mesh_b64(points: np.ndarray, tris: np.ndarray) -> tuple[str, str]:
+        import base64
+        import zlib
+
+        p_b = zlib.compress(np.asarray(points, dtype=np.float32).tobytes(), level=1)
+        t_b = zlib.compress(np.asarray(tris, dtype=np.int32).tobytes(), level=1)
+        return base64.b64encode(p_b).decode("ascii"), base64.b64encode(t_b).decode("ascii")
+
+    @staticmethod
+    def _decode_mesh_b64(pts_z: str, tris_z: str) -> tuple[np.ndarray | None, np.ndarray | None]:
+        import base64
+        import zlib
+
+        try:
+            p_arr = np.frombuffer(zlib.decompress(base64.b64decode(pts_z)), dtype=np.float32).astype(np.float64)
+            t_arr = np.frombuffer(zlib.decompress(base64.b64decode(tris_z)), dtype=np.int32).copy()
+            if len(p_arr) % 3 != 0 or len(t_arr) % 3 != 0:
+                return None, None
+            return p_arr.reshape(-1, 3), t_arr.reshape(-1, 3)
+        except Exception:  # noqa: BLE001
+            return None, None
 
     @staticmethod
     def _encode_rle(vals: list[int]) -> list[int]:
@@ -637,9 +661,12 @@ class Workspace:
         ortho_key = tuple(sorted((k, str(v), v.stat().st_mtime) for k, v in (ortho_views or {}).items() if v.is_file()))
         pp = self._sculpt_paint_path(sm.id)
         paint_mtime = pp.stat().st_mtime if pp.is_file() else 0.0
+        uv_sidecar = raw_path.with_name(f"{raw_path.stem}.uvtex.glb")
+        uvtex_mtime = uv_sidecar.stat().st_mtime if uv_sidecar.is_file() else 0.0
         return (
             sm.source_file,
             raw_path.stat().st_mtime,
+            uvtex_mtime,
             sm.prep.model_dump_json(),
             sm.name,
             color,
@@ -730,6 +757,21 @@ class Workspace:
                 "has_custom_paint": saved is not None,
             }
 
+    def _rekey_cached_sculpt(self, sm, prepared) -> None:
+        """Update `_sculpt_cache[sm.id]` in-place after an interactive paint/palette/undo mutation
+        so viewport strokes execute in ~25 ms without re-running `prepare_print_mesh` from scratch!"""
+        raw_path = self.sculpts_dir / sm.source_file
+        if not raw_path.is_file():
+            self._sculpt_cache.pop(sm.id, None)
+            return
+        fil = self.design.filament(sm.filament)
+        color = fil.color if fil else (sm.color or "#b8c2cc")
+        c_img = self._sculpt_concept_image(sm)
+        ortho_views = self._sculpt_ortho_views(sm)
+        key = self._sculpt_cache_key(sm, raw_path, color, c_img, ortho_views)
+        self._sculpt_cache[sm.id] = (key, prepared)
+        self._checks = None
+
     def apply_sculpt_paint_stroke(
         self,
         actor: str,
@@ -741,10 +783,15 @@ class Workspace:
         filament: int,
         crease_deg: float = 26.0,
         radius_mm: float = 4.0,
+        band_mm: float = 5.0,
+        same_color_only: bool = False,
     ) -> dict:
         from ..geometry.mesh_paint import (
             brush_paint_triangles,
             bucket_fill_triangles,
+            gap_fill_triangles,
+            height_range_paint_triangles,
+            pick_triangle_filament,
             smart_fill_triangles,
         )
 
@@ -762,37 +809,97 @@ class Workspace:
             else:
                 cur_fils = np.ones(n_tris, dtype=np.int32)
 
+            if mode == "pick":
+                picked = pick_triangle_filament(part0.points, part0.tris, cur_fils, hit_point)
+                state = self.get_sculpt_paint(sid)
+                state["picked_filament"] = int(picked)
+                state["painted_triangles"] = 0
+                return state
+
             saved = self._load_sculpt_paint(sid) or {}
             undo_list = list(saved.get("undo") or [])
             pal = self._ensure_paint_palette(part0.palette, part0.color or sm.color)
             slot = max(1, min(8, int(filament)))
+            if slot not in pal:
+                extra_defaults = {6: "#e8c15a", 7: "#3b82f6", 8: "#9333ea"}
+                pal[slot] = extra_defaults.get(slot, "#8b95a5")
+
+            old_pts = part0.points
+            old_tris = part0.tris
+            new_pts = old_pts
+            new_tris = old_tris
 
             if mode == "brush":
-                new_fils, n_painted = brush_paint_triangles(
-                    part0.points, part0.tris, cur_fils, hit_point, slot,
-                    hit_points=hit_points, radius_mm=radius_mm, crease_deg=crease_deg,
+                new_pts, new_tris, new_fils, n_painted = brush_paint_triangles(
+                    old_pts, old_tris, cur_fils, hit_point, slot,
+                    hit_points=hit_points,
+                    radius_mm=radius_mm,
+                    crease_deg=crease_deg,
+                    same_color_only=same_color_only,
+                    adaptive_subdivide=True,
+                    return_geometry=True,
                 )
+            elif mode == "height_range":
+                new_pts, new_tris, new_fils, n_painted = height_range_paint_triangles(
+                    old_pts, old_tris, cur_fils, hit_point, slot,
+                    hit_points=hit_points,
+                    band_mm=band_mm,
+                    same_color_only=same_color_only,
+                    adaptive_subdivide=True,
+                    return_geometry=True,
+                )
+            elif mode == "gap_fill":
+                new_fils, n_painted = gap_fill_triangles(old_pts, old_tris, cur_fils)
             elif mode == "bucket":
                 new_fils, n_painted = bucket_fill_triangles(
-                    part0.points, part0.tris, cur_fils, hit_point, slot,
+                    old_pts, old_tris, cur_fils, hit_point, slot,
                 )
             else:
                 new_fils, n_painted = smart_fill_triangles(
-                    part0.points, part0.tris, cur_fils, hit_point, slot,
+                    old_pts, old_tris, cur_fils, hit_point, slot,
                     crease_deg=crease_deg,
                 )
 
             if n_painted > 0:
-                undo_list.append(self._encode_rle(cur_fils.tolist()))
+                topo_changed = len(new_tris) != len(old_tris)
+                had_custom_geom = bool("pts_z" in saved and "tris_z" in saved)
+                if topo_changed or had_custom_geom:
+                    old_pz, old_tz = (
+                        (str(saved["pts_z"]), str(saved["tris_z"]))
+                        if (had_custom_geom and not topo_changed)
+                        else self._encode_mesh_b64(old_pts, old_tris)
+                    )
+                    undo_entry: list[int] | dict = {
+                        "rle": self._encode_rle(cur_fils.tolist()),
+                        "pts_z": old_pz,
+                        "tris_z": old_tz,
+                    }
+                else:
+                    undo_entry = self._encode_rle(cur_fils.tolist())
+                undo_list.append(undo_entry)
                 del undo_list[:-20]
-                payload = {
+
+                payload: dict = {
                     "palette": {str(k): v for k, v in sorted(pal.items())},
                     "rle": self._encode_rle(new_fils.tolist()),
                     "undo": undo_list,
                 }
+                if topo_changed or had_custom_geom:
+                    npz, ntz = self._encode_mesh_b64(new_pts, new_tris)
+                    payload["pts_z"] = npz
+                    payload["tris_z"] = ntz
+
                 self.sculpts_dir.mkdir(parents=True, exist_ok=True)
                 self._sculpt_paint_path(sid).write_text(json.dumps(payload), encoding="utf-8")
-                self._sculpt_cache.pop(sid, None)
+
+                # Instant in-memory update (skips 5-20s full `prepare_print_mesh` rebuild!)
+                part0.points = new_pts
+                part0.tris = new_tris
+                part0.face_filaments = new_fils
+                part0.palette = dict(pal)
+                part0.color = pal.get(1) or part0.color
+                prepared.triangles = sum(p.triangles for p in prepared.parts)
+                self._rekey_cached_sculpt(sm, prepared)
                 self.rev += 1
                 self.built_rev = self.rev
                 self.log(actor, f"Painted {n_painted:,} tris on {sid} (Slot {slot}, {mode})")
@@ -818,19 +925,26 @@ class Workspace:
                 if str(k).isdigit():
                     sl = max(1, min(8, int(k)))
                     pal[sl] = normalize_hex(v, pal.get(sl, "#527292"))
-            cur_fils = (
-                part0.face_filaments.tolist()
+            cur_fils_arr = (
+                np.asarray(part0.face_filaments, dtype=np.int32).copy()
                 if (part0.face_filaments is not None and len(part0.face_filaments) == len(part0.tris))
-                else [1] * len(part0.tris)
+                else np.ones(len(part0.tris), dtype=np.int32)
             )
-            payload = {
+            payload: dict = {
                 "palette": {str(k): v for k, v in sorted(pal.items())},
-                "rle": self._encode_rle(cur_fils),
+                "rle": self._encode_rle(cur_fils_arr.tolist()),
                 "undo": list(saved.get("undo") or []),
             }
+            if "pts_z" in saved and "tris_z" in saved:
+                payload["pts_z"] = saved["pts_z"]
+                payload["tris_z"] = saved["tris_z"]
             self.sculpts_dir.mkdir(parents=True, exist_ok=True)
             self._sculpt_paint_path(sid).write_text(json.dumps(payload), encoding="utf-8")
-            self._sculpt_cache.pop(sid, None)
+
+            part0.face_filaments = cur_fils_arr
+            part0.palette = dict(pal)
+            part0.color = pal.get(1) or part0.color
+            self._rekey_cached_sculpt(sm, prepared)
             self.rev += 1
             self.built_rev = self.rev
             self.log(actor, f"Updated paint palette for {sid}")
@@ -838,19 +952,53 @@ class Workspace:
 
     def undo_sculpt_paint(self, actor: str, sid: str) -> dict:
         with self.lock:
-            if self.design.sculpt(sid) is None:
+            sm = self.design.sculpt(sid)
+            if sm is None:
                 raise ChangeRefused(f"no sculpt {sid!r}")
             saved = self._load_sculpt_paint(sid)
             if saved and saved.get("undo"):
                 undo_list = list(saved["undo"])
-                prev_rle = undo_list.pop()
-                payload = {
+                prev_entry = undo_list.pop()
+                if isinstance(prev_entry, dict):
+                    prev_rle = prev_entry.get("rle") or []
+                    prev_pz = prev_entry.get("pts_z")
+                    prev_tz = prev_entry.get("tris_z")
+                else:
+                    prev_rle = prev_entry
+                    prev_pz = None
+                    prev_tz = None
+                payload: dict = {
                     "palette": saved.get("palette") or {},
                     "rle": prev_rle,
                     "undo": undo_list,
                 }
+                if prev_pz and prev_tz:
+                    payload["pts_z"] = prev_pz
+                    payload["tris_z"] = prev_tz
                 self._sculpt_paint_path(sid).write_text(json.dumps(payload), encoding="utf-8")
-                self._sculpt_cache.pop(sid, None)
+
+                cached = self._sculpt_cache.get(sid)
+                prev_fils = np.asarray(self._decode_rle(prev_rle), dtype=np.int32)
+                if cached is not None and cached[1].parts:
+                    prepared = cached[1]
+                    part0 = prepared.parts[0]
+                    if prev_pz and prev_tz:
+                        dp, dt = self._decode_mesh_b64(str(prev_pz), str(prev_tz))
+                        if dp is not None and dt is not None and len(dt) == len(prev_fils):
+                            part0.points = dp
+                            part0.tris = dt
+                            part0.face_filaments = prev_fils
+                            prepared.triangles = sum(p.triangles for p in prepared.parts)
+                            self._rekey_cached_sculpt(sm, prepared)
+                        else:
+                            self._sculpt_cache.pop(sid, None)
+                    elif len(prev_fils) == len(part0.tris):
+                        part0.face_filaments = prev_fils
+                        self._rekey_cached_sculpt(sm, prepared)
+                    else:
+                        self._sculpt_cache.pop(sid, None)
+                else:
+                    self._sculpt_cache.pop(sid, None)
                 self.rev += 1
                 self.built_rev = self.rev
                 self.log(actor, f"Undid last paint stroke on {sid}")
@@ -885,7 +1033,7 @@ class Workspace:
 
     def add_sculpt(self, actor: str, name: str, raw_bytes: bytes, ext: str = ".glb", concept_id: str = "",
                    prep=None, color: str | None = "#b8c2cc", filament: int | None = None,
-                   replace_id: str = "", source_script: str = ""):
+                   replace_id: str = "", source_script: str = "", uvtex_bytes: bytes | None = None):
         from ..features.model import SculptMesh, SculptPrep
         from ..geometry.mesh_prep import prepare_print_mesh
 
@@ -904,6 +1052,9 @@ class Workspace:
                 while (self.sculpts_dir / f"{sid}_r{n}{norm_ext}").exists():
                     n += 1
                 fname = f"{sid}_r{n}{norm_ext}"
+                pp_old = self._sculpt_paint_path(sid)
+                if pp_old.is_file():
+                    pp_old.unlink()
             else:
                 fname = f"{sid}_raw{norm_ext}"
                 if (self.sculpts_dir / fname).exists():
@@ -913,6 +1064,8 @@ class Workspace:
                     fname = f"{sid}_r{n}{norm_ext}"
             raw_path = self.sculpts_dir / fname
             raw_path.write_bytes(raw_bytes)
+            if uvtex_bytes:
+                raw_path.with_name(f"{raw_path.stem}.uvtex.glb").write_bytes(uvtex_bytes)
             if source_script:
                 (self.sculpts_dir / f"{sid}_blender.py").write_text(source_script, encoding="utf-8")
                 (self.sculpts_dir / f"{Path(fname).stem}_blender.py").write_text(source_script, encoding="utf-8")

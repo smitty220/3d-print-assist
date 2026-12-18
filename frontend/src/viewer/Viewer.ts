@@ -57,18 +57,21 @@ const VIEWS: Record<ViewName, [theta: number, phi: number]> = {
  *  and edge picking, and a section tool. Scene units are mm, Z up (the print bed is Z = 0). */
 export class Viewer {
   onSelect?: (pick: FacePick | null) => void
-  /** Called in Character Paint Mode when the user clicks on a mesh surface (`smart_fill` / `bucket` / single dab). */
-  onPaintPoint?: (pick: FacePick) => Promise<void> | void
-  /** Called when the user finishes a continuous 3D drag stroke in `brush` mode (single atomic Undo step). */
+  /** Called in Character Paint Mode when the user clicks on a mesh surface (`smart_fill` / `bucket` / `pick`). */
+  onPaintPoint?: (pick: FacePick, altPick?: boolean) => Promise<void> | void
+  /** Called when the user finishes a continuous 3D drag stroke in `brush` or `height_range` mode (single atomic Undo step). */
   onPaintStroke?: (points: [number, number, number][]) => Promise<void> | void
+  /** Optional Shift+Wheel callback in Paint Mode to adjust active brush size / crease angle / height band. */
+  onPaintWheel?: (deltaY: number) => void
   /** Called while the section handle is dragged, with the plane's movement along its normal in mm. */
   onSectionDrag?: (deltaMm: number) => void
   /** What a click picks: B-rep faces (default) or edges (for blends). */
   pickMode: PickMode = 'face'
   /** When true, left-click / brush-drag on a sculpt paints filament colors instead of regular selection. */
   paintMode = false
-  paintTool: 'smart_fill' | 'brush' | 'bucket' = 'smart_fill'
+  paintTool: 'smart_fill' | 'brush' | 'height_range' | 'bucket' | 'pick' = 'smart_fill'
   paintRadiusMm = 4.0
+  paintBandMm = 5.0
   paintColorHex = '#f5f7fa'
 
   private el: HTMLElement
@@ -199,7 +202,12 @@ export class Viewer {
     const col = /^#[0-9a-f]{6}$/i.test(this.paintColorHex) ? new THREE.Color(this.paintColorHex) : new THREE.Color(0xf5f7fa)
     this.paintRingInner.material.color.copy(col)
     this.paintDot.material.color.copy(col)
-    const r = this.paintTool === 'brush' ? Math.max(0.5, this.paintRadiusMm) : 1.35
+    const r =
+      this.paintTool === 'brush'
+        ? Math.max(0.5, this.paintRadiusMm)
+        : this.paintTool === 'height_range'
+          ? Math.max(0.8, this.paintBandMm * 0.5)
+          : 1.35
     this.paintRingOuter.scale.setScalar(r)
     this.paintRingInner.scale.setScalar(r)
     const dotR = Math.min(0.42, r * 0.24)
@@ -810,7 +818,7 @@ export class Viewer {
         moved = 0
         if (
           this.paintMode &&
-          this.paintTool === 'brush' &&
+          (this.paintTool === 'brush' || this.paintTool === 'height_range') &&
           !draggingHandle &&
           !e.altKey &&
           !e.metaKey &&
@@ -847,7 +855,7 @@ export class Viewer {
         }
       } else if (b === 'L' && clickStart && !btn.M && moved < 4 && e.target === cv) {
         const hit = this.pickAt(e.clientX, e.clientY)
-        if (this.paintMode && hit?.point) this.onPaintPoint?.(hit)
+        if (this.paintMode && hit?.point) this.onPaintPoint?.(hit, e.altKey)
         else this.select(hit)
       }
       btn[b] = false
@@ -897,6 +905,10 @@ export class Viewer {
     }, opts)
     cv.addEventListener('wheel', (e) => {
       e.preventDefault()
+      if (this.paintMode && e.shiftKey && this.onPaintWheel) {
+        this.onPaintWheel(e.deltaY)
+        return
+      }
       this.zoomAt(Math.exp(e.deltaY * 0.0012), e.clientX, e.clientY)
     }, { ...opts, passive: false })
     window.addEventListener('keydown', (e) => {

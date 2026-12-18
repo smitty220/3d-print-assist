@@ -1020,36 +1020,71 @@ def brush_paint_triangles(
     hit_points: list[list[float]] | None = None,
     radius_mm: float = 4.0,
     crease_deg: float = 55.0,
-) -> tuple[np.ndarray, int]:
-    """Geodesic/sphere-bounded 3D surface brush supporting both single dabs and continuous 60 fps drag strokes."""
+    same_color_only: bool = False,
+    adaptive_subdivide: bool = False,
+    return_geometry: bool = False,
+):
+    """Geodesic/sphere-bounded 3D surface brush supporting single dabs, 60 fps drag strokes,
+    optional `same_color_only` edge lock, and optional `TriangleSelector`-style conformal sub-triangle
+    subdivision along the brush boundary so freehand strokes on coarse regions stay crisp and smooth.
+    """
+    pts = np.asarray(points, dtype=np.float64)
+    tr = np.asarray(tris, dtype=np.int32)
     out = np.asarray(face_filaments, dtype=np.int32).copy()
-    n_faces = len(tris)
+    n_faces = len(tr)
     if n_faces == 0:
-        return out, 0
+        return (pts, tr, out, 0) if return_geometry else (out, 0)
 
     pts_list = [list(p) for p in (hit_points or []) if len(p) == 3]
     if not pts_list:
         hp0 = list(hit_point)
         if len(hp0) != 3:
-            return out, 0
+            return (pts, tr, out, 0) if return_geometry else (out, 0)
         pts_list = [hp0]
 
     stroke_pts = np.asarray(pts_list, dtype=np.float64).reshape(-1, 3)
-    centroids = points[tris].mean(axis=1)
     tree = cKDTree(stroke_pts)
-    dists, _ = tree.query(centroids, k=1)
     r = max(0.5, float(radius_mm))
+
+    # Adaptive local conformal Red-Green subdivision strictly on coarse triangles straddling the brush rim!
+    if adaptive_subdivide and r <= 12.0 and len(tr) < 260_000:
+        max_tri_area = max(0.32, min(0.85, (r * 0.30) ** 2))
+        for _ in range(2 if r <= 3.5 else 1):
+            centroids_s = pts[tr].mean(axis=1)
+            d_s, _ = tree.query(centroids_s, k=1)
+            v0s, v1s, v2s = pts[tr[:, 0]], pts[tr[:, 1]], pts[tr[:, 2]]
+            areas_s = 0.5 * np.linalg.norm(np.cross(v1s - v0s, v2s - v0s), axis=1)
+            edge_span = np.maximum(
+                np.linalg.norm(v1s - v0s, axis=1),
+                np.maximum(np.linalg.norm(v2s - v1s, axis=1), np.linalg.norm(v0s - v2s, axis=1)),
+            )
+            rim_mask = (np.abs(d_s - r) <= 0.75 * edge_span) & (areas_s > max_tri_area)
+            if not np.any(rim_mask):
+                break
+
+            def _pick_rim(e_keys: np.ndarray, m=rim_mask) -> set[int]:
+                return set(e_keys[m].reshape(-1).tolist())
+
+            pts, tr, out, _ = _conformal_subdivide_edges(pts, tr, out, _pick_rim)
+            if len(tr) >= 260_000:
+                break
+
+    n_faces = len(tr)
+    centroids = pts[tr].mean(axis=1)
+    dists, _ = tree.query(centroids, k=1)
     in_tube = dists <= r
 
-    # Nearest seed triangle for each sampled stroke point
     c_tree = cKDTree(centroids)
     _, seeds = c_tree.query(stroke_pts, k=1)
     seed_arr = np.unique(np.asarray(seeds, dtype=np.int32))
     in_tube[seed_arr] = True
+    seed_slots = set(int(out[s]) for s in seed_arr.tolist() if 0 <= s < n_faces)
 
-    f1, f2, dots, _ = build_face_adjacency(points, tris)
+    f1, f2, dots, _ = build_face_adjacency(pts, tr)
     cos_thresh = math.cos(math.radians(max(10.0, min(179.0, float(crease_deg)))))
     ok_edge = (dots >= cos_thresh) & in_tube[f1] & in_tube[f2]
+    if same_color_only and seed_slots:
+        ok_edge = ok_edge & np.isin(out[f1], list(seed_slots)) & np.isin(out[f2], list(seed_slots))
     adj: list[list[int]] = [[] for _ in range(n_faces)]
     for a, b in zip(f1[ok_edge].tolist(), f2[ok_edge].tolist()):
         adj[a].append(b)
@@ -1059,6 +1094,8 @@ def brush_paint_triangles(
     q: deque[int] = deque()
     for s in seed_arr.tolist():
         if 0 <= s < n_faces and not visited[s]:
+            if same_color_only and seed_slots and int(out[s]) not in seed_slots:
+                continue
             visited[s] = True
             q.append(s)
     filled = []
@@ -1073,7 +1110,157 @@ def brush_paint_triangles(
     slot = max(1, min(8, int(target_filament)))
     changed = int(np.sum(out[filled] != slot)) if filled else 0
     out[filled] = slot
-    return out, max(changed, len(filled))
+    n_res = max(changed, len(filled))
+    return (pts, tr, out, n_res) if return_geometry else (out, n_res)
+
+
+def height_range_paint_triangles(
+    points: np.ndarray,
+    tris: np.ndarray,
+    face_filaments: np.ndarray,
+    hit_point: Iterable[float],
+    target_filament: int,
+    *,
+    hit_points: list[list[float]] | None = None,
+    band_mm: float = 5.0,
+    same_color_only: bool = False,
+    adaptive_subdivide: bool = False,
+    return_geometry: bool = False,
+):
+    """Bambu-Studio-style horizontal Z-band (`Height Range`) tool.
+
+    Paints all triangles across `[z_lo, z_hi]` around the clicked/dragged Z height(s), optionally
+    restricted to the clicked filament slot (`same_color_only`) and conformally subdividing coarse
+    triangles straddling `z_lo` or `z_hi` so horizontal belts, stripes, and bases stay razor-straight!
+    """
+    pts = np.asarray(points, dtype=np.float64)
+    tr = np.asarray(tris, dtype=np.int32)
+    out = np.asarray(face_filaments, dtype=np.int32).copy()
+    if len(tr) == 0:
+        return (pts, tr, out, 0) if return_geometry else (out, 0)
+
+    pts_list = [list(p) for p in (hit_points or []) if len(p) == 3]
+    if not pts_list:
+        hp0 = list(hit_point)
+        if len(hp0) != 3:
+            return (pts, tr, out, 0) if return_geometry else (out, 0)
+        pts_list = [hp0]
+
+    zs = [float(p[2]) for p in pts_list]
+    half_b = 0.5 * max(0.4, float(band_mm))
+    z_lo = min(zs) - half_b
+    z_hi = max(zs) + half_b
+
+    seed = find_nearest_triangle(pts, tr, pts_list[0])
+    src_slot = int(out[seed]) if 0 <= seed < len(tr) else -1
+
+    if adaptive_subdivide and len(tr) < 260_000:
+        for _ in range(2):
+            tz = pts[tr, 2]  # (F, 3)
+            tz_min, tz_max = tz.min(axis=1), tz.max(axis=1)
+            straddles_plane = ((tz_min < z_lo) & (tz_max > z_lo)) | ((tz_min < z_hi) & (tz_max > z_hi))
+            if same_color_only and src_slot >= 1:
+                straddles_plane = straddles_plane & (out == src_slot)
+            v0s, v1s, v2s = pts[tr[:, 0]], pts[tr[:, 1]], pts[tr[:, 2]]
+            areas_s = 0.5 * np.linalg.norm(np.cross(v1s - v0s, v2s - v0s), axis=1)
+            split_m = straddles_plane & (areas_s > 0.35)
+            if not np.any(split_m):
+                break
+
+            def _pick_z(e_keys: np.ndarray, m=split_m) -> set[int]:
+                return set(e_keys[m].reshape(-1).tolist())
+
+            pts, tr, out, _ = _conformal_subdivide_edges(pts, tr, out, _pick_z)
+            if len(tr) >= 260_000:
+                break
+
+    cz = pts[tr, 2].mean(axis=1)
+    in_band = (cz >= z_lo) & (cz <= z_hi)
+    if same_color_only and src_slot >= 1:
+        in_band = in_band & (out == src_slot)
+
+    slot = max(1, min(8, int(target_filament)))
+    changed = int(np.sum(in_band & (out != slot)))
+    out[in_band] = slot
+    n_res = max(changed, int(in_band.sum())) if changed > 0 else 0
+    return (pts, tr, out, n_res) if return_geometry else (out, n_res)
+
+
+def gap_fill_triangles(
+    points: np.ndarray,
+    tris: np.ndarray,
+    face_filaments: np.ndarray,
+    *,
+    max_area_mm2: float = 4.5,
+    max_tris: int = 18,
+) -> tuple[np.ndarray, int]:
+    """Bambu-Studio-style 1-click Gap/Speckle Fill: absorbs tiny isolated slivers & single-triangle specks
+    into their dominant surrounding filament slot, eliminating wasteful MMU/AMS purge toolchanges.
+    """
+    out = np.asarray(face_filaments, dtype=np.int32).copy()
+    n_faces = len(tris)
+    if n_faces < 4:
+        return out, 0
+
+    f1, f2, _, _ = build_face_adjacency(points, tris)
+    if len(f1) == 0:
+        return out, 0
+
+    v0, v1, v2 = points[tris[:, 0]], points[tris[:, 1]], points[tris[:, 2]]
+    areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
+    tot_area = float(areas.sum())
+    # Scale cap safely so tiny synthetic unit-test meshes don't absorb intentional regions while 180 mm sculpts clean <= 4.5 mm^2 specks
+    eff_area_cap = min(float(max_area_mm2), max(0.05, tot_area * 0.00045))
+    eff_tri_cap = max(2, int(max_tris))
+
+    adj: list[list[int]] = [[] for _ in range(n_faces)]
+    for a, b in zip(f1.tolist(), f2.tolist()):
+        adj[a].append(b)
+        adj[b].append(a)
+
+    visited = np.zeros(n_faces, dtype=bool)
+    absorbed = 0
+    for start in range(n_faces):
+        if visited[start]:
+            continue
+        ls = int(out[start])
+        comp = [start]
+        visited[start] = True
+        q = deque([start])
+        border_counts: dict[int, int] = {}
+        while q:
+            cur = q.popleft()
+            for nb in adj[cur]:
+                if int(out[nb]) == ls:
+                    if not visited[nb]:
+                        visited[nb] = True
+                        comp.append(nb)
+                        q.append(nb)
+                else:
+                    nl = int(out[nb])
+                    border_counts[nl] = border_counts.get(nl, 0) + 1
+        if not border_counts:
+            continue
+        comp_area = float(areas[comp].sum())
+        if len(comp) <= eff_tri_cap and comp_area <= eff_area_cap:
+            best_nb = max(border_counts.items(), key=lambda kv: kv[1])[0]
+            out[comp] = best_nb
+            absorbed += len(comp)
+
+    return out, absorbed
+
+
+def pick_triangle_filament(
+    points: np.ndarray,
+    tris: np.ndarray,
+    face_filaments: np.ndarray,
+    hit_point: Iterable[float],
+) -> int:
+    """Eyedropper lookup returning the 1-based filament slot (`1..8`) of the triangle nearest `hit_point`."""
+    idx = find_nearest_triangle(points, tris, hit_point)
+    if idx < 0 or idx >= len(face_filaments):
+        return 1
+    return max(1, min(8, int(face_filaments[idx])))
 
 
 def bucket_fill_triangles(
@@ -2785,3 +2972,777 @@ def auto_paint_sculpt_multiview(
     palette = {new_slot: rgb_to_hex(pal_rgb[old_i]) for old_i, new_slot in remap.items()}
     summary = [f"{len(view_paths)}-view auto-paint ({', '.join(ious)})"] + [f"Slot {s} {palette[s]}" for s in sorted(palette)]
     return face_filaments, palette, summary
+
+
+# ---------------------------------------------------------------------------
+# Geometry-Conditioned 3D UV Texture -> Sub-Triangle Contour Split + Exact Graph-Cut (MMU3 / AMS)
+# ---------------------------------------------------------------------------
+
+
+def extract_mesh_uv_texture(mesh: trimesh.Trimesh) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Extract `(src_points [V,3], src_tris [F,3], src_uv [V,2], tex_rgb [H,W,3])` from a UV-textured mesh."""
+    vis = getattr(mesh, "visual", None)
+    if vis is None or len(mesh.faces) == 0:
+        return None
+    uv = getattr(vis, "uv", None)
+    mat = getattr(vis, "material", None)
+    tex_img = None
+    if mat is not None:
+        tex_img = getattr(mat, "image", None)
+        if tex_img is None:
+            tex_img = getattr(mat, "baseColorTexture", None)
+    if uv is None or len(uv) != len(mesh.vertices) or tex_img is None:
+        return None
+    arr = np.asarray(tex_img.convert("RGB"), dtype=np.float32)
+    if arr.ndim != 3 or arr.shape[0] < 8 or arr.shape[1] < 8 or float(arr.std()) <= 5.0:
+        return None
+    return (
+        np.asarray(mesh.vertices, dtype=np.float64).copy(),
+        np.asarray(mesh.faces, dtype=np.int32).copy(),
+        np.asarray(uv, dtype=np.float64).copy(),
+        arr,
+    )
+
+
+class UVSurfaceSampler:
+    """Exact closest-triangle barycentric UV bilinear texture sampler from a 3D UV-textured source mesh."""
+
+    def __init__(
+        self,
+        src_points: np.ndarray,
+        src_tris: np.ndarray,
+        src_uv: np.ndarray,
+        tex_rgb: np.ndarray,
+    ) -> None:
+        self.src_points = np.asarray(src_points, dtype=np.float64)
+        self.src_tris = np.asarray(src_tris, dtype=np.int32)
+        self.src_uv = np.asarray(src_uv, dtype=np.float64)
+        self.tex_rgb = np.asarray(tex_rgb, dtype=np.float32)
+
+        self.v0 = self.src_points[self.src_tris[:, 0]]
+        v1 = self.src_points[self.src_tris[:, 1]]
+        v2 = self.src_points[self.src_tris[:, 2]]
+        self.e0 = v1 - self.v0
+        self.e1 = v2 - self.v0
+        self.d00 = np.einsum("ij,ij->i", self.e0, self.e0)
+        self.d01 = np.einsum("ij,ij->i", self.e0, self.e1)
+        self.d11 = np.einsum("ij,ij->i", self.e1, self.e1)
+        denom = self.d00 * self.d11 - self.d01 * self.d01
+        safe = np.abs(denom) > 1e-12
+        self.inv_denom = np.where(safe, 1.0 / np.where(safe, denom, 1.0), 0.0)
+
+        self.uv0 = self.src_uv[self.src_tris[:, 0]]
+        self.uv1 = self.src_uv[self.src_tris[:, 1]]
+        self.uv2 = self.src_uv[self.src_tris[:, 2]]
+        self.tree = cKDTree((self.v0 + v1 + v2) / 3.0)
+
+    def sample_points(self, query_pts: np.ndarray, k_cand: int = 6) -> tuple[np.ndarray, np.ndarray]:
+        q = np.asarray(query_pts, dtype=np.float64)
+        M = len(q)
+        if M == 0:
+            return np.zeros((0, 3), dtype=np.float32), np.zeros(0, dtype=np.float32)
+
+        k_eff = min(k_cand, len(self.src_tris))
+        _, cand_idx = self.tree.query(q, k=k_eff)
+        if k_eff == 1:
+            cand_idx = cand_idx[:, None]
+
+        best_d2 = np.full(M, np.inf, dtype=np.float64)
+        best_f = np.zeros(M, dtype=np.int32)
+        best_w1 = np.zeros(M, dtype=np.float64)
+        best_w2 = np.zeros(M, dtype=np.float64)
+
+        for j in range(k_eff):
+            fi = cand_idx[:, j]
+            diff = q - self.v0[fi]
+            d20 = np.einsum("ij,ij->i", diff, self.e0[fi])
+            d21 = np.einsum("ij,ij->i", diff, self.e1[fi])
+            inv_d = self.inv_denom[fi]
+            w1 = np.clip((self.d11[fi] * d20 - self.d01[fi] * d21) * inv_d, 0.0, 1.0)
+            w2 = np.clip((self.d00[fi] * d21 - self.d01[fi] * d20) * inv_d, 0.0, 1.0)
+            over = (w1 + w2) > 1.0
+            if np.any(over):
+                s = w1[over] + w2[over]
+                w1[over] /= s
+                w2[over] /= s
+            proj = self.v0[fi] + w1[:, None] * self.e0[fi] + w2[:, None] * self.e1[fi]
+            d2 = np.einsum("ij,ij->i", q - proj, q - proj)
+            better = d2 < best_d2
+            if np.any(better):
+                best_d2[better] = d2[better]
+                best_f[better] = fi[better]
+                best_w1[better] = w1[better]
+                best_w2[better] = w2[better]
+
+        best_w0 = 1.0 - best_w1 - best_w2
+        uv = (
+            best_w0[:, None] * self.uv0[best_f]
+            + best_w1[:, None] * self.uv1[best_f]
+            + best_w2[:, None] * self.uv2[best_f]
+        )
+        H, W, _ = self.tex_rgb.shape
+        fx = np.clip(np.mod(uv[:, 0], 1.0) * (W - 1), 0.0, W - 1.001)
+        fy = np.clip((1.0 - np.mod(uv[:, 1], 1.0)) * (H - 1), 0.0, H - 1.001)
+        x0 = np.floor(fx).astype(np.int32)
+        y0 = np.floor(fy).astype(np.int32)
+        x1 = np.minimum(x0 + 1, W - 1)
+        y1 = np.minimum(y0 + 1, H - 1)
+        tx = (fx - x0)[:, None].astype(np.float32)
+        ty = (fy - y0)[:, None].astype(np.float32)
+
+        c00 = self.tex_rgb[y0, x0]
+        c10 = self.tex_rgb[y0, x1]
+        c01 = self.tex_rgb[y1, x0]
+        c11 = self.tex_rgb[y1, x1]
+        rgb = (1.0 - ty) * ((1.0 - tx) * c00 + tx * c10) + ty * ((1.0 - tx) * c01 + tx * c11)
+        return rgb.astype(np.float32), np.sqrt(np.maximum(best_d2, 0.0)).astype(np.float32)
+
+    def sample_triangles_7pt(self, points: np.ndarray, tris: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        v0 = points[tris[:, 0]]
+        v1 = points[tris[:, 1]]
+        v2 = points[tris[:, 2]]
+        bary = np.array(
+            [
+                [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+                [0.72, 0.14, 0.14],
+                [0.14, 0.72, 0.14],
+                [0.14, 0.14, 0.72],
+                [0.46, 0.46, 0.08],
+                [0.08, 0.46, 0.46],
+                [0.46, 0.08, 0.46],
+            ],
+            dtype=np.float64,
+        )
+        q = (
+            bary[None, :, 0:1] * v0[:, None, :]
+            + bary[None, :, 1:2] * v1[:, None, :]
+            + bary[None, :, 2:3] * v2[:, None, :]
+        ).reshape(-1, 3)
+        rgb_flat, dist_flat = self.sample_points(q, k_cand=6)
+        F = len(tris)
+        return rgb_flat.reshape(F, 7, 3), dist_flat.reshape(F, 7)[:, 0]
+
+
+def sample_lowfreq_2d_material_priors(
+    points: np.ndarray,
+    tris: np.ndarray,
+    fn: np.ndarray,
+    views_data: dict[str, tuple[np.ndarray, np.ndarray]] | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Sample Z-buffered, low-frequency 2D orthographic priors `(gold_prior, white_prior, dark_brow_prior)` in `[0, 1]`."""
+    from scipy import ndimage
+
+    F = len(tris)
+    gold_p = np.zeros(F, dtype=np.float32)
+    white_p = np.zeros(F, dtype=np.float32)
+    dark_p = np.zeros(F, dtype=np.float32)
+    if not views_data or F == 0:
+        return gold_p, white_p, dark_p
+
+    tri_c = points[tris].mean(axis=1)
+    w_sum = np.zeros(F, dtype=np.float32)
+    g_acc = np.zeros(F, dtype=np.float32)
+    w_acc = np.zeros(F, dtype=np.float32)
+
+    candidates_by_key = {
+        "front": [(0.0, np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]))],
+        "back": [(180.0, np.array([-1.0, 0.0, 0.0]), np.array([0.0, -1.0, 0.0]))],
+        "left": [
+            (90.0, np.array([0.0, 1.0, 0.0]), np.array([-1.0, 0.0, 0.0])),
+            (-90.0, np.array([0.0, -1.0, 0.0]), np.array([1.0, 0.0, 0.0])),
+        ],
+        "right": [
+            (-90.0, np.array([0.0, -1.0, 0.0]), np.array([1.0, 0.0, 0.0])),
+            (90.0, np.array([0.0, 1.0, 0.0]), np.array([-1.0, 0.0, 0.0])),
+        ],
+    }
+
+    for vk, (fg, rgb) in views_data.items():
+        if vk not in candidates_by_key or int(fg.sum()) < 64:
+            continue
+        H, W = fg.shape
+        ys, xs = np.nonzero(fg)
+        x0, x1 = float(np.percentile(xs, 0.5)), float(np.percentile(xs, 99.5))
+        y0, y1 = float(np.percentile(ys, 0.5)), float(np.percentile(ys, 99.5))
+
+        lab = rgb_to_lab(rgb)
+        L, a, b = lab[..., 0], lab[..., 1], lab[..., 2]
+        C = np.hypot(a, b)
+        gy_l, gx_l = np.gradient(ndimage.gaussian_filter(L, sigma=0.7))
+        grad_l = np.hypot(gx_l, gy_l)
+        pure_w_2d = fg & (L > 75.0) & (C < 19.0) & (b < 16.5)
+        w_med_2d = fg & (L > 48.0) & (C < 37.0) & (np.abs(a) < 13.0) & ((L > 68.0) | (grad_l < 11.5))
+        conn_w_2d = ndimage.binary_propagation(pure_w_2d, mask=w_med_2d) if np.any(pure_w_2d) else np.zeros((H, W), dtype=bool)
+        conn_w_2d = ndimage.binary_dilation(conn_w_2d, iterations=3) & fg
+
+        is_red_2d = ndimage.binary_dilation(fg & (a > 22.0), iterations=2)
+        is_grn_2d = ndimage.binary_dilation(fg & (a < -22.0), iterations=2)
+        raw_gold_2d = fg & (~conn_w_2d) & (b > 20.5) & (np.abs(a) < 17.0) & (L > 44.0) & (L < 90.0) & (~(is_red_2d & is_grn_2d))
+        raw_gold_2d = ndimage.binary_opening(raw_gold_2d, iterations=3)
+        min_gold_px = max(90, int(round(0.0032 * int(fg.sum()))))
+        gl_lbl, n_gl = ndimage.label(raw_gold_2d)
+        if n_gl > 0:
+            sz_gl = ndimage.sum(raw_gold_2d, gl_lbl, range(1, n_gl + 1))
+            keep_gl = [i + 1 for i, s_v in enumerate(sz_gl) if s_v >= min_gold_px]
+            raw_gold_2d = np.isin(gl_lbl, keep_gl)
+        raw_white_2d = conn_w_2d | (fg & (L > 76.0) & (C < 17.0))
+        raw_dark_2d = fg & (~conn_w_2d) & (L < 36.0) & (C < 18.0)
+
+        sig = max(4.5, 0.009 * max(H, W))
+        fg_blur = np.maximum(ndimage.gaussian_filter(fg.astype(np.float32), sigma=sig), 1e-4)
+        gold_field = ndimage.gaussian_filter(raw_gold_2d.astype(np.float32), sigma=sig) / fg_blur
+        white_field = ndimage.gaussian_filter(raw_white_2d.astype(np.float32), sigma=sig) / fg_blur
+        sig_brow = max(2.2, 0.005 * max(H, W))
+        dark_field = ndimage.gaussian_filter(raw_dark_2d.astype(np.float32), sigma=sig_brow)
+
+        best_cam = None
+        best_score = -1.0
+        for _, u_ax, fwd_ax in candidates_by_key[vk]:
+            vis = (fn @ fwd_ax) < -0.15
+            if not np.any(vis):
+                continue
+            u_c = tri_c @ u_ax
+            v_c = -tri_c[:, 2]
+            u0, u1 = float(np.percentile(u_c[vis], 0.5)), float(np.percentile(u_c[vis], 99.5))
+            v0, v1 = float(np.percentile(v_c[vis], 0.5)), float(np.percentile(v_c[vis], 99.5))
+            px = np.clip(np.rint(0.5 * (x0 + x1) + (u_c - 0.5 * (u0 + u1)) * ((x1 - x0) / max(1e-5, u1 - u0))).astype(np.int32), 0, W - 1)
+            py = np.clip(np.rint(0.5 * (y0 + y1) + (v_c - 0.5 * (v0 + v1)) * ((y1 - y0) / max(1e-5, v1 - v0))).astype(np.int32), 0, H - 1)
+            sc = float(fg[py[vis], px[vis]].mean())
+            if sc > best_score:
+                best_score = sc
+                best_cam = (u_ax, fwd_ax, px, py, u0, u1, v0, v1)
+
+        if best_cam is None:
+            continue
+        u_ax, fwd_ax, px, py, u0, u1, v0, v1 = best_cam
+        S_z = 256
+        sc_uz = ((x1 - x0) / max(1e-5, u1 - u0)) * (S_z / float(W))
+        sc_vz = ((y1 - y0) / max(1e-5, v1 - v0)) * (S_z / float(H))
+        u_vtx = (0.5 * (x0 + x1)) * (S_z / float(W)) + ((points @ u_ax) - 0.5 * (u0 + u1)) * sc_uz
+        v_vtx = (0.5 * (y0 + y1)) * (S_z / float(H)) + (-points[:, 2] - 0.5 * (v0 + v1)) * sc_vz
+        d_vtx = points @ fwd_ax
+        _, zbuf = _rasterize_faces_and_depth(u_vtx, v_vtx, d_vtx, tris, S_z, S_z)
+        px_z = np.clip((px * S_z) // W, 0, S_z - 1)
+        py_z = np.clip((py * S_z) // H, 0, S_z - 1)
+        depth_c = tri_c @ fwd_ax
+        unoccluded = depth_c <= (zbuf[py_z, px_z] + 4.5)
+
+        facing = np.maximum(0.0, -(fn @ fwd_ax)).astype(np.float32)
+        wt = np.where(unoccluded & (facing > 0.20), facing ** 2, 0.0)
+        if vk == "front":
+            wt *= 1.35
+            dark_p = np.where(unoccluded & (facing > 0.25), dark_field[py, px], 0.0).astype(np.float32)
+        g_acc += wt * gold_field[py, px]
+        w_acc += wt * white_field[py, px]
+        w_sum += wt
+
+    has_w = w_sum > 1e-5
+    gold_p[has_w] = g_acc[has_w] / w_sum[has_w]
+    white_p[has_w] = w_acc[has_w] / w_sum[has_w]
+    return gold_p, white_p, dark_p
+
+
+def compute_3d_uv_slot_costs(
+    points: np.ndarray,
+    tris: np.ndarray,
+    fn: np.ndarray,
+    samples_7pt: np.ndarray,
+    pal_rgb: np.ndarray,
+    roles: list[str],
+    f1: np.ndarray,
+    f2: np.ndarray,
+    gold_prior: np.ndarray,
+    white_prior: np.ndarray,
+    dark_brow_prior: np.ndarray,
+    has_2d_priors: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute per-triangle `[F, K]` costs, `[F, 7]` sample argmins, and calibrated face Lab `[F, 3]`."""
+    F = len(tris)
+    K = len(pal_rgb)
+    w7 = np.array([0.28, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12], dtype=np.float32)
+
+    s_rgb_flat = samples_7pt.reshape(-1, 3)
+    s_lab = rgb_to_lab(s_rgb_flat).copy()
+    gold_p_s = np.repeat(gold_prior, 7)
+    white_p_s = np.repeat(white_prior, 7)
+    dark_p_s = np.repeat(dark_brow_prior, 7)
+
+    is_2d_gold_zone = has_2d_priors & (gold_p_s > 0.16) & (gold_p_s > white_p_s * 0.75)
+    Ls_raw, as_raw, bs_raw = s_lab[:, 0], s_lab[:, 1], s_lab[:, 2]
+    if has_2d_priors:
+        w_wb = np.clip((Ls_raw - 42.0) / 36.0, 0.0, 1.0) * np.clip(1.0 - np.abs(as_raw) / 17.0, 0.0, 1.0)
+        w_wb = np.where(is_2d_gold_zone, 0.0, w_wb)
+        s_lab[:, 1] = as_raw + 1.8 * w_wb
+        s_lab[:, 2] = bs_raw - 14.5 * w_wb
+
+    s_lab_7 = s_lab.reshape(F, 7, 3)
+    face_lab = np.sum(s_lab_7 * w7[None, :, None], axis=1)
+    Lf, af, bf = face_lab[:, 0], face_lab[:, 1], face_lab[:, 2]
+    Cf = np.hypot(af, bf)
+
+    adj: list[list[int]] = [[] for _ in range(F)]
+    for a_i, b_i in zip(f1.tolist(), f2.tolist()):
+        adj[a_i].append(b_i)
+        adj[b_i].append(a_i)
+
+    tri_c_f = points[tris].mean(axis=1)
+    e_vec_f = tri_c_f[f2] - tri_c_f[f1]
+    e_dir_f = e_vec_f / np.maximum(np.linalg.norm(e_vec_f, axis=1, keepdims=True), 1e-9)
+    conc_e = np.einsum("ij,ij->i", fn[f1] - fn[f2], e_dir_f) if len(f1) else np.zeros(0, dtype=np.float32)
+    dots_e = np.clip(np.einsum("ij,ij->i", fn[f1], fn[f2]), -1.0, 1.0) if len(f1) else np.zeros(0, dtype=np.float32)
+    ang_e = np.degrees(np.arccos(dots_e))
+    is_groove_e = ((conc_e > 0.040) & (ang_e >= 5.5)) | (ang_e >= 30.0)
+
+    smooth_adj: list[list[int]] = [[] for _ in range(F)]
+    for idx_e, (a_i, b_i) in enumerate(zip(f1.tolist(), f2.tolist())):
+        if not is_groove_e[idx_e]:
+            smooth_adj[a_i].append(b_i)
+            smooth_adj[b_i].append(a_i)
+
+    f_lab_raw = np.sum(rgb_to_lab(s_rgb_flat).reshape(F, 7, 3) * w7[None, :, None], axis=1)
+    Lf_raw, af_raw, bf_raw = f_lab_raw[:, 0], f_lab_raw[:, 1], f_lab_raw[:, 2]
+    Cf_raw = np.hypot(af_raw, bf_raw)
+
+    not_gold_zone_f = (not has_2d_priors) | (gold_prior <= 0.08) | (white_prior >= gold_prior * 1.45)
+    pure_white_seed = not_gold_zone_f & (Lf > 75.0) & (Cf < 14.5) & (np.abs(af) < 7.5)
+    white_medium = not_gold_zone_f & (Lf_raw > 46.0) & (Cf_raw < 32.0) & (np.abs(af_raw) < 10.5)
+    conn_white = np.zeros(F, dtype=bool)
+    if np.any(pure_white_seed):
+        seeds = np.nonzero(pure_white_seed)[0]
+        conn_white[seeds] = True
+        q = deque(seeds.tolist())
+        while q:
+            cur = q.popleft()
+            for nb in smooth_adj[cur]:
+                if not conn_white[nb] and white_medium[nb]:
+                    conn_white[nb] = True
+                    q.append(nb)
+
+    Ls, as_, bs = s_lab[:, 0], s_lab[:, 1], s_lab[:, 2]
+    Cs = np.hypot(as_, bs)
+    conn_w_s = np.repeat(conn_white, 7)
+
+    Rs, Gs, Bs = s_rgb_flat[:, 0], s_rgb_flat[:, 1], s_rgb_flat[:, 2]
+    gb_max = np.maximum(Gs, Bs)
+    is_dark_burgundy = (Rs >= 18.0) & ((Rs - gb_max) >= 13.0) & (Rs >= 1.95 * np.maximum(gb_max, 1.0))
+
+    z0, z1 = float(points[:, 2].min()), float(points[:, 2].max())
+    zn_s = np.repeat((tri_c_f[:, 2] - z0) / max(1e-3, z1 - z0), 7)
+    is_brow_arch_s = has_2d_priors & (zn_s >= 0.65) & (zn_s <= 0.77) & (dark_p_s >= 0.22) & (Ls < 37.0) & (~conn_w_s) & (~is_dark_burgundy)
+    jet_black_s = (Ls < 18.0) & (Cs < 20.0) & (~is_dark_burgundy)
+    charcoal_s = ((~conn_w_s) & (~is_dark_burgundy) & (Ls < 23.5) & (as_ < 13.0) & (as_ > -26.0)) | is_brow_arch_s
+
+    pal_lab = rgb_to_lab(pal_rgb)
+    s_costs = np.zeros((len(Ls), K), dtype=np.float32)
+    gold_slots: list[int] = []
+
+    for k in range(K):
+        Lk, ak, bk = float(pal_lab[k, 0]), float(pal_lab[k, 1]), float(pal_lab[k, 2])
+        Ck = math.hypot(ak, bk)
+        role = roles[k]
+        if role == "black":
+            c = Ls * 1.15 + np.maximum(0.0, Cs - 14.0) * 2.3
+            c = np.where((Ls > 42.0) & (~is_brow_arch_s), c + 95.0, c)
+            c = np.where(is_dark_burgundy | (as_ >= 14.0), c + 95.0, c)
+            c = np.where((Cs > 31.0) & (~is_brow_arch_s), c + 90.0, c)
+            c = np.where(conn_w_s, c + 95.0, c)
+            if has_2d_priors:
+                c = np.where(gold_p_s > 0.10, c + 78.0, c)
+                c = np.where((jet_black_s | charcoal_s) & (gold_p_s <= 0.10), np.minimum(c * 0.25, 6.0), c)
+            else:
+                c = np.where(jet_black_s | charcoal_s, np.minimum(c * 0.25, 6.0), c)
+            s_costs[:, k] = c.astype(np.float32)
+        elif role == "white":
+            c = np.abs(90.0 - Ls) * 0.48 + np.maximum(0.0, Cs - 8.0) * 2.25 + np.maximum(0.0, np.abs(as_) - 6.5) * 2.5
+            c = np.where((Ls < 48.0) | (Cs > 20.0) | (np.abs(as_) > 12.0) | jet_black_s | charcoal_s | is_dark_burgundy, c + 95.0, c)
+            if has_2d_priors:
+                c = np.where((~conn_w_s) & (gold_p_s > 0.06), c + 68.0, c)
+            c = np.where(conn_w_s, np.minimum(c * 0.24, 7.5), c)
+            s_costs[:, k] = c.astype(np.float32)
+        else:
+            is_gold = (bk > 18.0) and (abs(ak) < 22.0) and (Ck >= 22.0)
+            is_red_slot = (ak > 28.0) and (not is_gold)
+            if is_gold:
+                gold_slots.append(k)
+            ux_k, uy_k = ak / max(Ck, 1e-4), bk / max(Ck, 1e-4)
+            ux, uy = as_ / np.maximum(Cs, 5.0), bs / np.maximum(Cs, 5.0)
+            hue_cos = ux * ux_k + uy * uy_k
+            hue_pen = (1.0 - hue_cos) * 64.0
+            scale_c = np.clip(Cs / max(Ck, 14.0), 0.25, 1.15)
+            ab_dist = np.hypot(as_ - ak * scale_c, bs - bk * scale_c) * 0.48
+            l_diff = Ls - Lk
+            dark_floor_pen = np.zeros_like(Ls) if is_red_slot else (np.maximum(0.0, 21.0 - Ls) * 2.2)
+            l_dist = np.where(l_diff < 0.0, (-l_diff) * 0.08, l_diff * 0.22) + dark_floor_pen
+            min_c_req = 13.0 if is_gold else min(13.5, Ck * 0.32)
+            low_c_pen = np.maximum(0.0, min_c_req - Cs) * (2.6 if is_gold else 3.8)
+            c = hue_pen + ab_dist + l_dist + low_c_pen
+            if is_red_slot:
+                c = np.where(is_dark_burgundy, np.minimum(c, 12.0), c)
+            c = np.where(jet_black_s | charcoal_s, c + 78.0, c)
+            if is_gold:
+                c = np.where(conn_w_s | is_dark_burgundy, c + 95.0, c)
+                if has_2d_priors:
+                    c = np.where(gold_p_s < 0.10, c + 95.0, c)
+                    c = np.where(is_2d_gold_zone & (np.abs(as_raw) < 11.5) & (bs_raw > 12.0) & (Ls_raw > 42.0), c * 0.38, c)
+            s_costs[:, k] = c.astype(np.float32)
+
+    s_costs_7 = s_costs.reshape(F, 7, K)
+    face_costs = np.sum(s_costs_7 * w7[None, :, None], axis=1)
+
+    if gold_slots and has_2d_priors:
+        lbl0 = np.argmin(face_costs, axis=1)
+        for gs in gold_slots:
+            raw_g = (lbl0 == gs) & (gold_prior >= 0.12)
+            vis_g = np.zeros(F, dtype=bool)
+            true_gold_seeds: list[int] = []
+            for start in np.nonzero(raw_g)[0].tolist():
+                if vis_g[start]:
+                    continue
+                comp = [start]
+                vis_g[start] = True
+                dq = deque([start])
+                while dq:
+                    u = dq.popleft()
+                    for nb in adj[u]:
+                        if not vis_g[nb] and raw_g[nb]:
+                            vis_g[nb] = True
+                            comp.append(nb)
+                            dq.append(nb)
+                if len(comp) >= 30:
+                    true_gold_seeds.extend(comp)
+            if not true_gold_seeds:
+                face_costs[:, gs] += 120.0
+                s_costs_7[:, :, gs] += 120.0
+            else:
+                allow_g = np.zeros(F, dtype=bool)
+                allow_g[true_gold_seeds] = True
+                for _ in range(3):
+                    nxt = allow_g.copy()
+                    nxt[f1] |= allow_g[f2]
+                    nxt[f2] |= allow_g[f1]
+                    allow_g = nxt & (lbl0 == gs)
+                face_costs[~allow_g, gs] += 95.0
+                s_costs_7[~allow_g, :, gs] += 95.0
+
+    sample_lbls = np.argmin(s_costs_7, axis=-1).astype(np.int32)
+    return face_costs.astype(np.float32), sample_lbls, face_lab.astype(np.float32)
+
+
+def alpha_expansion_graph_cut(
+    data_cost: np.ndarray,
+    f1: np.ndarray,
+    f2: np.ndarray,
+    edge_weight: np.ndarray,
+    *,
+    init_labels: np.ndarray | None = None,
+    protected_mask: np.ndarray | None = None,
+    max_sweeps: int = 3,
+) -> np.ndarray:
+    """Exact Boykov-Veksler-Zabih multi-label alpha-expansion Graph-Cut via `scipy.sparse.csgraph.maximum_flow`."""
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import breadth_first_order, maximum_flow
+
+    F, K = data_cost.shape
+    if F == 0 or K <= 1:
+        return np.zeros(F, dtype=np.int32)
+    prot = np.zeros(F, dtype=bool) if protected_mask is None else np.asarray(protected_mask, dtype=bool)
+    labels = (
+        np.argmin(data_cost, axis=1).astype(np.int32)
+        if init_labels is None
+        else np.asarray(init_labels, dtype=np.int32).copy()
+    )
+    labels[prot] = 0
+    if len(f1) == 0:
+        return labels
+
+    scale = 24.0
+    D_int = np.clip(np.rint(np.maximum(0.0, data_cost) * scale), 0, 500_000).astype(np.int32)
+    W_int = np.clip(np.rint(np.maximum(0.0, edge_weight) * scale), 0, 500_000).astype(np.int32)
+    valid_e = (~prot[f1]) & (~prot[f2]) & (W_int > 0)
+    if not np.any(valid_e):
+        return labels
+    ef1 = f1[valid_e].astype(np.int32)
+    ef2 = f2[valid_e].astype(np.int32)
+    ew = W_int[valid_e]
+    INF_CAP = np.int32(15_000_000)
+
+    def _energy(lbl: np.ndarray) -> int:
+        u_cost = int(D_int[np.arange(F)[~prot], lbl[~prot]].sum(dtype=np.int64))
+        p_cost = int(ew[lbl[ef1] != lbl[ef2]].sum(dtype=np.int64))
+        return u_cost + p_cost
+
+    cur_e = _energy(labels)
+    for _ in range(max_sweeps):
+        changed_any = False
+        for alpha in range(K):
+            is_alpha = labels == alpha
+            lock_S = (is_alpha & (~prot)) | (prot & (alpha == 0))
+            lock_T = prot & (alpha != 0)
+            var_m = (~lock_S) & (~lock_T)
+            if not np.any(var_m):
+                continue
+
+            lp, lq = labels[ef1], labels[ef2]
+            case_c = (lp != lq) & (lp != alpha) & (lq != alpha)
+            case_ab = ~case_c
+            n_aux = int(case_c.sum())
+            src = F + n_aux
+            sink = src + 1
+            n_nodes = sink + 1
+
+            s_nodes = np.nonzero(lock_S)[0].astype(np.int32)
+            t_nodes = np.nonzero(lock_T)[0].astype(np.int32)
+            v_nodes = np.nonzero(var_m)[0].astype(np.int32)
+            ab_p, ab_q, ab_w = ef1[case_ab], ef2[case_ab], ew[case_ab]
+            c_p, c_q, c_w = ef1[case_c], ef2[case_c], ew[case_c]
+            aux_ids = np.arange(F, F + n_aux, dtype=np.int32)
+
+            rows = np.concatenate([
+                np.full(len(s_nodes), src, dtype=np.int32),
+                t_nodes,
+                np.full(len(v_nodes), src, dtype=np.int32),
+                v_nodes,
+                ab_p, ab_q,
+                np.full(n_aux, src, dtype=np.int32),
+                aux_ids, aux_ids,
+            ])
+            cols = np.concatenate([
+                s_nodes,
+                np.full(len(t_nodes), sink, dtype=np.int32),
+                v_nodes,
+                np.full(len(v_nodes), sink, dtype=np.int32),
+                ab_q, ab_p,
+                aux_ids,
+                c_p, c_q,
+            ])
+            caps = np.concatenate([
+                np.full(len(s_nodes), INF_CAP, dtype=np.int32),
+                np.full(len(t_nodes), INF_CAP, dtype=np.int32),
+                D_int[v_nodes, labels[v_nodes]],
+                D_int[v_nodes, alpha],
+                ab_w, ab_w,
+                c_w, c_w, c_w,
+            ])
+            nz = caps > 0
+            graph = csr_matrix((caps[nz], (rows[nz], cols[nz])), shape=(n_nodes, n_nodes), dtype=np.int32)
+            flow_res = maximum_flow(graph, src, sink)
+            reach = breadth_first_order(graph - flow_res.flow, src, directed=True, return_predecessors=False)
+            in_S = np.zeros(n_nodes, dtype=bool)
+            in_S[reach] = True
+
+            cand = labels.copy()
+            cand[in_S[:F] & (~prot)] = alpha
+            cand[prot] = 0
+            new_e = _energy(cand)
+            if new_e < cur_e:
+                labels = cand
+                cur_e = new_e
+                changed_any = True
+        if not changed_any:
+            break
+    return labels
+
+
+def auto_paint_sculpt_from_baked_uv(
+    points: np.ndarray,
+    tris: np.ndarray,
+    src_points: np.ndarray,
+    src_tris: np.ndarray,
+    src_uv: np.ndarray,
+    tex_rgb: np.ndarray,
+    *,
+    concept_image_path=None,
+    extra_view_paths: dict | None = None,
+    max_colors: int = 5,
+    protected_mask: np.ndarray | None = None,
+    subdivide_passes: int = 2,
+    fair_iters: int = 10,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[int, str], list[str]]:
+    """Segment a geometry-conditioned 3D baked UV texture (`Hunyuan3D-Paint` / external UV `.glb`) into
+    razor-sharp, watertight MMU3/AMS filament regions via:
+      1. Concept-anchored palette discovery + Z-buffered low-frequency 2D material disambiguation,
+      2. Adaptive 2-pass sub-triangle conformal splitting along UV color contours,
+      3. Exact global alpha-expansion Graph-Cut (`scipy.sparse.csgraph.maximum_flow`),
+      4. Morphological gap/specular-glint absorption + tangential boundary-loop Laplacian curve fairing.
+    """
+    from pathlib import Path
+
+    pts = np.asarray(points, dtype=np.float64).copy()
+    tr = np.asarray(tris, dtype=np.int32).copy()
+    k_max = max(2, min(8, int(max_colors)))
+    prot = np.zeros(len(tr), dtype=bool) if protected_mask is None else np.asarray(protected_mask, dtype=bool).copy()
+
+    views_data: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    if concept_image_path is not None and Path(concept_image_path).is_file():
+        views_data["front"] = _extract_autopaint_view_fg(Path(concept_image_path))
+        for vk in ("back", "left", "right"):
+            vp = (extra_view_paths or {}).get(vk)
+            if vp is not None and Path(vp).is_file():
+                views_data[vk] = _extract_autopaint_view_fg(Path(vp))
+
+    sampler = UVSurfaceSampler(src_points, src_tris, src_uv, tex_rgb)
+    has_2d = len(views_data) > 0
+    if has_2d:
+        pal_rgb, roles = _discover_multiview_filament_palette(views_data, max_colors=k_max)
+    else:
+        s7_init, _ = sampler.sample_triangles_7pt(pts, tr)
+        _, pal_dict, _ = quantize_face_colors_to_filaments(
+            pts, tr, s7_init[:, 0, :], max_colors=k_max, protected_mask=prot
+        )
+        slots_sorted = sorted(pal_dict)
+        pal_rgb = np.stack([hex_to_rgb(pal_dict[s]) for s in slots_sorted], axis=0)
+        pal_lab_tmp = rgb_to_lab(pal_rgb)
+        roles = []
+        for lk, ak, bk in pal_lab_tmp:
+            ck = math.hypot(float(ak), float(bk))
+            if lk < 24.0 and ck < 16.0:
+                roles.append("black")
+            elif lk > 80.0 and ck < 16.0:
+                roles.append("white")
+            else:
+                roles.append("chroma")
+
+    if len(pal_rgb) <= 1:
+        hx = rgb_to_hex(pal_rgb[0]) if len(pal_rgb) == 1 else "#527292"
+        return pts, tr, np.ones(len(tr), dtype=np.int32), {1: hx}, [f"Slot 1 {hx}"]
+
+    white_role_idx = next((i for i, r in enumerate(roles) if r == "white"), -1)
+    black_role_idx = next((i for i, r in enumerate(roles) if r == "black"), -1)
+
+    # Adaptive sub-triangle UV-contour splitting strictly on contour-straddling outer triangles
+    eff_passes = max(0, int(subdivide_passes)) if len(tr) < 160_000 else 0
+    for sub_pass in range(eff_passes):
+        f1_s, f2_s, _, fn_s = build_face_adjacency(pts, tr)
+        gp_s, wp_s, dp_s = sample_lowfreq_2d_material_priors(pts, tr, fn_s, views_data) if has_2d else (
+            np.zeros(len(tr), dtype=np.float32),
+            np.zeros(len(tr), dtype=np.float32),
+            np.zeros(len(tr), dtype=np.float32),
+        )
+        s7, dist_mm_s = sampler.sample_triangles_7pt(pts, tr)
+        fc_s, s_lbls, _ = compute_3d_uv_slot_costs(
+            pts, tr, fn_s, s7, pal_rgb, roles, f1_s, f2_s, gp_s, wp_s, dp_s, has_2d_priors=has_2d
+        )
+        f_lbl = np.argmin(fc_s, axis=1)
+        near_skin_s = (~prot) & (dist_mm_s <= 1.2)
+        internal_straddle = near_skin_s & np.any(s_lbls != s_lbls[:, 0:1], axis=1)
+        if sub_pass == 0:
+            border_straddle = np.zeros(len(tr), dtype=bool)
+            if len(f1_s) > 0:
+                diff_e = (f_lbl[f1_s] != f_lbl[f2_s]) & near_skin_s[f1_s] & near_skin_s[f2_s]
+                border_straddle[f1_s[diff_e]] = True
+                border_straddle[f2_s[diff_e]] = True
+            split_faces = internal_straddle | border_straddle
+        else:
+            v0s, v1s, v2s = pts[tr[:, 0]], pts[tr[:, 1]], pts[tr[:, 2]]
+            ar_s = 0.5 * np.linalg.norm(np.cross(v1s - v0s, v2s - v0s), axis=1)
+            split_faces = internal_straddle & (ar_s >= 0.08)
+        if not np.any(split_faces) or len(tr) > 220_000:
+            break
+
+        def _pick_uv(e_keys: np.ndarray, mask=split_faces) -> set[int]:
+            return set(e_keys[mask].reshape(-1).tolist())
+
+        pts, tr, _, parents = _conformal_subdivide_edges(pts, tr, f_lbl, _pick_uv)
+        prot = prot[parents]
+
+    # Final exact alpha-expansion Graph-Cut on the UV-contour-refined mesh
+    f1, f2, dots, fn = build_face_adjacency(pts, tr)
+    gp, wp, dp = sample_lowfreq_2d_material_priors(pts, tr, fn, views_data) if has_2d else (
+        np.zeros(len(tr), dtype=np.float32),
+        np.zeros(len(tr), dtype=np.float32),
+        np.zeros(len(tr), dtype=np.float32),
+    )
+    s7_final, dist_mm_final = sampler.sample_triangles_7pt(pts, tr)
+    prot_eff = prot & (dist_mm_final > 0.65)
+    face_costs, _, face_lab_cal = compute_3d_uv_slot_costs(
+        pts, tr, fn, s7_final, pal_rgb, roles, f1, f2, gp, wp, dp, has_2d_priors=has_2d
+    )
+
+    v0, v1, v2 = pts[tr[:, 0]], pts[tr[:, 1]], pts[tr[:, 2]]
+    areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
+    med_area = max(1e-5, float(np.median(areas)))
+    area_factor = np.clip(areas / med_area, 0.15, 4.0).astype(np.float32)
+    weighted_data = face_costs * area_factor[:, None]
+
+    if len(f1) > 0:
+        tri_c = pts[tr].mean(axis=1)
+        e_vec = tri_c[f2] - tri_c[f1]
+        e_dist = np.maximum(np.linalg.norm(e_vec, axis=1), 1e-6)
+        e_dir = e_vec / e_dist[:, None]
+        concavity = np.einsum("ij,ij->i", fn[f1] - fn[f2], e_dir)
+        ang_deg = np.degrees(np.arccos(np.clip(dots, -1.0, 1.0)))
+        d_lab = np.linalg.norm(face_lab_cal[f1] - face_lab_cal[f2], axis=1)
+        contrast_factor = np.clip(0.14 + 0.86 * np.exp(-((d_lab / 32.0) ** 2)), 0.14, 1.0)
+        groove_factor = np.where(
+            (concavity > 0.036) & (ang_deg >= 5.0),
+            0.09,
+            np.where(ang_deg >= 25.0, 0.16, 1.0),
+        )
+        med_elen = max(1e-4, float(np.median(e_dist)))
+        len_factor = np.clip(e_dist / med_elen, 0.25, 2.8)
+        edge_w = (18.0 * len_factor * groove_factor * contrast_factor).astype(np.float32)
+    else:
+        edge_w = np.zeros(0, dtype=np.float32)
+
+    labels = alpha_expansion_graph_cut(weighted_data, f1, f2, edge_w, protected_mask=prot_eff, max_sweeps=3)
+
+    # Morphological gap/speckle cleanup + specular highlight glint absorption
+    if len(f1) > 0:
+        adj_full: list[list[int]] = [[] for _ in range(len(tr))]
+        for a_i, b_i in zip(f1.tolist(), f2.tolist()):
+            if not prot_eff[a_i] and not prot_eff[b_i]:
+                adj_full[a_i].append(b_i)
+                adj_full[b_i].append(a_i)
+        visited = prot_eff.copy()
+        tot_area = max(1e-5, float(areas[~prot_eff].sum()))
+        min_speck_area = min(2.4, tot_area * 0.00024)
+        max_glint_area = min(18.0, tot_area * 0.00135)
+        for s in range(len(tr)):
+            if visited[s]:
+                continue
+            ls = int(labels[s])
+            comp = [s]
+            visited[s] = True
+            dq = deque([s])
+            b_cnt: dict[int, int] = {}
+            while dq:
+                u = dq.popleft()
+                for nb in adj_full[u]:
+                    if int(labels[nb]) == ls:
+                        if not visited[nb]:
+                            visited[nb] = True
+                            comp.append(nb)
+                            dq.append(nb)
+                    else:
+                        nl = int(labels[nb])
+                        b_cnt[nl] = b_cnt.get(nl, 0) + 1
+            if not b_cnt:
+                continue
+            comp_area = float(areas[comp].sum())
+            is_white_glint = (
+                (ls == white_role_idx)
+                and (comp_area < max_glint_area)
+                and ((len(b_cnt) == 1) or (black_role_idx in b_cnt))
+            )
+            if comp_area < min_speck_area or is_white_glint:
+                best_nb = max(b_cnt.items(), key=lambda kv: kv[1])[0]
+                labels[comp] = best_nb
+
+    used_old = sorted(set(labels[~prot_eff].tolist())) if np.any(~prot_eff) else sorted(set(labels.tolist()))
+    if not used_old:
+        used_old = [0]
+    used_sorted = sorted(used_old, key=lambda oi: float(areas[(labels == oi) & (~prot_eff)].sum()), reverse=True)
+    remap = {old_i: new_slot for new_slot, old_i in enumerate(used_sorted, start=1)}
+    face_fils = np.array([remap.get(int(l), 1) for l in labels], dtype=np.int32)
+    face_fils[prot_eff] = 1
+    palette = {new_slot: rgb_to_hex(pal_rgb[old_i]) for old_i, new_slot in remap.items()}
+
+    if fair_iters > 0:
+        r_pts, r_tris, r_fils = refine_color_boundaries_watertight(
+            pts, tr, face_fils, protected_mask=prot_eff, subdivide_passes=0, fair_iters=fair_iters, crease_deg=34.0
+        )
+        if trimesh.Trimesh(vertices=r_pts, faces=r_tris, process=False).is_watertight:
+            pts, tr, face_fils = r_pts, r_tris, r_fils
+
+    notes = ["3D geometry-locked UV graph-cut"] + [f"Slot {s} {palette[s]}" for s in sorted(palette)]
+    return pts, tr, face_fils, palette, notes

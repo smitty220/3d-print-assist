@@ -14,6 +14,9 @@ const DEFAULT_PALETTE: Record<string, string> = {
   '3': '#f5f7fa',
   '4': '#1d2128',
   '5': '#cc3b3b',
+  '6': '#e8c15a',
+  '7': '#3b82f6',
+  '8': '#9333ea',
 }
 const hex = (c: string | null, i: number) => (c && /^#[0-9a-f]{6}$/i.test(c) ? parseInt(c.slice(1), 16) : BODY_COLORS[i % BODY_COLORS.length])
 
@@ -55,12 +58,15 @@ export function ViewportPane({
   const [section, setSection] = useState<'X' | 'Y' | 'Z' | null>(null)
   const [ortho, setOrtho] = useState(false)
 
-  // Character Mode 3D Smart-Fill / Brush Paint state
+  // Character Mode 3D Smart-Fill / Brush / Height-Range / Gap-Fill Paint state
   const [paintOpen, setPaintOpen] = useState(false)
-  const [paintTool, setPaintTool] = useState<'smart_fill' | 'brush' | 'bucket'>('smart_fill')
+  const [paintTool, setPaintTool] = useState<'smart_fill' | 'brush' | 'height_range' | 'bucket' | 'pick'>('smart_fill')
   const [paintSlot, setPaintSlot] = useState<number>(3)
+  const [visibleSlots, setVisibleSlots] = useState<number>(5)
   const [creaseDeg, setCreaseDeg] = useState<number>(26)
-  const [radiusMm, setRadiusMm] = useState<number>(4.0)
+  const [radiusMm, setRadiusMm] = useState<number>(3.5)
+  const [bandMm, setBandMm] = useState<number>(5.0)
+  const [sameColorOnly, setSameColorOnly] = useState<boolean>(false)
   const [paintState, setPaintState] = useState<SculptPaintState | null>(null)
   const [paintingBusy, setPaintingBusy] = useState(false)
   const [paintStatus, setPaintStatus] = useState('')
@@ -71,16 +77,32 @@ export function ViewportPane({
   const paintActive = paintOpen && canPaint
 
   // Keep latest paint config accessible inside the Three.js click/drag callbacks
-  const paintCfgRef = useRef({ activeSculptId, paintTool, paintSlot, creaseDeg, radiusMm, aiPainting, onPartUpdated })
-  paintCfgRef.current = { activeSculptId, paintTool, paintSlot, creaseDeg, radiusMm, aiPainting, onPartUpdated }
+  const paintCfgRef = useRef({
+    activeSculptId, paintTool, paintSlot, creaseDeg, radiusMm, bandMm, sameColorOnly, aiPainting, onPartUpdated,
+  })
+  paintCfgRef.current = {
+    activeSculptId, paintTool, paintSlot, creaseDeg, radiusMm, bandMm, sameColorOnly, aiPainting, onPartUpdated,
+  }
   const paintBusyRef = useRef(false)
 
   useEffect(() => {
     const v = new Viewer(ref.current!)
     v.onSelect = (p) => onPickRef.current(p)
-    v.onPaintPoint = async (pick) => {
-      const { activeSculptId: sid, paintTool: mode, paintSlot: filament, creaseDeg: cd, radiusMm: rm, aiPainting: autoBusy, onPartUpdated: notify } = paintCfgRef.current
+    v.onPaintWheel = (deltaY) => {
+      const dir = deltaY < 0 ? 1 : -1
+      const tool = paintCfgRef.current.paintTool
+      if (tool === 'smart_fill') setCreaseDeg((c) => Math.max(10, Math.min(60, c + dir * 2)))
+      else if (tool === 'brush') setRadiusMm((r) => Math.max(0.5, Math.min(18, Math.round((r + dir * 0.5) * 2) / 2)))
+      else if (tool === 'height_range') setBandMm((b) => Math.max(1.0, Math.min(30, Math.round((b + dir * 0.5) * 2) / 2)))
+    }
+    v.onPaintPoint = async (pick, altPick = false) => {
+      const {
+        activeSculptId: sid, paintTool: curTool, paintSlot: filament,
+        creaseDeg: cd, radiusMm: rm, bandMm: bm, sameColorOnly: lockCol,
+        aiPainting: autoBusy, onPartUpdated: notify,
+      } = paintCfgRef.current
       if (!sid || !pick.point || paintBusyRef.current || autoBusy) return
+      const mode = altPick ? 'pick' : curTool
       paintBusyRef.current = true
       setPaintingBusy(true)
       try {
@@ -90,11 +112,21 @@ export function ViewportPane({
           filament,
           crease_deg: cd,
           radius_mm: rm,
+          band_mm: bm,
+          same_color_only: lockCol,
         })
         setPaintState(res.paint)
-        notify?.(res.part)
-        const n = res.paint.painted_triangles ?? 0
-        setPaintStatus(n > 0 ? `Painted ${n.toLocaleString()} triangles with Slot ${filament}` : 'No triangles changed')
+        if (mode === 'pick') {
+          const picked = res.paint.picked_filament ?? 1
+          setPaintSlot(picked)
+          setVisibleSlots((prev) => Math.max(prev, picked))
+          if (curTool === 'pick') setPaintTool('smart_fill')
+          setPaintStatus(`Picked Extruder Slot ${picked}`)
+        } else {
+          if (res.part) notify?.(res.part)
+          const n = res.paint.painted_triangles ?? 0
+          setPaintStatus(n > 0 ? `Painted ${n.toLocaleString()} triangles with Slot ${filament}` : 'No triangles changed')
+        }
       } catch (err) {
         setPaintStatus(err instanceof Error ? err.message : 'Paint failed')
       } finally {
@@ -103,25 +135,33 @@ export function ViewportPane({
       }
     }
     v.onPaintStroke = async (points) => {
-      const { activeSculptId: sid, paintSlot: filament, creaseDeg: cd, radiusMm: rm, aiPainting: autoBusy, onPartUpdated: notify } = paintCfgRef.current
+      const {
+        activeSculptId: sid, paintTool: curTool, paintSlot: filament,
+        creaseDeg: cd, radiusMm: rm, bandMm: bm, sameColorOnly: lockCol,
+        aiPainting: autoBusy, onPartUpdated: notify,
+      } = paintCfgRef.current
       if (!sid || !points.length || paintBusyRef.current || autoBusy) return
+      const strokeMode = curTool === 'height_range' ? 'height_range' : 'brush'
       paintBusyRef.current = true
       setPaintingBusy(true)
       try {
         const res = await api.sculptPaintStroke(sid, {
-          mode: 'brush',
+          mode: strokeMode,
           hit_point: points[0] as Vec3,
           hit_points: points as Vec3[],
           filament,
           crease_deg: cd,
           radius_mm: rm,
+          band_mm: bm,
+          same_color_only: lockCol,
         })
         setPaintState(res.paint)
-        notify?.(res.part)
+        if (res.part) notify?.(res.part)
         const n = res.paint.painted_triangles ?? 0
-        setPaintStatus(n > 0 ? `Brush stroke painted ${n.toLocaleString()} triangles with Slot ${filament}` : 'No triangles changed')
+        const label = strokeMode === 'height_range' ? 'Height band' : 'Brush stroke'
+        setPaintStatus(n > 0 ? `${label} painted ${n.toLocaleString()} triangles with Slot ${filament}` : 'No triangles changed')
       } catch (err) {
-        setPaintStatus(err instanceof Error ? err.message : 'Brush stroke failed')
+        setPaintStatus(err instanceof Error ? err.message : 'Paint stroke failed')
       } finally {
         paintBusyRef.current = false
         setPaintingBusy(false)
@@ -132,6 +172,12 @@ export function ViewportPane({
   }, [])
 
   const palette = { ...DEFAULT_PALETTE, ...(paintState?.palette ?? {}) }
+  const maxUsedSlot = Math.max(
+    5,
+    visibleSlots,
+    ...Object.keys(paintState?.slot_counts ?? {}).map((k) => (Number(k) > 0 && (paintState?.slot_counts?.[k] ?? 0) > 0 ? Number(k) : 0)),
+  )
+  const slotNumbers = Array.from({ length: Math.min(8, maxUsedSlot) }, (_, i) => i + 1)
   const activeHex = palette[String(paintSlot)] ?? DEFAULT_PALETTE[String(paintSlot)] ?? '#527292'
 
   useEffect(() => {
@@ -140,9 +186,10 @@ export function ViewportPane({
     v.paintMode = paintActive
     v.paintTool = paintTool
     v.paintRadiusMm = radiusMm
+    v.paintBandMm = bandMm
     v.paintColorHex = activeHex
     v.syncPaintCursor()
-  }, [paintActive, paintTool, radiusMm, activeHex])
+  }, [paintActive, paintTool, radiusMm, bandMm, activeHex])
 
   // Fetch current sculpt paint palette when Paint toolbar opens or sculpt changes
   useEffect(() => {
@@ -268,9 +315,26 @@ export function ViewportPane({
     try {
       const res = await api.sculptPaintPalette(activeSculptId, { [String(paintSlot)]: nextHex })
       setPaintState(res.paint)
-      onPartUpdated?.(res.part)
+      if (res.part) onPartUpdated?.(res.part)
       setPaintStatus(`Updated Slot ${paintSlot} color to ${nextHex}`)
     } catch { /* ignore */ }
+  }
+
+  async function onPaintGapFill() {
+    if (!activeSculptId || paintingBusy || aiPainting) return
+    setPaintingBusy(true)
+    try {
+      const res = await api.sculptPaintStroke(activeSculptId, {
+        mode: 'gap_fill',
+        filament: paintSlot,
+      })
+      setPaintState(res.paint)
+      if (res.part) onPartUpdated?.(res.part)
+      const n = res.paint.painted_triangles ?? 0
+      setPaintStatus(n > 0 ? `Gap Fill cleaned ${n.toLocaleString()} stray triangles` : 'No stray gaps or speckles found')
+    } finally {
+      setPaintingBusy(false)
+    }
   }
 
   async function onPaintUndo() {
@@ -360,10 +424,14 @@ export function ViewportPane({
         <>
           <div className="pickhint">
             {paintTool === 'smart_fill'
-              ? 'Smart Fill: click any eye, bow, buckle, or fur region to fill up to its 3D valley/crease (drag to orbit)'
+              ? 'Smart Fill: click any eye, brow, button, or fur puff to fill up to its 3D groove (Shift+Wheel adjusts angle · Alt+Click picks slot)'
               : paintTool === 'brush'
-                ? 'Brush: drag across the sculpt to paint filament color (drag empty space or right-drag to orbit)'
-                : 'Bucket: click any colored region to recolor it (drag to orbit)'}
+                ? 'Brush: drag across the sculpt with automatic sub-triangle edge refinement (Shift+Wheel resizes · Alt+Click picks slot)'
+                : paintTool === 'height_range'
+                  ? 'Height Range: click or drag vertically to paint a razor-straight horizontal Z-band (Shift+Wheel adjusts band height)'
+                  : paintTool === 'pick'
+                    ? 'Eyedropper: click any surface on the 3D sculpt to select its filament slot'
+                    : 'Bucket: click any connected colored region to swap its filament slot (drag to orbit)'}
           </div>
           <div
             ref={paintBarRef}
@@ -373,19 +441,25 @@ export function ViewportPane({
             {...({ focusgroup: 'toolbar wrap' } as Record<string, string>)}
           >
             <div className="paint-grp" role="group" aria-label="Paint mode">
-              <button type="button" aria-pressed={paintTool === 'smart_fill'} onClick={() => setPaintTool('smart_fill')} title="1-click 3D crease-guided smart fill">
+              <button type="button" aria-pressed={paintTool === 'smart_fill'} onClick={() => setPaintTool('smart_fill')} title="1-click 3D valley & crease-guided smart fill">
                 Smart Fill
               </button>
-              <button type="button" aria-pressed={paintTool === 'brush'} onClick={() => setPaintTool('brush')} title="Circular surface brush">
+              <button type="button" aria-pressed={paintTool === 'brush'} onClick={() => setPaintTool('brush')} title="Adaptive sub-triangle 3D surface brush">
                 Brush
               </button>
-              <button type="button" aria-pressed={paintTool === 'bucket'} onClick={() => setPaintTool('bucket')} title="Recolor an entire painted region">
+              <button type="button" aria-pressed={paintTool === 'height_range'} onClick={() => setPaintTool('height_range')} title="Horizontal Z-height band stripe & belt painter">
+                Height
+              </button>
+              <button type="button" aria-pressed={paintTool === 'bucket'} onClick={() => setPaintTool('bucket')} title="Recolor an entire connected painted region">
                 Bucket
+              </button>
+              <button type="button" aria-pressed={paintTool === 'pick'} onClick={() => setPaintTool('pick')} title="Eyedropper: pick filament slot from sculpt (or Alt+Click)">
+                Pick
               </button>
             </div>
             <span className="paint-sep" role="separator" aria-orientation="vertical" />
             <div className="paint-grp swatches" role="group" aria-label="Filament slots">
-              {[1, 2, 3, 4, 5].map((s) => {
+              {slotNumbers.map((s) => {
                 const col = palette[String(s)] ?? DEFAULT_PALETTE[String(s)]
                 return (
                   <button
@@ -402,6 +476,20 @@ export function ViewportPane({
                   </button>
                 )
               })}
+              {slotNumbers.length < 8 && (
+                <button
+                  type="button"
+                  aria-label="Add filament slot"
+                  title="Unlock next AMS/MMU filament slot (up to 8)"
+                  onClick={() => {
+                    const next = Math.min(8, slotNumbers.length + 1)
+                    setVisibleSlots(next)
+                    setPaintSlot(next)
+                  }}
+                >
+                  +
+                </button>
+              )}
               <label className="color-pick" htmlFor={colorPickerId} title={`Change Extruder ${paintSlot} color`}>
                 <span className="sr-only">Extruder {paintSlot} color</span>
                 <input
@@ -412,33 +500,66 @@ export function ViewportPane({
                 />
               </label>
             </div>
-            {(paintTool === 'smart_fill' || paintTool === 'brush') && (
+            {(paintTool === 'smart_fill' || paintTool === 'brush' || paintTool === 'height_range') && (
               <>
                 <span className="paint-sep" role="separator" aria-orientation="vertical" />
-                <div className="paint-slider-wrap" role="group" aria-label={paintTool === 'smart_fill' ? 'Crease angle' : 'Brush radius'}>
+                <div
+                  className="paint-slider-wrap"
+                  role="group"
+                  aria-label={paintTool === 'smart_fill' ? 'Crease angle' : paintTool === 'brush' ? 'Brush radius' : 'Height band'}
+                >
                   <label htmlFor={sliderId}>
-                    {paintTool === 'smart_fill' ? `Crease ${creaseDeg}°` : `Size ${radiusMm.toFixed(1)} mm`}
+                    {paintTool === 'smart_fill'
+                      ? `Crease ${creaseDeg}°`
+                      : paintTool === 'brush'
+                        ? `Size ${radiusMm.toFixed(1)} mm`
+                        : `Band ${bandMm.toFixed(1)} mm`}
                   </label>
                   <input
                     id={sliderId}
                     className="paint-slider"
                     type="range"
-                    min={paintTool === 'smart_fill' ? 10 : 1}
-                    max={paintTool === 'smart_fill' ? 60 : 18}
+                    min={paintTool === 'smart_fill' ? 10 : paintTool === 'brush' ? 0.5 : 1.0}
+                    max={paintTool === 'smart_fill' ? 60 : paintTool === 'brush' ? 18 : 30}
                     step={paintTool === 'smart_fill' ? 2 : 0.5}
-                    value={paintTool === 'smart_fill' ? creaseDeg : radiusMm}
-                    aria-valuetext={paintTool === 'smart_fill' ? `${creaseDeg} degrees` : `${radiusMm.toFixed(1)} millimetres`}
+                    value={paintTool === 'smart_fill' ? creaseDeg : paintTool === 'brush' ? radiusMm : bandMm}
+                    aria-valuetext={
+                      paintTool === 'smart_fill'
+                        ? `${creaseDeg} degrees`
+                        : paintTool === 'brush'
+                          ? `${radiusMm.toFixed(1)} millimetres`
+                          : `${bandMm.toFixed(1)} millimetres`
+                    }
                     onChange={(e) => {
                       const v = parseFloat(e.target.value)
                       if (paintTool === 'smart_fill') setCreaseDeg(v)
-                      else setRadiusMm(v)
+                      else if (paintTool === 'brush') setRadiusMm(v)
+                      else setBandMm(v)
                     }}
                   />
+                  {(paintTool === 'brush' || paintTool === 'height_range') && (
+                    <button
+                      type="button"
+                      aria-pressed={sameColorOnly}
+                      onClick={() => setSameColorOnly((prev) => !prev)}
+                      title="Edge Lock: paint only within the starting filament color without spilling across existing color borders"
+                    >
+                      Edge Lock
+                    </button>
+                  )}
                 </div>
               </>
             )}
             <span className="paint-sep" role="separator" aria-orientation="vertical" />
             <div className="paint-grp" role="group" aria-label="Paint actions">
+              <button
+                type="button"
+                aria-disabled={paintingBusy || aiPainting}
+                onClick={() => { if (!paintingBusy && !aiPainting) onPaintGapFill() }}
+                title="Gap Fill: absorb tiny isolated color speckles & micro-slivers across the sculpt to eliminate wasteful filament swaps"
+              >
+                Gap Fill
+              </button>
               <button
                 type="button"
                 aria-disabled={!paintState?.can_undo || paintingBusy || aiPainting}
@@ -460,7 +581,7 @@ export function ViewportPane({
                   type="button"
                   aria-disabled={paintingBusy || aiPainting}
                   onClick={() => { if (!paintingBusy && !aiPainting) onAiPaint(activeSculptId) }}
-                  title="Auto-paint 3D MMU3/AMS filament colors from all 4 orthographic views of the approved 2D Design Document"
+                  title="Geometry-conditioned 3D Auto-Paint (Hunyuan3D-Paint + Sub-Triangle UV Contour Split + Exact Graph-Cut)"
                 >
                   {aiPainting ? 'Auto-Painting…' : 'Auto 3D Paint'}
                 </button>
