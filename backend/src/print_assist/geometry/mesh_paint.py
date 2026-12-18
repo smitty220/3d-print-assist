@@ -1961,19 +1961,27 @@ def _align_and_project_ortho_view(
     if not np.any(hit_mask):
         return np.zeros((n_faces, K), dtype=np.float32), np.zeros(n_faces, dtype=np.float32), best_iou
 
-    # MVS Z-buffer depth-discontinuity occlusion guard (height-split in `front` so deep eye sockets under overhanging
-    # brows stay 100% visible while held props/arms on the torso block chest/sleeve bleed!)
-    occ_rad_frac = 0.026 if view_key == "front" else 0.044
-    occ_rad = max(5, int(round(occ_rad_frac * max(H, W))))
-    z_near = ndimage.minimum_filter(zbuf, size=2 * occ_rad + 1)
+    # MVS Z-buffer depth-discontinuity occlusion guard:
+    # - On `front`, use tight radius (`0.026`) + height-split threshold (`0.095` head eye sockets vs `0.048` torso).
+    # - On `back`/`left`/`right`, use tight radius (`0.022`) + `0.064 * diag_mm` strictly on the mid-body (`0.22 <= z_norm < 0.54`)
+    #   so protruding bottom fur hems (~12 mm step) never blackout visible coat skirts, while head (`>= 0.54`) & boots (`< 0.22`)
+    #   keep the wide `0.044` cross-limb/nose occlusion guard!
+    occ_rad_tight = max(5, int(round((0.026 if view_key == "front" else 0.022) * max(H, W))))
+    occ_rad_wide = max(5, int(round(0.044 * max(H, W))))
     occ_shadow = np.zeros((H, W), dtype=bool)
     if n_faces >= 4000:
         hit_z_norm = (tri_c[fbuf[hit_mask], 2] - z_min_3d) / H_mm
         if view_key == "front":
+            z_near_f = ndimage.minimum_filter(zbuf, size=2 * occ_rad_tight + 1)
             occ_thr = np.where(hit_z_norm >= 0.54, 0.095 * diag_mm, 0.048 * diag_mm)
+            occ_shadow[hit_mask] = (zbuf[hit_mask] - z_near_f[hit_mask]) > occ_thr
         else:
-            occ_thr = 0.044 * diag_mm
-        occ_shadow[hit_mask] = (zbuf[hit_mask] - z_near[hit_mask]) > occ_thr
+            z_near_t = ndimage.minimum_filter(zbuf, size=2 * occ_rad_tight + 1)
+            z_near_w = ndimage.minimum_filter(zbuf, size=2 * occ_rad_wide + 1)
+            in_torso = (hit_z_norm >= 0.22) & (hit_z_norm < 0.54)
+            dz_s = np.where(in_torso, zbuf[hit_mask] - z_near_t[hit_mask], zbuf[hit_mask] - z_near_w[hit_mask])
+            occ_thr_s = np.where(in_torso, 0.064 * diag_mm, 0.044 * diag_mm)
+            occ_shadow[hit_mask] = dz_s > occ_thr_s
 
     if n_faces >= 4000:
         e3_full = np.zeros((H, W), dtype=np.float32)
@@ -2037,9 +2045,22 @@ def _align_and_project_ortho_view(
         tri_zc = (tri_c - center_3d[None, :]) @ fwd
         hemi_atten = np.clip(1.0 - (tri_zc + 0.04 * half_span_fwd) / (0.10 * half_span_fwd), 0.0, 1.0)
         min_facing, base_facing = 0.44, 0.33
-    eff_facing = np.maximum(0.0, facing - base_facing)
+    if n_faces >= 4000 and view_key != "front":
+        # Upward-flaring conical coat skirts / shoulders (`nz > 0.38`) facing dead-on azimuthally toward `back`/`left`/`right`
+        # have small 3D dot product with horizontal `fwd` only because of their +Z tilt (not horizontal side-grazing!).
+        fwd_xy = fwd[:2] / max(1e-6, float(np.linalg.norm(fwd[:2])))
+        fn_xy_norm = np.maximum(0.25, np.linalg.norm(face_normals[:, :2], axis=1))
+        az_facing = np.maximum(0.0, -(face_normals[:, :2] @ fwd_xy) / fn_xy_norm)
+        facing_eff = np.where(
+            nz > 0.38,
+            np.maximum(facing, 0.68 * az_facing * np.clip(facing / 0.16, 0.0, 1.0)),
+            facing,
+        )
+    else:
+        facing_eff = facing
+    eff_facing = np.maximum(0.0, facing_eff - base_facing)
     weights = np.where(
-        vis & (facing >= min_facing) & (hemi_atten > 1e-3),
+        vis & (facing_eff >= min_facing) & (hemi_atten > 1e-3),
         (eff_facing ** 2.2) * avg_conf * underside_atten * hemi_atten * np.minimum(1.0, np.sqrt(pix_counts / 3.0)),
         0.0,
     )
@@ -2200,13 +2221,37 @@ def auto_paint_sculpt_multiview(
     white_idx = next((i for i, r in enumerate(roles) if r == "white"), -1)
 
     if n_faces >= 4000:
-        # 1. Ambient-occlusion crevice de-shadowing (strictly concave crevices, NEVER protruding brow ridges or nose button!)
+        # 1. Ambient-occlusion crevice de-shadowing: must add >= +175 to overcome the ~130-pt `charcoal_dark` gap on pitch-black
+        #    2D cast-shadow cracks (mouth corners, hair-over-collar shadows, under-brim creases) while protecting recessed eye sockets!
         if black_idx >= 0:
-            ao_crevice = has_obs & (z_norm > 0.24) & ((h_fine < -0.08) | ((h_med < -0.20) & (h_fine < -0.02)))
-            obs_cost[ao_crevice, black_idx] += 54.0
+            is_eye_socket = (
+                (not x_elongated)
+                & (z_norm >= 0.635)
+                & (z_norm <= 0.745)
+                & (tri_c[:, 1] < center_3d[1] - 8.0)
+                & (h_fine > -0.075)
+            )
+            ao_crevice = (
+                has_obs
+                & (~is_eye_socket)
+                & (z_norm > 0.24)
+                & ((h_fine < -0.065) | ((h_med < -0.18) & (h_fine < -0.015)))
+            )
+            obs_cost[ao_crevice, black_idx] += 175.0
             if not x_elongated:
-                back_upper_shadow = has_obs & (z_norm > 0.50) & (tri_c[:, 1] > center_3d[1] + 4.0)
-                obs_cost[back_upper_shadow, black_idx] += 55.0
+                smile_corner_ao = (
+                    has_obs
+                    & (z_norm >= 0.51)
+                    & (z_norm <= 0.638)
+                    & (tri_c[:, 1] < center_3d[1])
+                    & (np.abs(tri_c[:, 0] - center_3d[0]) > 0.10 * float(span[0]))
+                )
+                obs_cost[smile_corner_ao, black_idx] += 175.0
+                back_upper_zone = has_obs & (z_norm > 0.43) & (tri_c[:, 1] > center_3d[1] + 3.0)
+                if np.any(back_upper_zone):
+                    raw_back_blk_frac = float((np.argmin(obs_cost[back_upper_zone], axis=1) == black_idx).mean())
+                    if raw_back_blk_frac < 0.12:
+                        obs_cost[back_upper_zone, black_idx] += 185.0
 
         # 2. Recessed mouth pocket vs convex protruding lips prior + eye-socket temple rim guard
         head_m = (z_norm >= 0.55) & (z_norm <= 0.78) & has_obs
@@ -2225,6 +2270,24 @@ def auto_paint_sculpt_multiview(
                     & (h_med > 0.10)
                 )
                 obs_cost[temple_ridge, white_idx] += 36.0
+
+        # 3. Un-anchor 2D bottom-fur-hem vertical overshoot onto upward-flaring smooth conical coat skirts (`fn_z > 0.58`)
+        torso_m = (z_norm >= 0.26) & (z_norm <= 0.48) & has_obs
+        if white_idx >= 0 and (not x_elongated) and np.any(torso_m):
+            raw_best = np.argmin(obs_cost, axis=1)
+            torso_dom = int(np.bincount(raw_best[torso_m], minlength=K).argmax())
+            if torso_dom != white_idx:
+                overshot_conical_skirt = (
+                    has_obs
+                    & (raw_best == white_idx)
+                    & (z_norm >= 0.268)
+                    & (z_norm <= 0.315)
+                    & (fn[:, 2] > 0.58)
+                    & (h_med < 0.25)
+                    & (h_fine < 0.085)
+                    & (tri_c[:, 1] > center_3d[1] - 14.0)
+                )
+                obs_w[overshot_conical_skirt] = 0.0
 
     cur_c = obs_cost.copy()
     cur_conf = np.minimum(1.0, obs_w / 0.22).astype(np.float32)
@@ -2266,10 +2329,17 @@ def auto_paint_sculpt_multiview(
         # Vincent-Soille Multi-Scale 3D Cavity Watershed Superfacet Purification & Groove-Center Snapping
         if n_faces >= 4000:
             front_lbl = np.argmin(front_cost, axis=1)
+            central_nose_x = np.abs(tri_c[:, 0] - center_3d[0]) <= 0.11 * float(span[0])
+            valid_face_z = np.where(
+                front_lbl == black_idx,
+                (z_norm >= 0.645) | (central_nose_x & (z_norm >= 0.595)),
+                z_norm >= 0.635,
+            )
             is_front_face_feature = (
                 (~prot)
-                & (z_norm >= 0.615)
-                & (z_norm <= 0.78)
+                & valid_face_z
+                & (z_norm <= 0.785)
+                & (h_fine >= -0.055)
                 & (x_elongated or (tri_c[:, 1] < center_3d[1] - 6.0))
                 & (front_w >= 0.12)
                 & np.isin(front_lbl, [i for i in (black_idx, white_idx) if i >= 0])
@@ -2315,6 +2385,8 @@ def auto_paint_sculpt_multiview(
                 b_z = np.array([float(z_norm[c].mean()) for c in basins], dtype=np.float64)
                 b_cent = np.array([tri_c[c].mean(axis=0) for c in basins], dtype=np.float64)
                 b_votes = np.zeros((n_b, K), dtype=np.float64)
+                cur_min_c = cur_c.min(axis=1)
+
                 for bi, c_arr in enumerate(basins):
                     wv = areas[c_arr] * (0.15 + obs_w[c_arr])
                     b_votes[bi] = np.bincount(labels[c_arr], weights=wv, minlength=K)
@@ -2364,6 +2436,10 @@ def auto_paint_sculpt_multiview(
                     nb_doms = [int(b_dom_raw[nj]) for nj in nbs]
                     nb_dom_counts = np.bincount(nb_doms, minlength=K)
                     top_nb_c = int(nb_dom_counts.argmax())
+                    self_top_frac = float(b_votes[bi, top_nb_c]) / self_tot
+                    # Never overwrite a distinct >= 0.20%-area body/belt/thigh basin that has < 15% raw votes for `top_nb_c`!
+                    if b_areas[bi] >= 0.0020 * tot_area and self_top_frac < 0.15:
+                        continue
                     top_nb_area = sum(float(b_areas[nj]) for nj in nbs if int(b_dom_raw[nj]) == top_nb_c)
                     unanimous_larger_white = (
                         top_nb_c == white_idx
@@ -2376,6 +2452,8 @@ def auto_paint_sculpt_multiview(
                         if nb_tot > 1e-8:
                             blend_k = 0.90 if unanimous_larger_white else 0.65
                             b_votes_band[bi] = b_votes[bi] + blend_k * self_tot * (nb_sum / nb_tot)
+
+                cur_min_c = cur_c.min(axis=1)
 
                 for bi, c_arr in enumerate(basins):
                     b_area = b_areas[bi]
@@ -2414,7 +2492,18 @@ def auto_paint_sculpt_multiview(
                         continue
 
                     if white_idx >= 0 and b_hmed[bi] > 0.055 and (l_cnts[white_idx] / w_tot) >= 0.36:
-                        editable = c_arr[~is_front_face_feature[c_arr]]
+                        # Do not overwrite adjacent lower-garment/skirt cloth (`z_norm < 0.55`) that merged across a soft fillet
+                        # into a fur-hem puff when direct MVS + harmonic cost strongly confirms a vivid non-white cloth color!
+                        cur_best_b = np.argmin(cur_c[c_arr], axis=1)
+                        strong_garment_obs = (
+                            (
+                                ((z_norm[c_arr] >= 0.25) & (z_norm[c_arr] <= 0.52))
+                                | ((z_norm[c_arr] >= 0.14) & (z_norm[c_arr] < 0.25) & (cur_best_b != black_idx))
+                            )
+                            & (obs_w[c_arr] >= 0.18)
+                            & ((cur_c[c_arr, white_idx] - cur_min_c[c_arr]) > 42.0)
+                        )
+                        editable = c_arr[(~is_front_face_feature[c_arr]) & (~strong_garment_obs)]
                         labels[editable] = white_idx
                         continue
 
@@ -2433,6 +2522,24 @@ def auto_paint_sculpt_multiview(
             pq: list[tuple[float, int]] = []
             in_ws = seeded.copy()
             in_ws[is_front_face_feature] = True
+            if white_idx >= 0:
+                # Preserve narrow smooth garment bands (e.g. lower Red coat skirt sandwiched between a belt and wide fur hem)
+                # that fell inside 20-ring `is_valley_moat` despite smooth local curvature (`h_fine > -0.045`) and strong MVS color!
+                cur_best_all = np.argmin(cur_c, axis=1)
+                confident_moat_garment = (
+                    (~prot)
+                    & (~in_ws)
+                    & (
+                        ((z_norm >= 0.25) & (z_norm <= 0.52))
+                        | ((z_norm >= 0.14) & (z_norm < 0.25) & (cur_best_all != black_idx))
+                    )
+                    & (h_fine > -0.055)
+                    & (obs_w >= 0.16)
+                    & ((cur_c[:, white_idx] - cur_c.min(axis=1)) > 42.0)
+                )
+                if np.any(confident_moat_garment):
+                    labels[confident_moat_garment] = np.argmin(cur_c[confident_moat_garment], axis=1).astype(np.int32)
+                    in_ws[confident_moat_garment] = True
             for fi in np.nonzero(in_ws)[0].tolist():
                 for nb in full_adj[fi]:
                     if not in_ws[nb]:
@@ -2490,22 +2597,35 @@ def auto_paint_sculpt_multiview(
                 and (x_elongated or float(tri_c[comp, 1].mean()) < center_3d[1] - (5.0 if n_faces >= 4000 else 0.0))
             )
             comp_area = float(areas[comp].sum())
+            white_border_frac = b_cnt.get(white_idx, 0) / max(1, sum(b_cnt.values())) if white_idx >= 0 else 0.0
             is_hat_trim_skin_bleed = (
                 n_faces >= 4000
                 and (not is_face_detail)
                 and white_idx >= 0
                 and ls != white_idx
                 and ls not in (black_idx,)
-                and slot_area_frac[ls] >= 0.16
-                and comp_area < 0.022 * tot_area
-                and float(z_norm[comp].mean()) >= 0.60
-                and b_cnt.get(white_idx, 0) >= 0.65 * max(1, sum(b_cnt.values()))
+                and slot_area_frac[ls] >= 0.14
+                and (
+                    (comp_area < 0.022 * tot_area and float(z_norm[comp].mean()) >= 0.60 and white_border_frac >= 0.65)
+                    or (comp_area < 0.012 * tot_area and float(h_med[comp].mean()) > 0.15 and white_border_frac >= 0.66)
+                )
             )
             min_tris = eye_min if is_face_detail else (major_bleed_min if slot_area_frac[ls] >= 0.14 else base_min)
             if (len(comp) < min_tris or is_hat_trim_skin_bleed) and b_cnt:
                 best_nb = max(b_cnt.items(), key=lambda kv: kv[1])[0]
                 for fi in comp:
                     labels[fi] = best_nb
+
+        # Prune degenerate micro-slots (< 15 triangles on a high-poly sculpt) so an MMU slot is never wasted on stray tris
+        if n_faces >= 4000:
+            min_slot_tris = max(12, int(round(n_faces * 0.00030)))
+            for k_s in range(K):
+                m_ks = (~prot) & (labels == k_s)
+                cnt_ks = int(m_ks.sum())
+                if 0 < cnt_ks < min_slot_tris:
+                    alt = cur_c[m_ks].copy()
+                    alt[:, k_s] = 1e9
+                    labels[m_ks] = np.argmin(alt, axis=1).astype(np.int32)
 
     used_old = sorted(set(labels[~prot].tolist())) if np.any(~prot) else sorted(set(labels.tolist()))
     if not used_old:

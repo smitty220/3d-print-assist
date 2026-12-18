@@ -1825,3 +1825,79 @@ def test_autopaint_out_of_mask_zero_conf_and_sculpt_cache_reuse(tmp_path: Path, 
     assert len(calls) == 1, f"Expected 1 prepare_print_mesh call (cache hit on /api/part & /paint), got {len(calls)}"
 
 
+def test_autopaint_cast_shadow_deshadowing_preserves_nose_and_boots(tmp_path: Path):
+    """Verify high-poly (>= 4000-face) 4-view auto-painting overcomes the `charcoal_dark` cost gap on:
+    - upper-back hair-over-collar pitch-black cast shadows (`z_norm > 0.43, Y > center_y + 3`), and
+    - outer smile/mouth-corner pitch-black shadow dots (`0.51 <= z_norm <= 0.638, |X| > 0.10 * span_x`),
+    while preserving legitimate central black nose features and black boots."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from print_assist.geometry.mesh_paint import auto_paint_sculpt_multiview
+
+    # Build a >= 4000-face upright figurine capsule/icosphere (height 100 mm, Z in [0, 100])
+    sph = trimesh.creation.icosphere(subdivisions=4, radius=1.0)  # 5,120 faces
+    verts = np.asarray(sph.vertices, dtype=np.float64).copy()
+    verts[:, 0] *= 26.0  # X in [-26, +26], span_x = 52
+    verts[:, 1] *= 22.0  # Y in [-22, +22]
+    verts[:, 2] = (verts[:, 2] + 1.0) * 50.0  # Z in [0, 100]
+    faces = np.asarray(sph.faces, dtype=np.int32)
+    assert len(faces) >= 4000
+
+    def _draw_base_view(*, is_front: bool = False, is_back: bool = False) -> Path:
+        im = Image.new("RGB", (256, 320), (244, 245, 248))
+        dr = ImageDraw.Draw(im)
+        # Foreground silhouette X in [58..198], Y in [20..300] (H_fg = 280 px)
+        dr.rectangle([58, 20, 198, 76], fill=(216, 28, 28))     # Red hat top (z_norm 0.80..1.00)
+        dr.rectangle([58, 76, 198, 152], fill=(64, 186, 18))    # Green head (z_norm 0.53..0.80)
+        dr.rectangle([58, 140, 198, 170], fill=(250, 250, 242)) # White fur collar (z_norm 0.46..0.57)
+        dr.rectangle([58, 170, 198, 248], fill=(216, 28, 28))   # Red coat torso (z_norm 0.19..0.46)
+        dr.rectangle([58, 248, 198, 300], fill=(16, 16, 18))    # Black boots (z_norm 0.00..0.19)
+        if is_front:
+            # Legitimate central black nose at z_norm ~ 0.63 (y ~ 124, x ~ 128)
+            dr.ellipse([118, 114, 138, 132], fill=(14, 14, 16))
+            # Spurious pitch-black outer mouth-corner shadow dot at z_norm ~ 0.58 (y ~ 138, x ~ 166)
+            dr.ellipse([156, 131, 178, 146], fill=(12, 12, 14))
+        if is_back:
+            # Spurious pitch-black hair-over-collar cast shadow blob in center of back white collar (z_norm ~ 0.52)
+            dr.ellipse([110, 144, 148, 164], fill=(12, 12, 14))
+        p = tmp_path / ("front.png" if is_front else ("back.png" if is_back else f"side_{id(im)}.png"))
+        im.save(p)
+        return p
+
+    front_p = _draw_base_view(is_front=True)
+    back_p = _draw_base_view(is_back=True)
+    side_p = _draw_base_view()
+
+    slots, palette, _ = auto_paint_sculpt_multiview(
+        verts,
+        faces,
+        front_p,
+        extra_view_paths={"back": back_p, "left": side_p, "right": side_p},
+        max_colors=5,
+    )
+    black_slots = [
+        s for s, hx in palette.items()
+        if max(int(hx.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4)) <= 45
+    ]
+    assert len(black_slots) == 1, f"Expected 1 black filament slot in {palette}"
+    blk_s = black_slots[0]
+
+    tri_c = verts[faces].mean(axis=1)
+    z_norm = tri_c[:, 2] / 100.0
+
+    # 1. Back white collar (`Y > 8, z_norm > 0.44`) must have ZERO black cast-shadow triangles!
+    back_collar_blk = int(((slots == blk_s) & (tri_c[:, 1] > 8.0) & (z_norm > 0.44)).sum())
+    assert back_collar_blk == 0, f"Back collar retained {back_collar_blk} black cast-shadow triangles!"
+
+    # 2. Outer mouth corner (`Y < -6, X > 10, 0.53 <= z_norm <= 0.62`) must have ZERO black shadow triangles!
+    mouth_corner_blk = int(((slots == blk_s) & (tri_c[:, 1] < -6.0) & (tri_c[:, 0] > 10.0) & (z_norm >= 0.53) & (z_norm <= 0.62)).sum())
+    assert mouth_corner_blk == 0, f"Outer mouth corner retained {mouth_corner_blk} black shadow triangles!"
+
+    # 3. Legitimate black boots (`z_norm < 0.16`) and central black nose (`|X| < 6, Y < -12, 0.60 <= z_norm <= 0.68`) remain black!
+    boots_blk = int(((slots == blk_s) & (z_norm < 0.16)).sum())
+    nose_blk = int(((slots == blk_s) & (np.abs(tri_c[:, 0]) < 6.0) & (tri_c[:, 1] < -12.0) & (z_norm >= 0.59) & (z_norm <= 0.68)).sum())
+    assert boots_blk > 150, f"Expected black boots to stay black, got {boots_blk}"
+    assert nose_blk > 5, f"Expected central black nose to stay black, got {nose_blk}"
+
+
+
