@@ -3562,6 +3562,15 @@ def compute_3d_uv_slot_costs(
             if has_2d_priors:
                 c = np.where((~conn_w_s) & (gold_p_s > 0.06), c + 68.0, c)
                 c = np.where((~conn_w_s) & (white_p_s < 0.10), c + 72.0, c)
+                is_white_trim_underside = (
+                    (zn_s > 0.35)
+                    & (fn_z_s < -0.45)
+                    & (white_p_s > 0.55)
+                    & (Ls > 38.0)
+                    & (~black_boost_s)
+                    & (~is_dark_burgundy)
+                )
+                c = np.where(is_white_trim_underside, np.minimum(c, 16.0), c)
             c = np.where(conn_w_s, np.minimum(c * 0.24, 7.5), c)
             s_costs[:, k] = c.astype(np.float32)
         else:
@@ -3952,7 +3961,10 @@ def auto_paint_sculpt_from_baked_uv(
             )
             is_lowvis_stray = (comp_area < max_lowvis_island) and (float(vis_trust[comp].mean()) < 0.45)
             if comp_area < min_speck_area or is_white_glint or is_spec_white_stray or is_lowvis_stray:
-                best_nb = max(b_cnt.items(), key=lambda kv: kv[1])[0]
+                if (is_white_glint or is_spec_white_stray) and (black_role_idx in b_cnt):
+                    best_nb = black_role_idx
+                else:
+                    best_nb = max(b_cnt.items(), key=lambda kv: kv[1])[0]
                 labels[comp] = best_nb
 
     used_old = sorted(set(labels[~prot_eff].tolist())) if np.any(~prot_eff) else sorted(set(labels.tolist()))
