@@ -594,8 +594,8 @@ renderer.load_mesh(mesh)
 
 azims = [0, 90, 180, 270, 0, 180]
 elevs = [0, 0, 0, 0, 90, -90]
-# Balanced 360° bake priority across front (0°), left (90°), back (180°), and right (270°)!
-view_weights = [1.20, 0.90, 1.00, 0.90, 0.18, 0.12]
+# Front-weighted 360° bake priority (front 1.80 dominates diagonal hands/face over side hallucinations).
+view_weights = [1.80, 0.85, 1.00, 0.85, 0.16, 0.10]
 
 emit("Rendering 3D geometry maps", 24, "Projecting 6-view normals & positions…")
 normal_maps = [renderer.render_normal(el, az, use_abs_coor=True, return_type="pl") for el, az in zip(elevs, azims)]
@@ -770,16 +770,44 @@ z_max_uv = float((renderer.vtx_pos[:, 2].max() * 0.5 + 0.5).item())
 sole_cut = z_max_uv - 0.055 * max(1e-4, z_max_uv - z_min_uv)
 bottom_sole_mask = (uv_pos[..., 2] >= sole_cut).unsqueeze(-1).float()
 
+from scipy import ndimage as _ndi
+
+def _strip_gray_bg_rim(view_pil, pos_pil):
+    v_arr = np.asarray(view_pil.convert("RGB")).copy()
+    p_arr = np.asarray(pos_pil.convert("RGB"), dtype=np.int16)
+    if v_arr.shape[:2] != p_arr.shape[:2]:
+        p_arr = np.asarray(pos_pil.convert("RGB").resize((v_arr.shape[1], v_arr.shape[0]), Image.Resampling.NEAREST), dtype=np.int16)
+    fg_v = np.any(np.abs(p_arr - p_arr[0, 0]) > 3, axis=-1)
+    fg_core = _ndi.binary_erosion(fg_v, iterations=2)
+    if int(fg_core.sum()) < 32:
+        fg_core = fg_v
+    if np.any(fg_core) and not np.all(fg_core):
+        _, nn = _ndi.distance_transform_edt(~fg_core, return_indices=True)
+        v_arr = v_arr[nn[0], nn[1]]
+    return Image.fromarray(v_arr)
+
 proj_textures = []
 proj_weights = []
-for view_im, el, az, w in zip(mvd_images, elevs, azims, view_weights):
-    view_hi = view_im.convert("RGB").resize((bake_size, bake_size), Image.Resampling.LANCZOS)
+raw_cos_list = []
+for idx_v, (view_im, el, az, w) in enumerate(zip(mvd_images, elevs, azims, view_weights)):
+    view_clean = _strip_gray_bg_rim(view_im, position_maps[idx_v])
+    view_hi = view_clean.convert("RGB").resize((bake_size, bake_size), Image.Resampling.LANCZOS)
     p_tex, p_cos, _ = renderer.back_project(view_hi, el, az)
     wt = w * (p_cos ** 4)
     if el == -90:
         wt = wt * bottom_sole_mask
     proj_textures.append(p_tex)
     proj_weights.append(wt)
+    raw_cos_list.append(p_cos)
+
+# Suppress side-view achromatic white/gray muff bleed wherever front directly sees vivid chromatic color
+if len(proj_textures) > 3:
+    p_cos_0 = raw_cos_list[0]
+    sat_0 = proj_textures[0].max(dim=-1, keepdim=True).values - proj_textures[0].min(dim=-1, keepdim=True).values
+    for idx_s in (1, 3):
+        sat_s = proj_textures[idx_s].max(dim=-1, keepdim=True).values - proj_textures[idx_s].min(dim=-1, keepdim=True).values
+        muff_bleed = (p_cos_0 >= 0.24) & (sat_0 > 0.36) & ((sat_0 - sat_s) > 0.22)
+        proj_weights[idx_s] = torch.where(muff_bleed, proj_weights[idx_s] * 0.05, proj_weights[idx_s])
 
 texture, trust_mask = renderer.fast_bake_texture(proj_textures, proj_weights)
 mask_np = (trust_mask.squeeze(-1).cpu().numpy() * 255).astype(np.uint8)

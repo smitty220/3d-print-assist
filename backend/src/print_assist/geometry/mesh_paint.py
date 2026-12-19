@@ -3143,6 +3143,8 @@ def sample_lowfreq_2d_material_priors(
     w_sum = np.zeros(F, dtype=np.float32)
     g_acc = np.zeros(F, dtype=np.float32)
     w_acc = np.zeros(F, dtype=np.float32)
+    d_acc = np.zeros(F, dtype=np.float32)
+    d_w_sum = np.zeros(F, dtype=np.float32)
 
     candidates_by_key = {
         "front": [(0.0, np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]))],
@@ -3186,7 +3188,7 @@ def sample_lowfreq_2d_material_priors(
             keep_gl = [i + 1 for i, s_v in enumerate(sz_gl) if s_v >= min_gold_px]
             raw_gold_2d = np.isin(gl_lbl, keep_gl)
         raw_white_2d = conn_w_2d | (fg & (L > 76.0) & (C < 17.0))
-        raw_dark_2d = fg & (~conn_w_2d) & (L < 36.0) & (C < 18.0)
+        raw_dark_2d = fg & (~conn_w_2d) & (((L < 36.0) & (C < 19.0)) | ((L < 50.0) & (C < 14.5)))
 
         sig = max(4.5, 0.009 * max(H, W))
         fg_blur = np.maximum(ndimage.gaussian_filter(fg.astype(np.float32), sigma=sig), 1e-4)
@@ -3231,7 +3233,10 @@ def sample_lowfreq_2d_material_priors(
         wt = np.where(unoccluded & (facing > 0.20), facing ** 2, 0.0)
         if vk == "front":
             wt *= 1.35
-            dark_p = np.where(unoccluded & (facing > 0.25), dark_field[py, px], 0.0).astype(np.float32)
+        if vk in ("front", "left", "right"):
+            d_wt = np.where(unoccluded & (facing > 0.25), facing ** 2 * (1.35 if vk == "front" else 1.0), 0.0).astype(np.float32)
+            d_acc += d_wt * dark_field[py, px]
+            d_w_sum += d_wt
         g_acc += wt * gold_field[py, px]
         w_acc += wt * white_field[py, px]
         w_sum += wt
@@ -3239,11 +3244,17 @@ def sample_lowfreq_2d_material_priors(
     has_w = w_sum > 1e-5
     gold_p[has_w] = g_acc[has_w] / w_sum[has_w]
     white_p[has_w] = w_acc[has_w] / w_sum[has_w]
+    has_dw = d_w_sum > 1e-5
+    dark_p[has_dw] = d_acc[has_dw] / d_w_sum[has_dw]
     # Diffuse 2D white/gold priors across unseen downward-facing overhangs (e.g. hat brim/collar undersides)
-    # along non-concave edges so convex fur rolls keep their material prior without leaking across valleys.
+    # above the boot zone along non-concave edges so convex fur rolls keep their material prior without
+    # leaking boot-cuff white onto curled black boot toes or across valleys.
     if np.any(~has_w) and np.any(has_w):
         f1_p, f2_p, dots_p, _ = build_face_adjacency(points, tris)
         if len(f1_p) > 0:
+            z0_p, z1_p = float(points[:, 2].min()), float(points[:, 2].max())
+            zn_p = (tri_c[:, 2] - z0_p) / max(1e-3, z1_p - z0_p)
+            above_boots = zn_p >= 0.25
             e_vec_p = tri_c[f2_p] - tri_c[f1_p]
             e_dir_p = e_vec_p / np.maximum(np.linalg.norm(e_vec_p, axis=1, keepdims=True), 1e-9)
             conc_p = np.einsum("ij,ij->i", fn[f1_p] - fn[f2_p], e_dir_p)
@@ -3254,7 +3265,7 @@ def sample_lowfreq_2d_material_priors(
                 ef2 = np.concatenate([f2_p[ok_p], f1_p[ok_p]])
                 known = has_w.copy()
                 for _ in range(24):
-                    need = (~known[ef1]) & known[ef2]
+                    need = (~known[ef1]) & known[ef2] & above_boots[ef1]
                     if not np.any(need):
                         break
                     u, v = ef1[need], ef2[need]
@@ -3428,6 +3439,7 @@ def compute_3d_uv_slot_costs(
     dark_brow_prior: np.ndarray,
     has_2d_priors: bool = True,
     h_fine: np.ndarray | None = None,
+    h_med: np.ndarray | None = None,
     vis_trust: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute per-triangle `[F, K]` costs, `[F, 7]` sample argmins, and calibrated face Lab `[F, 3]`."""
@@ -3509,27 +3521,43 @@ def compute_3d_uv_slot_costs(
     fn_y_s = np.repeat(fn[:, 1], 7)
     fn_z_s = np.repeat(fn[:, 2], 7)
     hf_s = np.repeat(h_fine, 7) if h_fine is not None else np.zeros_like(zn_s)
+    hm_rep = np.repeat(h_med, 7) if h_med is not None else np.zeros_like(zn_s)
+    g_rb_ratio = Gs / np.maximum(rb_max, 1.0)
     vis_s = np.repeat(vis_trust, 7) if vis_trust is not None else np.ones_like(zn_s)
-
-    in_waist_belt_s = (zn_s >= 0.26) & (zn_s <= 0.37) & (Cs < 12.0) & (np.abs(fn_z_s) < 0.45)
-    is_overhang_unseen = (zn_s > 0.14) & ((vis_s < 0.30) | (fn_z_s < -0.32)) & (~in_waist_belt_s)
 
     is_brow_arch_s = (
         has_2d_priors
-        & ((zn_s >= 0.688) | ((zn_s >= 0.668) & (hf_s > 0.025)))
+        & ((zn_s >= 0.688) | ((zn_s >= 0.666) & (hf_s > 0.025)))
         & (zn_s <= 0.77)
-        & (fn_y_s < -0.25)
-        & (fn_z_s > -0.40)
-        & (dark_p_s >= 0.24)
-        & (Ls < 41.0)
+        & (fn_y_s < -0.14)
+        & (fn_z_s > -0.42)
+        & (dark_p_s >= 0.20)
+        & (Ls < 49.0)
         & (~conn_w_s)
         & (~is_dark_burgundy)
-        & (~is_dark_forest_green)
+        & ((~is_dark_forest_green) | ((dark_p_s >= 0.42) & (Cs < 42.0)))
     )
+    is_protruding_charcoal_face_s = (
+        (zn_s >= 0.60)
+        & (zn_s <= 0.76)
+        & (fn_y_s < -0.12)
+        & (fn_z_s > -0.55)
+        & ((hf_s > 0.045) | (hm_rep > 0.18))
+        & (Ls < 48.0)
+        & (Cs < 26.5)
+        & (g_rb_ratio < 1.62)
+        & (~conn_w_s)
+        & (~is_dark_burgundy)
+    )
+    is_facial_dark_s = is_brow_arch_s | is_protruding_charcoal_face_s
+
+    in_waist_belt_s = (zn_s >= 0.26) & (zn_s <= 0.37) & (Cs < 12.0) & (np.abs(fn_z_s) < 0.45)
+    is_overhang_unseen = (zn_s > 0.14) & ((vis_s < 0.30) | (fn_z_s < -0.32)) & (~in_waist_belt_s) & (~is_facial_dark_s)
+
     jet_black_s = (Ls < 18.0) & (Cs < 20.0) & (~is_dark_burgundy) & (~is_dark_forest_green)
     charcoal_s = (
         ((~conn_w_s) & (~is_dark_burgundy) & (~is_dark_forest_green) & (~is_overhang_unseen) & (Ls < 23.5) & (as_ < 13.0) & (as_ > -26.0))
-        | is_brow_arch_s
+        | is_facial_dark_s
     )
     black_boost_s = (jet_black_s | charcoal_s) & (~is_overhang_unseen)
 
@@ -3543,10 +3571,10 @@ def compute_3d_uv_slot_costs(
         role = roles[k]
         if role == "black":
             c = Ls * 1.15 + np.maximum(0.0, Cs - 14.0) * 2.3
-            c = np.where((Ls > 42.0) & (~is_brow_arch_s), c + 95.0, c)
+            c = np.where((Ls > 42.0) & (~is_facial_dark_s), c + 95.0, c)
             c = np.where(is_dark_burgundy | (as_ >= 14.0), c + 95.0, c)
-            c = np.where(is_dark_forest_green, c + 90.0, c)
-            c = np.where((Cs > 31.0) & (~is_brow_arch_s), c + 90.0, c)
+            c = np.where(is_dark_forest_green & (~is_facial_dark_s), c + 90.0, c)
+            c = np.where((Cs > 31.0) & (~is_facial_dark_s), c + 90.0, c)
             c = np.where(conn_w_s, c + 95.0, c)
             c = np.where(is_overhang_unseen, c + 52.0 * (1.0 - vis_s), c)
             if has_2d_priors:
@@ -3593,8 +3621,12 @@ def compute_3d_uv_slot_costs(
             else:
                 dark_floor_pen = np.maximum(0.0, 21.0 - Ls) * 2.2
             l_dist = np.where(l_diff < 0.0, (-l_diff) * 0.08, l_diff * 0.22) + dark_floor_pen
-            min_c_req = 13.0 if is_gold else min(13.5, Ck * 0.32)
+            min_c_req = 13.0 if is_gold else (min(26.5, Ck * 0.34) if Ck >= 55.0 else min(13.5, Ck * 0.32))
             low_c_pen = np.maximum(0.0, min_c_req - Cs) * (2.6 if is_gold else 3.8)
+            if is_red_slot:
+                low_c_pen = np.where(is_dark_burgundy, 0.0, low_c_pen)
+            if is_green_slot:
+                low_c_pen = np.where(is_dark_forest_green, 0.0, low_c_pen)
             c = hue_pen + ab_dist + l_dist + low_c_pen
             if is_red_slot:
                 c = np.where(is_dark_burgundy, np.minimum(c, 12.0), c)
@@ -3841,10 +3873,10 @@ def auto_paint_sculpt_from_baked_uv(
             np.zeros(len(tr), dtype=np.float32),
         )
         s7, dist_mm_s = sampler.sample_triangles_7pt(pts, tr)
-        hf_s, _, _, _, _ = _compute_3d_surface_relief(pts, tr, f1_s, f2_s, fn_s)
+        hf_s, hm_s, _, _, _ = _compute_3d_surface_relief(pts, tr, f1_s, f2_s, fn_s)
         vt_s = compute_3d_visibility_trust(pts, tr, fn_s)
         fc_s, s_lbls, _ = compute_3d_uv_slot_costs(
-            pts, tr, fn_s, s7, pal_rgb, roles, f1_s, f2_s, gp_s, wp_s, dp_s, has_2d_priors=has_2d, h_fine=hf_s, vis_trust=vt_s
+            pts, tr, fn_s, s7, pal_rgb, roles, f1_s, f2_s, gp_s, wp_s, dp_s, has_2d_priors=has_2d, h_fine=hf_s, h_med=hm_s, vis_trust=vt_s
         )
         f_lbl = np.argmin(fc_s, axis=1)
         near_skin_s = (~prot) & (dist_mm_s <= 1.2)
@@ -3878,10 +3910,10 @@ def auto_paint_sculpt_from_baked_uv(
     )
     s7_final, dist_mm_final = sampler.sample_triangles_7pt(pts, tr)
     prot_eff = prot & (dist_mm_final > 0.65)
-    h_fine_final, _, _, _, _ = _compute_3d_surface_relief(pts, tr, f1, f2, fn)
+    h_fine_final, h_med_final, _, _, _ = _compute_3d_surface_relief(pts, tr, f1, f2, fn)
     vis_trust = compute_3d_visibility_trust(pts, tr, fn)
     face_costs, _, face_lab_cal = compute_3d_uv_slot_costs(
-        pts, tr, fn, s7_final, pal_rgb, roles, f1, f2, gp, wp, dp, has_2d_priors=has_2d, h_fine=h_fine_final, vis_trust=vis_trust
+        pts, tr, fn, s7_final, pal_rgb, roles, f1, f2, gp, wp, dp, has_2d_priors=has_2d, h_fine=h_fine_final, h_med=h_med_final, vis_trust=vis_trust
     )
 
     v0, v1, v2 = pts[tr[:, 0]], pts[tr[:, 1]], pts[tr[:, 2]]
@@ -3922,8 +3954,11 @@ def auto_paint_sculpt_from_baked_uv(
                 adj_full[a_i].append(b_i)
                 adj_full[b_i].append(a_i)
         visited = prot_eff.copy()
+        tri_c_all = pts[tr].mean(axis=1)
+        z0_all, z1_all = float(pts[:, 2].min()), float(pts[:, 2].max())
+        zn_all = (tri_c_all[:, 2] - z0_all) / max(1e-3, z1_all - z0_all)
         tot_area = max(1e-5, float(areas[~prot_eff].sum()))
-        min_speck_area = min(2.4, tot_area * 0.00024)
+        min_speck_area = min(9.5, tot_area * 0.00045)
         max_glint_area = min(18.0, tot_area * 0.00135)
         max_lowvis_island = min(28.0, tot_area * 0.0020)
         for s in range(len(tr)):
@@ -3959,9 +3994,32 @@ def auto_paint_sculpt_from_baked_uv(
                 and (comp_area < min(320.0, tot_area * 0.0085))
                 and (float(wp[comp].mean()) < 0.14)
             )
+            is_boot_white_glint = (
+                (ls == white_role_idx)
+                and (black_role_idx >= 0)
+                and (black_role_idx in b_cnt)
+                and (float(zn_all[comp].mean()) < 0.24)
+                and (comp_area < min(240.0, tot_area * 0.0070))
+                and (b_cnt[black_role_idx] >= 0.35 * sum(b_cnt.values()))
+            )
+            is_wb_mix_sliver = (
+                (ls != white_role_idx)
+                and (ls != black_role_idx)
+                and (comp_area < min(26.0, tot_area * 0.0010))
+                and (white_role_idx in b_cnt)
+                and (black_role_idx in b_cnt)
+                and (len(b_cnt) == 2)
+            )
             is_lowvis_stray = (comp_area < max_lowvis_island) and (float(vis_trust[comp].mean()) < 0.45)
-            if comp_area < min_speck_area or is_white_glint or is_spec_white_stray or is_lowvis_stray:
-                if (is_white_glint or is_spec_white_stray) and (black_role_idx in b_cnt):
+            if (
+                comp_area < min_speck_area
+                or is_white_glint
+                or is_spec_white_stray
+                or is_boot_white_glint
+                or is_wb_mix_sliver
+                or is_lowvis_stray
+            ):
+                if (is_white_glint or is_spec_white_stray or is_boot_white_glint) and (black_role_idx in b_cnt):
                     best_nb = black_role_idx
                 else:
                     best_nb = max(b_cnt.items(), key=lambda kv: kv[1])[0]
@@ -3982,6 +4040,10 @@ def auto_paint_sculpt_from_baked_uv(
         )
         if trimesh.Trimesh(vertices=r_pts, faces=r_tris, process=False).is_watertight:
             pts, tr, face_fils = r_pts, r_tris, r_fils
+
+    # Final post-fairing speckle sweep removes tiny shrunken slivers (e.g. 1.8 mm^2 flecks inside white trim)
+    if not np.any(prot_eff):
+        face_fils, _ = gap_fill_triangles(pts, tr, face_fils, max_area_mm2=8.5, max_tris=65)
 
     # Always unify connected Z=0 bed-contact sole caps so flat-bottom slicing never leaves zebra stripes
     face_fils = unify_bed_contact_soles(pts, tr, face_fils, protected_mask=prot_eff if len(prot_eff) == len(tr) else None)

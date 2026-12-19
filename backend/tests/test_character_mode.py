@@ -2214,6 +2214,83 @@ def test_dark_forest_green_overhang_guard_and_bed_sole_bevel_unification():
     assert np.all(unified[bottom_idx] == 4), f"Expected all Z=0 sole faces unified to wall slot 4, got {unified[bottom_idx]}"
 
 
+def test_strip_gray_bg_rim_removes_background_halo():
+    """Regression test: `_strip_gray_bg_rim` in `tex_painter._WORKER_SCRIPT` must replace medium-gray
+    `[129, 129, 130]` background pixels outside the eroded `position_map` silhouette with foreground
+    colors so thin silhouette tips (curled boot toes) never bake white/gray halos."""
+    import numpy as np
+    from PIL import Image
+    from print_assist.ml.tex_painter import _WORKER_SCRIPT
+
+    start = _WORKER_SCRIPT.index("def _strip_gray_bg_rim(")
+    end = _WORKER_SCRIPT.index("\nproj_textures = []")
+    from scipy import ndimage as _ndi
+    ns = {"np": np, "Image": Image, "_ndi": _ndi}
+    exec(_WORKER_SCRIPT[start:end], ns)
+    strip_fn = ns["_strip_gray_bg_rim"]
+
+    v_arr = np.full((64, 64, 3), [129, 129, 130], dtype=np.uint8)
+    v_arr[20:44, 20:44] = [14, 14, 16]  # Solid black boot silhouette
+    v_arr[20:22, 20:44] = [129, 129, 130]  # Contaminated gray rim inside silhouette edge
+    p_arr = np.full((64, 64, 3), 255, dtype=np.uint8)
+    p_arr[20:44, 20:44] = [120, 80, 140]  # Position map foreground
+
+    out = np.asarray(strip_fn(Image.fromarray(v_arr), Image.fromarray(p_arr)))
+    assert int(out[0, 0].max()) < 25, f"Expected background corner replaced with black fg, got {out[0, 0]}"
+    assert int(out[20, 32].max()) < 25, f"Expected silhouette rim replaced with black fg, got {out[20, 32]}"
+
+
+def test_protruding_charcoal_nose_and_brow_beat_vivid_green():
+    """Regression test: desaturated protruding facial charcoal (`L=33, C=17, G/RB=1.10`) on the nose/brow
+    must score cheaper for Black than vivid Green (`Ck ~ 86`), while vivid green fur (`L=55, C=72`) stays Green."""
+    import numpy as np
+    from print_assist.geometry.mesh_paint import build_face_adjacency, compute_3d_uv_slot_costs
+
+    pts = np.array([
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [5.0, 10.0, 115.0],
+        [5.0, -10.0, 180.0],
+    ], dtype=np.float64)
+    tris = np.array([[0, 1, 2], [1, 3, 2]], dtype=np.int32)
+    f1, f2, _, _ = build_face_adjacency(pts, tris)
+    fn_front = np.array([[0.0, -0.85, -0.35], [0.0, -0.85, 0.20]], dtype=np.float64)
+    # Face 0: protruding desaturated charcoal nose [74, 89, 47] (zn ~ 0.638? force z via verts)
+    pts_n = np.array([
+        [0.0, -30.0, 114.0],
+        [10.0, -30.0, 114.0],
+        [5.0, -34.0, 116.0],
+        [5.0, 0.0, 0.0],
+        [5.0, 0.0, 180.0],
+    ], dtype=np.float64)
+    tris_n = np.array([[0, 1, 2], [0, 3, 1], [1, 4, 2]], dtype=np.int32)
+    f1_n, f2_n, _, _ = build_face_adjacency(pts_n, tris_n)
+    fn_n = np.array([[0.0, -0.85, -0.35], [0.0, -0.85, 0.0], [0.0, -0.85, 0.20]], dtype=np.float64)
+    samples = np.empty((3, 7, 3), dtype=np.float32)
+    samples[0] = [68.0, 82.0, 48.0]   # Charcoal olive nose tip (L~33, C~17, G/RB~1.21)
+    samples[1] = [48.0, 148.0, 22.0]  # Vivid green cheek fur (L~55, C~72, G/RB~3.08)
+    samples[2] = [68.0, 82.0, 48.0]   # Charcoal brow ridge
+    pal_rgb = np.array([
+        [251.0, 251.0, 238.0],  # 0: white
+        [74.0, 189.0, 18.0],    # 1: vivid green
+        [214.0, 29.0, 27.0],    # 2: red
+        [18.0, 18.0, 18.0],     # 3: black
+    ], dtype=np.float32)
+    roles = ["white", "hue_135", "hue_35", "black"]
+    z0 = np.zeros(3, dtype=np.float32)
+    h_fine = np.array([0.12, 0.0, 0.14], dtype=np.float32)
+    h_med = np.array([0.35, 0.0, 0.45], dtype=np.float32)
+    dp = np.array([0.10, 0.0, 0.45], dtype=np.float32)
+    fc, _, _ = compute_3d_uv_slot_costs(
+        pts_n, tris_n, fn_n, samples, pal_rgb, roles, f1_n, f2_n, z0, z0, dp,
+        has_2d_priors=True, h_fine=h_fine, h_med=h_med, vis_trust=np.ones(3, dtype=np.float32),
+    )
+    assert int(np.argmin(fc[0])) == 3, f"Expected protruding charcoal nose to pick Black (3), got costs={fc[0]}"
+    assert int(np.argmin(fc[1])) == 1, f"Expected vivid green fur to stay Green (1), got costs={fc[1]}"
+    assert int(np.argmin(fc[2])) == 3, f"Expected charcoal brow ridge to pick Black (3), got costs={fc[2]}"
+
+
+
 
 
 
