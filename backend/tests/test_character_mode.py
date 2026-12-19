@@ -2110,5 +2110,110 @@ def test_repair_to_manifold_welds_uv_seams_before_debris_drop():
     assert len(out_tm.faces) == len(sph.faces)
 
 
+def test_welded_seam_mesh_vertice_inpaint_fills_disconnected_uv_island():
+    """Regression test: `_mesh_vertice_inpaint` must weld split xatlas UV-seam vertices by 3D position
+    and rasterize full triangle interiors so a disconnected unseen UV island sharing 3D seam positions
+    with a lit island gets smoothly filled with zero exact `[0, 0, 0]` interior pixels."""
+    import sys
+    import types
+    import numpy as np
+    from print_assist.ml.tex_painter import _WORKER_SCRIPT
+
+    src_start = _WORKER_SCRIPT.index("def _rasterize_numpy(")
+    src_end = _WORKER_SCRIPT.index('emit("Preparing 3D UV unwrap"')
+    ns = {"np": np, "torch": types.SimpleNamespace(), "types": types, "sys": sys}
+    # Stub torch symbols referenced only at _cr_rasterize call time
+    exec(_WORKER_SCRIPT[src_start:src_end], ns)
+    inpaint_fn = ns["_mesh_vertice_inpaint"]
+
+    # Two adjacent 3D triangles sharing edge (1, 0, 0)-(1, 1, 0), but split into TWO disconnected UV islands
+    # (island A at u=[0.05..0.35] is fully lit green; island B at u=[0.65..0.95] is completely unseen [0,0,0]!)
+    vtx_pos = np.array([
+        [0.0, 0.5, 0.0],
+        [1.0, 0.5, 0.0],
+        [1.0, 1.5, 0.0],
+        # Duplicate 3D seam positions (split xatlas UV island B!)
+        [1.0, 0.5, 0.0],
+        [2.0, 0.5, 0.0],
+        [1.0, 1.5, 0.0],
+    ], dtype=np.float32)
+    pos_idx = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+    vtx_uv = np.array([
+        [0.05, 0.2],
+        [0.35, 0.2],
+        [0.35, 0.8],
+        [0.65, 0.2],
+        [0.95, 0.2],
+        [0.65, 0.8],
+    ], dtype=np.float32)
+    uv_idx = pos_idx.copy()
+
+    H = W = 64
+    tex = np.zeros((H, W, 3), dtype=np.float32)
+    msk = np.zeros((H, W), dtype=np.uint8)
+    # Paint ONLY island A green (0.20, 0.72, 0.08)
+    tex[10:55, 3:25] = np.array([0.20, 0.72, 0.08], dtype=np.float32)
+    msk[10:55, 3:25] = 255
+
+    new_tex, new_msk = inpaint_fn(tex, msk, vtx_pos, vtx_uv, pos_idx, uv_idx)
+    # Check interior pixel of unseen island B (u=0.72, v=0.35 -> x=45, y=41)
+    sample_b = new_tex[41, 45]
+    assert int(new_msk[41, 45]) == 255
+    assert float(sample_b[1]) > 0.60 and float(sample_b[0]) < 0.30, f"Expected green propagation across UV seam, got {sample_b}"
+
+
+def test_dark_forest_green_overhang_guard_and_bed_sole_bevel_unification():
+    """Regression test:
+    1. Shaded dark forest green fur (`[6, 33, 1]`) and unseen downward overhangs must prefer Green over Black.
+    2. `unify_bed_contact_soles` must unify both the flat `Z=0` sole cap AND lower sole bevel rim to the wall color.
+    """
+    import numpy as np
+    from print_assist.geometry.mesh_paint import (
+        build_face_adjacency,
+        compute_3d_uv_slot_costs,
+        unify_bed_contact_soles,
+    )
+
+    # 1. Dark forest green shadow [6, 33, 1] on downward overhang (zn=0.55, fn_z=-0.6)
+    pts = np.array([
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [5.0, 10.0, 10.0],
+        [5.0, -10.0, 100.0],
+    ], dtype=np.float64)
+    tris = np.array([[0, 1, 2], [1, 3, 2]], dtype=np.int32)
+    f1, f2, _, fn = build_face_adjacency(pts, tris)
+    fn_dn = np.array([[0.0, -0.4, -0.9], [0.0, -0.4, -0.9]], dtype=np.float64)
+    samples = np.full((2, 7, 3), [6.0, 33.0, 1.0], dtype=np.float32)
+    pal_rgb = np.array([
+        [250.0, 250.0, 240.0],  # 0: white
+        [74.0, 189.0, 18.0],    # 1: green
+        [214.0, 29.0, 27.0],    # 2: red
+        [18.0, 18.0, 18.0],     # 3: black
+    ], dtype=np.float32)
+    roles = ["white", "hue_135", "hue_25", "black"]
+    z0 = np.zeros(2, dtype=np.float32)
+    vis = np.array([0.08, 0.08], dtype=np.float32)
+    fc, _, _ = compute_3d_uv_slot_costs(
+        pts, tris, fn_dn, samples, pal_rgb, roles, f1, f2, z0, z0, z0,
+        has_2d_priors=False, vis_trust=vis,
+    )
+    assert int(np.argmin(fc[0])) == 1, f"Expected dark green overhang to pick Green (slot 1), got costs={fc[0]}"
+
+    # 2. Flat Z=0 sole + lower sole bevel rim must inherit dominant Black boot wall (slot 4) over stray Green (slot 2)
+    box = trimesh.creation.box(extents=[20.0, 20.0, 20.0])
+    box.apply_translation([0.0, 0.0, 10.0])  # Z in [0, 20]
+    bpts = np.asarray(box.vertices, dtype=np.float64)
+    btris = np.asarray(box.faces, dtype=np.int32)
+    bfn = np.asarray(box.face_normals, dtype=np.float64)
+    fils = np.full(len(btris), 4, dtype=np.int32)  # Walls are Black (slot 4)
+    bottom_idx = np.nonzero(bfn[:, 2] < -0.9)[0]
+    assert len(bottom_idx) > 0
+    fils[bottom_idx] = 2  # Corrupt flat Z=0 sole with Green zebra stripes!
+    unified = unify_bed_contact_soles(bpts, btris, fils)
+    assert np.all(unified[bottom_idx] == 4), f"Expected all Z=0 sole faces unified to wall slot 4, got {unified[bottom_idx]}"
+
+
+
 
 

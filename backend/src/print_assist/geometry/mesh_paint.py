@@ -3239,7 +3239,179 @@ def sample_lowfreq_2d_material_priors(
     has_w = w_sum > 1e-5
     gold_p[has_w] = g_acc[has_w] / w_sum[has_w]
     white_p[has_w] = w_acc[has_w] / w_sum[has_w]
+    # Diffuse 2D white/gold priors across unseen downward-facing overhangs (e.g. hat brim/collar undersides)
+    # along non-concave edges so convex fur rolls keep their material prior without leaking across valleys.
+    if np.any(~has_w) and np.any(has_w):
+        f1_p, f2_p, dots_p, _ = build_face_adjacency(points, tris)
+        if len(f1_p) > 0:
+            e_vec_p = tri_c[f2_p] - tri_c[f1_p]
+            e_dir_p = e_vec_p / np.maximum(np.linalg.norm(e_vec_p, axis=1, keepdims=True), 1e-9)
+            conc_p = np.einsum("ij,ij->i", fn[f1_p] - fn[f2_p], e_dir_p)
+            ang_p = np.degrees(np.arccos(np.clip(dots_p, -1.0, 1.0)))
+            ok_p = ~(((conc_p > 0.036) & (ang_p >= 5.5)) | (ang_p >= 58.0))
+            if np.any(ok_p):
+                ef1 = np.concatenate([f1_p[ok_p], f2_p[ok_p]])
+                ef2 = np.concatenate([f2_p[ok_p], f1_p[ok_p]])
+                known = has_w.copy()
+                for _ in range(24):
+                    need = (~known[ef1]) & known[ef2]
+                    if not np.any(need):
+                        break
+                    u, v = ef1[need], ef2[need]
+                    cnt = np.zeros(F, dtype=np.float32)
+                    w_s = np.zeros(F, dtype=np.float32)
+                    g_s = np.zeros(F, dtype=np.float32)
+                    np.add.at(cnt, u, 1.0)
+                    np.add.at(w_s, u, white_p[v])
+                    np.add.at(g_s, u, gold_p[v])
+                    upd = cnt > 0.0
+                    white_p[upd] = w_s[upd] / cnt[upd]
+                    gold_p[upd] = g_s[upd] / cnt[upd]
+                    known[upd] = True
     return gold_p, white_p, dark_p
+
+
+def compute_3d_visibility_trust(
+    points: np.ndarray,
+    tris: np.ndarray,
+    fn: np.ndarray,
+) -> np.ndarray:
+    """Compute per-triangle 3D baking visibility confidence in `[0.04, 1.0]` across the 5 non-bottom
+    Hunyuan3D-Paint cameras (`front`, `left`, `back`, `right`, `top`) plus the flat `Z=0` sole plane.
+    """
+    F = len(tris)
+    if F == 0:
+        return np.zeros(0, dtype=np.float32)
+
+    pts = np.asarray(points, dtype=np.float64)
+    tr = np.asarray(tris, dtype=np.int32)
+    tri_c = pts[tr].mean(axis=1)
+    bmin = pts.min(axis=0)
+    bmax = pts.max(axis=0)
+    span = np.maximum(bmax - bmin, 1e-4)
+    diag_mm = float(np.linalg.norm(span))
+    z_tol = 0.025 * diag_mm
+    zn = (tri_c[:, 2] - float(bmin[2])) / float(span[2])
+
+    # Match the 5 non-bottom Hunyuan3D-Paint camera axes in Z-up space (`front` faces -Y -> fwd = +Y)
+    cams = [
+        (np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, -1.0]), np.array([0.0, 1.0, 0.0])),   # front
+        (np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, -1.0]), np.array([-1.0, 0.0, 0.0])),  # left
+        (np.array([-1.0, 0.0, 0.0]), np.array([0.0, 0.0, -1.0]), np.array([0.0, -1.0, 0.0])), # back
+        (np.array([0.0, -1.0, 0.0]), np.array([0.0, 0.0, -1.0]), np.array([1.0, 0.0, 0.0])),  # right
+        (np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, -1.0])),   # top
+    ]
+    S_z = 256
+    pad = 8.0
+    max_cos = np.zeros(F, dtype=np.float32)
+
+    for u_ax, v_ax, fwd_ax in cams:
+        u_v = pts @ u_ax
+        v_v = pts @ v_ax
+        d_v = pts @ fwd_ax
+        u0, u1 = float(u_v.min()), float(u_v.max())
+        v0, v1 = float(v_v.min()), float(v_v.max())
+        sc = (S_z - 2.0 * pad) / max(1e-5, max(u1 - u0, v1 - v0))
+        u_mid, v_mid = 0.5 * (u0 + u1), 0.5 * (v0 + v1)
+        u_px = S_z * 0.5 + (u_v - u_mid) * sc
+        v_px = S_z * 0.5 + (v_v - v_mid) * sc
+        _, zbuf = _rasterize_faces_and_depth(u_px, v_px, d_v, tr, S_z, S_z)
+
+        px = np.clip(np.rint(S_z * 0.5 + (tri_c @ u_ax - u_mid) * sc).astype(np.int32), 0, S_z - 1)
+        py = np.clip(np.rint(S_z * 0.5 + (tri_c @ v_ax - v_mid) * sc).astype(np.int32), 0, S_z - 1)
+        depth_c = tri_c @ fwd_ax
+        unoccluded = depth_c <= (zbuf[py, px] + z_tol)
+        facing = np.maximum(0.0, -(fn @ fwd_ax)).astype(np.float32)
+        vis_cos = np.where(unoccluded, facing, 0.0)
+        max_cos = np.maximum(max_cos, vis_cos)
+
+    vis_trust = (np.clip((max_cos - 0.36) / 0.32, 0.04, 1.0) ** 1.8).astype(np.float32)
+    flat_sole = (zn <= 0.02) & (fn[:, 2] < -0.8)
+    vis_trust[flat_sole] = 1.0
+    return vis_trust
+
+
+def unify_bed_contact_soles(
+    points: np.ndarray,
+    tris: np.ndarray,
+    face_filaments: np.ndarray,
+    *,
+    protected_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Force each connected flat `Z=0` bed-contact pad (`z_max <= z_min + 0.18 mm, fn_z <= -0.85`)
+    to inherit the area-weighted majority filament of its attached lower perimeter wall
+    (`0.15 mm < z <= 4.5 mm`, within 3 adjacency hops). Eliminates flat-bottom slice zebra stripes.
+    """
+    out = np.asarray(face_filaments, dtype=np.int32).copy()
+    F = len(tris)
+    if F == 0:
+        return out
+    pts = np.asarray(points, dtype=np.float64)
+    tr = np.asarray(tris, dtype=np.int32)
+    prot = np.zeros(F, dtype=bool) if protected_mask is None else np.asarray(protected_mask, dtype=bool)
+
+    v0, v1, v2 = pts[tr[:, 0]], pts[tr[:, 1]], pts[tr[:, 2]]
+    cross = np.cross(v1 - v0, v2 - v0)
+    dbl_area = np.linalg.norm(cross, axis=1)
+    areas = 0.5 * dbl_area
+    fn_z = np.divide(cross[:, 2], np.maximum(dbl_area, 1e-12))
+
+    z_min = float(pts[:, 2].min())
+    tri_z_max = pts[tr, 2].max(axis=1)
+    tri_cz = pts[tr, 2].mean(axis=1)
+    is_flat_sole = (tri_z_max <= z_min + 0.25) & (fn_z <= -0.75) & (~prot)
+    if not np.any(is_flat_sole):
+        return out
+    is_sole_bevel = (tri_z_max <= z_min + 2.2) & (fn_z <= -0.15) & (~prot)
+
+    f1, f2, _, _ = build_face_adjacency(pts, tr)
+    if len(f1) == 0:
+        return out
+    adj: list[list[int]] = [[] for _ in range(F)]
+    for a_i, b_i in zip(f1.tolist(), f2.tolist()):
+        adj[a_i].append(b_i)
+        adj[b_i].append(a_i)
+
+    visited = np.zeros(F, dtype=bool)
+    for start in np.nonzero(is_flat_sole)[0].tolist():
+        if visited[start]:
+            continue
+        pad = [start]
+        visited[start] = True
+        dq = deque([start])
+        # Flood-grow from flat Z=0 pad across attached downward-facing lower-sole bevel rim
+        while dq:
+            u = dq.popleft()
+            for nb in adj[u]:
+                if not visited[nb] and (is_flat_sole[nb] or is_sole_bevel[nb]):
+                    visited[nb] = True
+                    pad.append(nb)
+                    dq.append(nb)
+
+        # BFS up to 4 adjacency hops from the pad border to gather its vertical boot/base wall above the bevel
+        in_pad = set(pad)
+        seen_hop = set(pad)
+        frontier = list(pad)
+        wall_area: dict[int, float] = {}
+        for _ in range(4):
+            nxt_frontier: list[int] = []
+            for u in frontier:
+                for nb in adj[u]:
+                    if nb in seen_hop:
+                        continue
+                    seen_hop.add(nb)
+                    if (nb not in in_pad) and (not prot[nb]) and (z_min + 1.8 < tri_cz[nb] <= z_min + 9.0) and (fn_z[nb] > -0.20):
+                        sl = int(out[nb])
+                        wall_area[sl] = wall_area.get(sl, 0.0) + float(areas[nb])
+                    if not prot[nb]:
+                        nxt_frontier.append(nb)
+            frontier = nxt_frontier
+            if not frontier:
+                break
+        if wall_area:
+            dom_slot = max(wall_area.items(), key=lambda kv: kv[1])[0]
+            out[pad] = dom_slot
+    return out
 
 
 def compute_3d_uv_slot_costs(
@@ -3255,6 +3427,8 @@ def compute_3d_uv_slot_costs(
     white_prior: np.ndarray,
     dark_brow_prior: np.ndarray,
     has_2d_priors: bool = True,
+    h_fine: np.ndarray | None = None,
+    vis_trust: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute per-triangle `[F, K]` costs, `[F, 7]` sample argmins, and calibrated face Lab `[F, 3]`."""
     F = len(tris)
@@ -3291,7 +3465,7 @@ def compute_3d_uv_slot_costs(
     conc_e = np.einsum("ij,ij->i", fn[f1] - fn[f2], e_dir_f) if len(f1) else np.zeros(0, dtype=np.float32)
     dots_e = np.clip(np.einsum("ij,ij->i", fn[f1], fn[f2]), -1.0, 1.0) if len(f1) else np.zeros(0, dtype=np.float32)
     ang_e = np.degrees(np.arccos(dots_e))
-    is_groove_e = ((conc_e > 0.040) & (ang_e >= 5.5)) | (ang_e >= 30.0)
+    is_groove_e = ((conc_e > 0.036) & (ang_e >= 5.5)) | ((conc_e > -0.005) & (ang_e >= 28.0)) | (ang_e >= 58.0)
 
     smooth_adj: list[list[int]] = [[] for _ in range(F)]
     for idx_e, (a_i, b_i) in enumerate(zip(f1.tolist(), f2.tolist())):
@@ -3305,7 +3479,9 @@ def compute_3d_uv_slot_costs(
 
     not_gold_zone_f = (not has_2d_priors) | (gold_prior <= 0.08) | (white_prior >= gold_prior * 1.45)
     pure_white_seed = not_gold_zone_f & (Lf > 75.0) & (Cf < 14.5) & (np.abs(af) < 7.5)
-    white_medium = not_gold_zone_f & (Lf_raw > 46.0) & (Cf_raw < 32.0) & (np.abs(af_raw) < 10.5)
+    if has_2d_priors:
+        pure_white_seed = pure_white_seed & (white_prior >= 0.15)
+    white_medium = not_gold_zone_f & (Lf_raw > 45.0) & (Cf_raw < 35.0) & (np.abs(af_raw) < 11.5)
     conn_white = np.zeros(F, dtype=bool)
     if np.any(pure_white_seed):
         seeds = np.nonzero(pure_white_seed)[0]
@@ -3325,12 +3501,37 @@ def compute_3d_uv_slot_costs(
     Rs, Gs, Bs = s_rgb_flat[:, 0], s_rgb_flat[:, 1], s_rgb_flat[:, 2]
     gb_max = np.maximum(Gs, Bs)
     is_dark_burgundy = (Rs >= 18.0) & ((Rs - gb_max) >= 13.0) & (Rs >= 1.95 * np.maximum(gb_max, 1.0))
+    rb_max = np.maximum(Rs, Bs)
+    is_dark_forest_green = (Gs >= 14.0) & ((Gs - rb_max) >= 7.5) & (Gs >= 1.92 * np.maximum(rb_max, 1.0))
 
     z0, z1 = float(points[:, 2].min()), float(points[:, 2].max())
     zn_s = np.repeat((tri_c_f[:, 2] - z0) / max(1e-3, z1 - z0), 7)
-    is_brow_arch_s = has_2d_priors & (zn_s >= 0.65) & (zn_s <= 0.77) & (dark_p_s >= 0.22) & (Ls < 37.0) & (~conn_w_s) & (~is_dark_burgundy)
-    jet_black_s = (Ls < 18.0) & (Cs < 20.0) & (~is_dark_burgundy)
-    charcoal_s = ((~conn_w_s) & (~is_dark_burgundy) & (Ls < 23.5) & (as_ < 13.0) & (as_ > -26.0)) | is_brow_arch_s
+    fn_y_s = np.repeat(fn[:, 1], 7)
+    fn_z_s = np.repeat(fn[:, 2], 7)
+    hf_s = np.repeat(h_fine, 7) if h_fine is not None else np.zeros_like(zn_s)
+    vis_s = np.repeat(vis_trust, 7) if vis_trust is not None else np.ones_like(zn_s)
+
+    in_waist_belt_s = (zn_s >= 0.26) & (zn_s <= 0.37) & (Cs < 12.0) & (np.abs(fn_z_s) < 0.45)
+    is_overhang_unseen = (zn_s > 0.14) & ((vis_s < 0.30) | (fn_z_s < -0.32)) & (~in_waist_belt_s)
+
+    is_brow_arch_s = (
+        has_2d_priors
+        & ((zn_s >= 0.688) | ((zn_s >= 0.668) & (hf_s > 0.025)))
+        & (zn_s <= 0.77)
+        & (fn_y_s < -0.25)
+        & (fn_z_s > -0.40)
+        & (dark_p_s >= 0.24)
+        & (Ls < 41.0)
+        & (~conn_w_s)
+        & (~is_dark_burgundy)
+        & (~is_dark_forest_green)
+    )
+    jet_black_s = (Ls < 18.0) & (Cs < 20.0) & (~is_dark_burgundy) & (~is_dark_forest_green)
+    charcoal_s = (
+        ((~conn_w_s) & (~is_dark_burgundy) & (~is_dark_forest_green) & (~is_overhang_unseen) & (Ls < 23.5) & (as_ < 13.0) & (as_ > -26.0))
+        | is_brow_arch_s
+    )
+    black_boost_s = (jet_black_s | charcoal_s) & (~is_overhang_unseen)
 
     pal_lab = rgb_to_lab(pal_rgb)
     s_costs = np.zeros((len(Ls), K), dtype=np.float32)
@@ -3344,24 +3545,29 @@ def compute_3d_uv_slot_costs(
             c = Ls * 1.15 + np.maximum(0.0, Cs - 14.0) * 2.3
             c = np.where((Ls > 42.0) & (~is_brow_arch_s), c + 95.0, c)
             c = np.where(is_dark_burgundy | (as_ >= 14.0), c + 95.0, c)
+            c = np.where(is_dark_forest_green, c + 90.0, c)
             c = np.where((Cs > 31.0) & (~is_brow_arch_s), c + 90.0, c)
             c = np.where(conn_w_s, c + 95.0, c)
+            c = np.where(is_overhang_unseen, c + 52.0 * (1.0 - vis_s), c)
             if has_2d_priors:
                 c = np.where(gold_p_s > 0.10, c + 78.0, c)
-                c = np.where((jet_black_s | charcoal_s) & (gold_p_s <= 0.10), np.minimum(c * 0.25, 6.0), c)
+                c = np.where(black_boost_s & (gold_p_s <= 0.10), np.minimum(c * 0.25, 6.0), c)
             else:
-                c = np.where(jet_black_s | charcoal_s, np.minimum(c * 0.25, 6.0), c)
+                c = np.where(black_boost_s, np.minimum(c * 0.25, 6.0), c)
             s_costs[:, k] = c.astype(np.float32)
         elif role == "white":
             c = np.abs(90.0 - Ls) * 0.48 + np.maximum(0.0, Cs - 8.0) * 2.25 + np.maximum(0.0, np.abs(as_) - 6.5) * 2.5
-            c = np.where((Ls < 48.0) | (Cs > 20.0) | (np.abs(as_) > 12.0) | jet_black_s | charcoal_s | is_dark_burgundy, c + 95.0, c)
+            c = np.where((Ls < 48.0) | (Cs > 20.0) | (np.abs(as_) > 12.0) | black_boost_s | is_dark_burgundy, c + 95.0, c)
+            c = np.where(is_dark_forest_green, c + 90.0, c)
             if has_2d_priors:
                 c = np.where((~conn_w_s) & (gold_p_s > 0.06), c + 68.0, c)
+                c = np.where((~conn_w_s) & (white_p_s < 0.10), c + 72.0, c)
             c = np.where(conn_w_s, np.minimum(c * 0.24, 7.5), c)
             s_costs[:, k] = c.astype(np.float32)
         else:
             is_gold = (bk > 18.0) and (abs(ak) < 22.0) and (Ck >= 22.0)
             is_red_slot = (ak > 28.0) and (not is_gold)
+            is_green_slot = (ak < -18.0) and (not is_gold)
             if is_gold:
                 gold_slots.append(k)
             ux_k, uy_k = ak / max(Ck, 1e-4), bk / max(Ck, 1e-4)
@@ -3371,16 +3577,23 @@ def compute_3d_uv_slot_costs(
             scale_c = np.clip(Cs / max(Ck, 14.0), 0.25, 1.15)
             ab_dist = np.hypot(as_ - ak * scale_c, bs - bk * scale_c) * 0.48
             l_diff = Ls - Lk
-            dark_floor_pen = np.zeros_like(Ls) if is_red_slot else (np.maximum(0.0, 21.0 - Ls) * 2.2)
+            if is_red_slot:
+                dark_floor_pen = np.zeros_like(Ls)
+            elif is_green_slot:
+                dark_floor_pen = np.where(is_dark_forest_green, 0.0, np.maximum(0.0, 21.0 - Ls) * 2.2)
+            else:
+                dark_floor_pen = np.maximum(0.0, 21.0 - Ls) * 2.2
             l_dist = np.where(l_diff < 0.0, (-l_diff) * 0.08, l_diff * 0.22) + dark_floor_pen
             min_c_req = 13.0 if is_gold else min(13.5, Ck * 0.32)
             low_c_pen = np.maximum(0.0, min_c_req - Cs) * (2.6 if is_gold else 3.8)
             c = hue_pen + ab_dist + l_dist + low_c_pen
             if is_red_slot:
                 c = np.where(is_dark_burgundy, np.minimum(c, 12.0), c)
-            c = np.where(jet_black_s | charcoal_s, c + 78.0, c)
+            if is_green_slot:
+                c = np.where(is_dark_forest_green, np.minimum(c, 12.0), c)
+            c = np.where(black_boost_s, c + 78.0, c)
             if is_gold:
-                c = np.where(conn_w_s | is_dark_burgundy, c + 95.0, c)
+                c = np.where(conn_w_s | is_dark_burgundy | is_dark_forest_green, c + 95.0, c)
                 if has_2d_priors:
                     c = np.where(gold_p_s < 0.10, c + 95.0, c)
                     c = np.where(is_2d_gold_zone & (np.abs(as_raw) < 11.5) & (bs_raw > 12.0) & (Ls_raw > 42.0), c * 0.38, c)
@@ -3619,8 +3832,10 @@ def auto_paint_sculpt_from_baked_uv(
             np.zeros(len(tr), dtype=np.float32),
         )
         s7, dist_mm_s = sampler.sample_triangles_7pt(pts, tr)
+        hf_s, _, _, _, _ = _compute_3d_surface_relief(pts, tr, f1_s, f2_s, fn_s)
+        vt_s = compute_3d_visibility_trust(pts, tr, fn_s)
         fc_s, s_lbls, _ = compute_3d_uv_slot_costs(
-            pts, tr, fn_s, s7, pal_rgb, roles, f1_s, f2_s, gp_s, wp_s, dp_s, has_2d_priors=has_2d
+            pts, tr, fn_s, s7, pal_rgb, roles, f1_s, f2_s, gp_s, wp_s, dp_s, has_2d_priors=has_2d, h_fine=hf_s, vis_trust=vt_s
         )
         f_lbl = np.argmin(fc_s, axis=1)
         near_skin_s = (~prot) & (dist_mm_s <= 1.2)
@@ -3654,15 +3869,17 @@ def auto_paint_sculpt_from_baked_uv(
     )
     s7_final, dist_mm_final = sampler.sample_triangles_7pt(pts, tr)
     prot_eff = prot & (dist_mm_final > 0.65)
+    h_fine_final, _, _, _, _ = _compute_3d_surface_relief(pts, tr, f1, f2, fn)
+    vis_trust = compute_3d_visibility_trust(pts, tr, fn)
     face_costs, _, face_lab_cal = compute_3d_uv_slot_costs(
-        pts, tr, fn, s7_final, pal_rgb, roles, f1, f2, gp, wp, dp, has_2d_priors=has_2d
+        pts, tr, fn, s7_final, pal_rgb, roles, f1, f2, gp, wp, dp, has_2d_priors=has_2d, h_fine=h_fine_final, vis_trust=vis_trust
     )
 
     v0, v1, v2 = pts[tr[:, 0]], pts[tr[:, 1]], pts[tr[:, 2]]
     areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
     med_area = max(1e-5, float(np.median(areas)))
     area_factor = np.clip(areas / med_area, 0.15, 4.0).astype(np.float32)
-    weighted_data = face_costs * area_factor[:, None]
+    weighted_data = face_costs * area_factor[:, None] * vis_trust[:, None]
 
     if len(f1) > 0:
         tri_c = pts[tr].mean(axis=1)
@@ -3673,10 +3890,12 @@ def auto_paint_sculpt_from_baked_uv(
         ang_deg = np.degrees(np.arccos(np.clip(dots, -1.0, 1.0)))
         d_lab = np.linalg.norm(face_lab_cal[f1] - face_lab_cal[f2], axis=1)
         contrast_factor = np.clip(0.14 + 0.86 * np.exp(-((d_lab / 32.0) ** 2)), 0.14, 1.0)
+        low_vis_edge = np.minimum(vis_trust[f1], vis_trust[f2]) < 0.35
+        contrast_factor = np.where(low_vis_edge, 1.0, contrast_factor)
         groove_factor = np.where(
             (concavity > 0.036) & (ang_deg >= 5.0),
-            0.09,
-            np.where(ang_deg >= 25.0, 0.16, 1.0),
+            0.07,
+            np.where(((concavity > -0.005) & (ang_deg >= 25.0)) | (ang_deg >= 58.0), 0.16, 1.0),
         )
         med_elen = max(1e-4, float(np.median(e_dist)))
         len_factor = np.clip(e_dist / med_elen, 0.25, 2.8)
@@ -3686,7 +3905,7 @@ def auto_paint_sculpt_from_baked_uv(
 
     labels = alpha_expansion_graph_cut(weighted_data, f1, f2, edge_w, protected_mask=prot_eff, max_sweeps=3)
 
-    # Morphological gap/speckle cleanup + specular highlight glint absorption
+    # Morphological gap/speckle cleanup + specular highlight glint absorption + low-visibility stray island removal
     if len(f1) > 0:
         adj_full: list[list[int]] = [[] for _ in range(len(tr))]
         for a_i, b_i in zip(f1.tolist(), f2.tolist()):
@@ -3697,6 +3916,7 @@ def auto_paint_sculpt_from_baked_uv(
         tot_area = max(1e-5, float(areas[~prot_eff].sum()))
         min_speck_area = min(2.4, tot_area * 0.00024)
         max_glint_area = min(18.0, tot_area * 0.00135)
+        max_lowvis_island = min(28.0, tot_area * 0.0020)
         for s in range(len(tr)):
             if visited[s]:
                 continue
@@ -3724,7 +3944,14 @@ def auto_paint_sculpt_from_baked_uv(
                 and (comp_area < max_glint_area)
                 and ((len(b_cnt) == 1) or (black_role_idx in b_cnt))
             )
-            if comp_area < min_speck_area or is_white_glint:
+            is_spec_white_stray = (
+                has_2d
+                and (ls == white_role_idx)
+                and (comp_area < min(320.0, tot_area * 0.0085))
+                and (float(wp[comp].mean()) < 0.14)
+            )
+            is_lowvis_stray = (comp_area < max_lowvis_island) and (float(vis_trust[comp].mean()) < 0.45)
+            if comp_area < min_speck_area or is_white_glint or is_spec_white_stray or is_lowvis_stray:
                 best_nb = max(b_cnt.items(), key=lambda kv: kv[1])[0]
                 labels[comp] = best_nb
 
@@ -3743,6 +3970,9 @@ def auto_paint_sculpt_from_baked_uv(
         )
         if trimesh.Trimesh(vertices=r_pts, faces=r_tris, process=False).is_watertight:
             pts, tr, face_fils = r_pts, r_tris, r_fils
+
+    # Always unify connected Z=0 bed-contact sole caps so flat-bottom slicing never leaves zebra stripes
+    face_fils = unify_bed_contact_soles(pts, tr, face_fils, protected_mask=prot_eff if len(prot_eff) == len(tr) else None)
 
     notes = ["3D geometry-locked UV graph-cut"] + [f"Slot {s} {palette[s]}" for s in sorted(palette)]
     return pts, tr, face_fils, palette, notes

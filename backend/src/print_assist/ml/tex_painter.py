@@ -417,36 +417,107 @@ def _mesh_vertice_inpaint(texture, mask, vtx_pos, vtx_uv, pos_idx, uv_idx, metho
     new_msk = msk.copy()
     if n_v == 0 or len(pidx) == 0:
         return new_tex, new_msk
+    # Weld split xatlas UV-seam vertices by quantized 3D position so harmonic propagation crosses
+    # every UV island seam across the watertight 3D surface instead of leaving unseen islands [0,0,0].
+    _, weld_inv = np.unique(np.round(vpos, 5), axis=0, return_inverse=True)
+    weld_inv = weld_inv.astype(np.int32)
+    n_w = int(weld_inv.max()) + 1 if len(weld_inv) > 0 else 0
+    pidx_w = weld_inv[pidx]
+    pos_flat_w = pidx_w.reshape(-1)
+    w_pos = np.zeros((n_w, 3), dtype=np.float32)
+    w_pos[weld_inv] = vpos
+
     uv_flat = uidx.reshape(-1)
-    pos_flat = pidx.reshape(-1)
     uv_v = np.clip(np.rint(vuv[uv_flat, 0] * (W - 1)).astype(np.int32), 0, W - 1)
     uv_u = np.clip(np.rint((1.0 - vuv[uv_flat, 1]) * (H - 1)).astype(np.int32), 0, H - 1)
-    vtx_mask = np.zeros(n_v, dtype=bool)
-    vtx_color = np.zeros((n_v, C), dtype=np.float32)
+    vtx_mask = np.zeros(n_w, dtype=bool)
+    vtx_color = np.zeros((n_w, C), dtype=np.float32)
     valid_hit = msk[uv_u, uv_v] > 0
     if np.any(valid_hit):
-        vh_pos = pos_flat[valid_hit]
-        vtx_mask[vh_pos] = True
-        vtx_color[vh_pos] = tex[uv_u[valid_hit], uv_v[valid_hit]]
-    e_src = np.concatenate([pidx[:, 0], pidx[:, 1], pidx[:, 2], pidx[:, 1], pidx[:, 2], pidx[:, 0]])
-    e_dst = np.concatenate([pidx[:, 1], pidx[:, 2], pidx[:, 0], pidx[:, 0], pidx[:, 1], pidx[:, 2]])
-    dist = np.linalg.norm(vpos[e_src] - vpos[e_dst], axis=1)
+        vh_pos = pos_flat_w[valid_hit]
+        c_acc = np.zeros((n_w, C), dtype=np.float32)
+        cnt_acc = np.zeros(n_w, dtype=np.float32)
+        np.add.at(c_acc, vh_pos, tex[uv_u[valid_hit], uv_v[valid_hit]])
+        np.add.at(cnt_acc, vh_pos, 1.0)
+        has_hit = cnt_acc > 0.0
+        vtx_color[has_hit] = c_acc[has_hit] / cnt_acc[has_hit, None]
+        vtx_mask[has_hit] = True
+
+    e_src = np.concatenate([pidx_w[:, 0], pidx_w[:, 1], pidx_w[:, 2], pidx_w[:, 1], pidx_w[:, 2], pidx_w[:, 0]])
+    e_dst = np.concatenate([pidx_w[:, 1], pidx_w[:, 2], pidx_w[:, 0], pidx_w[:, 0], pidx_w[:, 1], pidx_w[:, 2]])
+    dist = np.linalg.norm(w_pos[e_src] - w_pos[e_dst], axis=1)
     e_w = (1.0 / np.maximum(dist, 1e-4)) ** 2
-    for _ in range(120):
+    if np.any(vtx_mask):
+        y_vals = w_pos[:, 1]
+        y_min, y_max = float(y_vals.min()), float(y_vals.max())
+        above_sole = y_vals > (y_min + 0.12 * max(1e-4, y_max - y_min))
+        is_bright = vtx_mask & (vtx_color.max(axis=1) > 0.18)
+        has_bright_nb = np.zeros(n_w, dtype=bool)
+        if np.any(is_bright):
+            has_bright_nb[e_src[is_bright[e_dst]]] = True
+        ao_outlier = vtx_mask & above_sole & (vtx_color.max(axis=1) < 0.07) & has_bright_nb
+        if np.any(ao_outlier):
+            vtx_mask[ao_outlier] = False
+    initial_vtx_mask = vtx_mask.copy()
+    for _ in range(160):
         need = (~vtx_mask[e_src]) & vtx_mask[e_dst]
         if not np.any(need):
             break
         u, v, w = e_src[need], e_dst[need], e_w[need]
-        w_sum = np.zeros(n_v, dtype=np.float32)
-        c_sum = np.zeros((n_v, C), dtype=np.float32)
+        w_sum = np.zeros(n_w, dtype=np.float32)
+        c_sum = np.zeros((n_w, C), dtype=np.float32)
         np.add.at(w_sum, u, w)
         np.add.at(c_sum, u, vtx_color[v] * w[:, None])
         filled = w_sum > 0.0
         vtx_color[filled] = c_sum[filled] / w_sum[filled, None]
         vtx_mask[filled] = True
-    colored_corner = vtx_mask[pos_flat]
+    # 2 light Laplacian smoothing passes ONLY on newly filled unseen vertices for smooth seam transitions
+    unseen_filled = (~initial_vtx_mask) & vtx_mask
+    if np.any(unseen_filled):
+        sm_edge = unseen_filled[e_src] & vtx_mask[e_dst]
+        if np.any(sm_edge):
+            su, sv, sw = e_src[sm_edge], e_dst[sm_edge], e_w[sm_edge]
+            for _ in range(2):
+                w_sum = np.zeros(n_w, dtype=np.float32)
+                c_sum = np.zeros((n_w, C), dtype=np.float32)
+                np.add.at(w_sum, su, sw)
+                np.add.at(c_sum, su, vtx_color[sv] * sw[:, None])
+                upd = w_sum > 0.0
+                vtx_color[upd] = 0.45 * vtx_color[upd] + 0.55 * (c_sum[upd] / w_sum[upd, None])
+    # Full-triangle UV interior rasterization so unseen UV islands never fall through to [0,0,0]
+    # and bleed across neighboring xatlas islands during cv2.inpaint.
+    if len(vuv) > 0 and len(uidx) > 0:
+        uv_clip = np.zeros((len(vuv), 4), dtype=np.float32)
+        uv_clip[:, 0] = vuv[:, 0] * 2.0 - 1.0
+        uv_clip[:, 1] = (1.0 - vuv[:, 1]) * 2.0 - 1.0
+        uv_clip[:, 3] = 1.0
+        uv_fidx, uv_bary = _rasterize_numpy(uv_clip, uidx, H, W)
+        fill_y, fill_x = np.nonzero((uv_fidx > 0) & (msk == 0))
+        if len(fill_y) > 0:
+            f_ids = uv_fidx[fill_y, fill_x] - 1
+            b0 = uv_bary[fill_y, fill_x, 0:1]
+            b1 = uv_bary[fill_y, fill_x, 1:2]
+            b2 = uv_bary[fill_y, fill_x, 2:3]
+            tri_ok = vtx_mask[pidx_w[f_ids, 0]] | vtx_mask[pidx_w[f_ids, 1]] | vtx_mask[pidx_w[f_ids, 2]]
+            if np.any(tri_ok):
+                fy, fx, f_ok = fill_y[tri_ok], fill_x[tri_ok], f_ids[tri_ok]
+                b0k, b1k, b2k = b0[tri_ok], b1[tri_ok], b2[tri_ok]
+                p0, p1, p2 = pidx_w[f_ok, 0], pidx_w[f_ok, 1], pidx_w[f_ok, 2]
+                c_interp = b0k * vtx_color[p0] + b1k * vtx_color[p1] + b2k * vtx_color[p2]
+                new_tex[fy, fx] = c_interp
+                new_msk[fy, fx] = 255
+        # Stamp triangle UV centroids for sub-pixel UV slivers whose bbox misses pixel centers
+        c_uv = vuv[uidx].mean(axis=1)
+        cu_c = np.clip(np.rint(c_uv[:, 0] * (W - 1)).astype(np.int32), 0, W - 1)
+        cv_c = np.clip(np.rint((1.0 - c_uv[:, 1]) * (H - 1)).astype(np.int32), 0, H - 1)
+        tri_c_ok = (vtx_mask[pidx_w[:, 0]] | vtx_mask[pidx_w[:, 1]] | vtx_mask[pidx_w[:, 2]]) & (new_msk[cv_c, cu_c] == 0)
+        if np.any(tri_c_ok):
+            t_col = (vtx_color[pidx_w[tri_c_ok, 0]] + vtx_color[pidx_w[tri_c_ok, 1]] + vtx_color[pidx_w[tri_c_ok, 2]]) / 3.0
+            new_tex[cv_c[tri_c_ok], cu_c[tri_c_ok]] = t_col
+            new_msk[cv_c[tri_c_ok], cu_c[tri_c_ok]] = 255
+    colored_corner = vtx_mask[pos_flat_w] & (new_msk[uv_u, uv_v] == 0)
     if np.any(colored_corner):
-        cu, cv, cp = uv_u[colored_corner], uv_v[colored_corner], pos_flat[colored_corner]
+        cu, cv, cp = uv_u[colored_corner], uv_v[colored_corner], pos_flat_w[colored_corner]
         new_tex[cu, cv] = vtx_color[cp]
         new_msk[cu, cv] = 255
     return new_tex, new_msk
@@ -688,7 +759,8 @@ if debug_dir:
 
 emit("Baking 3D UV texture", 82, "Projecting 6 views onto 3D UV atlas…")
 renderer.set_default_render_resolution(bake_size)
-renderer.bake_unreliable_kernel_size = int((2 / 512) * bake_size)
+renderer.bake_angle_thres = 68
+renderer.bake_unreliable_kernel_size = int((4 / 512) * bake_size)
 
 # Restrict bottom (-90°) camera strictly to the bottom 5.5% foot/base plane so upward-looking ambient occlusion
 # never bakes black shadows into chins, underarms, coat hems, or crotches (`uv_inpaint` fills unseen overhangs smoothly!).

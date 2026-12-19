@@ -2690,6 +2690,7 @@ def prepare_print_mesh(
         refine_color_boundaries_watertight,
         sample_mesh_face_rgb,
         transfer_face_rgb_to_target,
+        unify_bed_contact_soles,
     )
 
     raw_parts, meta = load_raw_parts(raw_path)
@@ -3026,6 +3027,9 @@ def prepare_print_mesh(
         r_tm = trimesh.Trimesh(vertices=r_pts, faces=r_tris, process=False)
         if r_tm.is_watertight:
             final_pts, final_tris, face_filaments, final_tm = r_pts, r_tris, r_fils, r_tm
+        face_filaments = unify_bed_contact_soles(
+            final_pts, final_tris, face_filaments, protected_mask=prot_mask if len(prot_mask) == len(final_tris) else None
+        )
         notes.append(f"quantized 3D baked texture into {len(palette)}-color MMU3 paint with smooth isoline borders ({', '.join(q_notes)})")
 
     # 1b. 4-View Albedo-Normalized, Valley-Snapped 3D Auto-Painter (projects Front/Back/Left/Right concept views
@@ -3066,6 +3070,9 @@ def prepare_print_mesh(
             r_tm = trimesh.Trimesh(vertices=r_pts, faces=r_tris, process=False)
             if r_tm.is_watertight:
                 final_pts, final_tris, face_filaments, final_tm = r_pts, r_tris, r_fils, r_tm
+            face_filaments = unify_bed_contact_soles(
+                final_pts, final_tris, face_filaments, protected_mask=prot_mv if len(prot_mv) == len(final_tris) else None
+            )
             notes.append(f"auto-painted {len(palette)}-color MMU3 sculpt with valley-snapped isoline borders ({', '.join(mv_notes)})")
 
     # 2. Clean 2-Color Smooth Sweeping Belly (for untextured monochrome sculpts or explicit max_colors=2 —
