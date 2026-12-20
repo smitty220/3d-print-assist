@@ -185,6 +185,10 @@ export interface SculptPrep {
   base_style: 'none' | 'round' | 'oval' | 'square'
   base_height_mm: number
   base_margin_mm: number
+  base_text?: string
+  base_text_style?: 'emboss' | 'deboss' | 'inlay'
+  base_text_font?: string
+  base_text_slot?: number
   keychain_loop: boolean
   keychain_hole_mm: number
   flexi_segments: number
@@ -216,6 +220,41 @@ export interface SculptPaintState {
   has_custom_paint: boolean
   painted_triangles?: number
   picked_filament?: number
+}
+
+export interface SculptEstimateSlot {
+  slot: number
+  color: string
+  surface_pct: number
+  grams: number
+  purge_grams: number
+  layers: number
+  swaps_saved_if_removed: number
+  purge_g_saved_if_removed: number
+}
+
+export interface SculptPrintEstimate {
+  changer: 'single' | 'mmu' | 'ams' | 'toolchanger'
+  model_g: number
+  solid_g: number
+  purge_g: number
+  total_g: number
+  swaps: number
+  layers: number
+  multicolor_layers: number
+  time_s: number
+  cost: number
+  slots: SculptEstimateSlot[]
+  assumptions: {
+    infill_pct: number
+    walls: number
+    top_bottom_layers: number
+    layer_mm: number
+    nozzle_mm: number
+    density_kg_m3: number
+    price_per_kg: number
+  }
+  tips: string[]
 }
 
 export interface SculptMesh {
@@ -605,6 +644,10 @@ export const api = {
     flatten_bottom_mm?: number
     base_style?: 'none' | 'round' | 'oval' | 'square'
     base_height_mm?: number
+    base_text?: string
+    base_text_style?: 'emboss' | 'deboss' | 'inlay'
+    base_text_font?: string
+    base_text_slot?: number
     keychain_loop?: boolean
     flexi_segments?: number
     flexi_axis?: 'auto' | 'x' | 'y'
@@ -624,14 +667,27 @@ export const api = {
   updateSculptPrep: (id: string, patch: Partial<SculptPrep> & { name?: string; color?: string | null; filament?: number | null }) =>
     send<{ sculpt: SculptMesh; tree: Tree }>('POST', `/sculpts/${encodeURIComponent(id)}/prep`, patch),
   deleteSculpt: (id: string) => send<{ deleted: string; tree: Tree }>('DELETE', `/sculpts/${encodeURIComponent(id)}`),
+  sculptEstimate: (
+    sid?: string | null,
+    opts?: { infill_pct?: number; walls?: number; price_per_kg?: number },
+  ) => {
+    const q = new URLSearchParams()
+    if (sid) q.set('sid', sid)
+    if (opts?.infill_pct !== undefined) q.set('infill_pct', String(opts.infill_pct))
+    if (opts?.walls !== undefined) q.set('walls', String(opts.walls))
+    if (opts?.price_per_kg !== undefined) q.set('price_per_kg', String(opts.price_per_kg))
+    const qs = q.toString()
+    return get<SculptPrintEstimate>(`/sculpts/estimate${qs ? `?${qs}` : ''}`)
+  },
   sculptPaint: (id: string) => get<SculptPaintState>(`/sculpts/${encodeURIComponent(id)}/paint`),
   sculptPaintStroke: (
     id: string,
     body: {
-      mode: 'smart_fill' | 'brush' | 'height_range' | 'bucket' | 'gap_fill' | 'pick'
+      mode: 'smart_fill' | 'brush' | 'height_range' | 'bucket' | 'gap_fill' | 'pick' | 'merge'
       hit_point?: Vec3
       hit_points?: Vec3[]
       filament: number
+      from_filament?: number
       crease_deg?: number
       radius_mm?: number
       band_mm?: number

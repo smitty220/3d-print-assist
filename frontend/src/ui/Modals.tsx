@@ -156,9 +156,9 @@ export function HistoryModal({ onRestore, onClose }: { onRestore: (v: Version) =
 }
 
 const FORMATS = [
-  { id: '3mf', name: 'Bambu Studio project (.3mf)', note: 'For printing: each body a part in its filament slot, the colours loaded.' },
+  { id: '3mf', name: '3MF print project (.3mf)', note: 'For PrusaSlicer, OrcaSlicer, or Bambu Studio: keeps filament slots and colours loaded.' },
   { id: 'stl', name: 'STL mesh (.stl)', note: 'One colour, for other slicers or sharing.' },
-  { id: 'step', name: 'STEP solid (.step)', note: 'Exact geometry, for other CAD programs.' },
+  { id: 'step', name: 'STEP solid (.step)', note: 'Exact CAD geometry (Engineer mode), for other CAD programs.' },
 ] as const
 export type ExportFormat = (typeof FORMATS)[number]['id']
 

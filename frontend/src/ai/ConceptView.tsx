@@ -81,68 +81,65 @@ export function ConceptView({
   const fullScreen = () => setExpanded((v) => !v)
   return (
     <section className={`concept${isCharacter ? ' is-char' : ''}`} role="dialog" aria-label={`Concept ${c.id}: ${c.title}`}>
-      <div className="dhead">
+      <div className="dhead concept-dhead">
         {concepts && concepts.length > 1 && onSelectConcept ? (
           <select
+            className="concept-select"
             aria-label="Select concept"
             value={c.id}
             onChange={(e) => onSelectConcept(e.target.value)}
-            style={{ fontSize: 13, fontWeight: 600, padding: '2px 6px', maxWidth: 420 }}
+            title={`${c.id} · ${c.title}`}
           >
             {concepts.map((item) => (
               <option key={item.id} value={item.id}>{item.id} · {item.title} ({STATUS[item.status]})</option>
             ))}
           </select>
         ) : (
-          <h2>{c.id} · {c.title}</h2>
+          <h2 className="concept-title" title={`${c.id} · ${c.title}`}>{c.id} · {c.title}</h2>
         )}
         <span className={`chip cstat ${c.status}`}>{STATUS[c.status]}</span>
         {(c.views && c.views.length > 0) ? (
           <span
-            className="chip"
+            className="chip concept-views-chip"
             title={`${c.views.length} Views: ${c.views.join(' · ')}`}
           >
             {isCharacter
-              ? `${c.draft_glb_file ? '3D Flexi Draft' : '2D Design'} · ${
-                  c.views.length > 4
-                    ? `${c.views.length} Views (${c.views.slice(0, 4).join(' / ')})`
-                    : `${c.views.length} Views (${c.views.join(' / ')})`
-                }`
-              : c.views.length > 4
-                ? `${c.views.length} Views · ${c.views.slice(0, 4).join(' / ')} + ${c.views.length - 4} more`
-                : `${c.views.length} Views · ${c.views.join(' / ')}`}
+              ? `${c.draft_glb_file ? '3D Draft' : '2D Design'} · ${c.views.length} Views`
+              : `${c.views.length} Views`}
           </span>
         ) : (
-          isCharacter && <span className="chip">{c.draft_glb_file ? '3D Flexi Draft' : '2D Design Document'}</span>
+          isCharacter && <span className="chip">{c.draft_glb_file ? '3D Flexi Draft' : '2D Design'}</span>
         )}
         <span className="spacer" />
-        {canUpgrade4View && (
-          <button
-            type="button"
-            className={has8View ? 'btn sm' : 'btn primary sm'}
-            disabled={Boolean(upgrading4View)}
-            onClick={onUpgrade4View}
-            title={
-              has8View
-                ? 'Regenerate Back, Left & Right views from this Front design using 3D-consistent MV-Adapter'
-                : 'Synthesize 3D-consistent Front, Back, Left & Right 2D renders from this concept so 3D sculpting matches every side'
-            }
-          >
-            {upgrading4View ? 'Rendering 8-View…' : has8View ? '↻ Rebuild 4-View' : 'Upgrade to 8-View 2D'}
-          </button>
-        )}
-        {has3dCheck && onOpen3dCheck && (
-          <button
-            type="button"
-            className="btn sm"
-            onClick={onOpen3dCheck}
-            title="Compare against the 3D Model 8-View Check"
-          >
-            3D Check
-          </button>
-        )}
-        <button className="btn" onClick={fullScreen} title="Show the drawing full screen (Esc to come back; or double-click the drawing)">⛶ Full screen</button>
-        <button className="x" onClick={onClose} aria-label={pending ? 'Hide for now' : 'Close'} title={pending ? 'Hide for now (it stays in the AI panel)' : 'Close'}>×</button>
+        <div className="concept-dhead-acts">
+          {canUpgrade4View && (
+            <button
+              type="button"
+              className={has8View ? 'btn sm' : 'btn primary sm'}
+              disabled={Boolean(upgrading4View)}
+              onClick={onUpgrade4View}
+              title={
+                has8View
+                  ? 'Regenerate Back, Left & Right views from this Front design using 3D-consistent MV-Adapter'
+                  : 'Synthesize 3D-consistent Front, Back, Left & Right 2D renders from this concept so 3D sculpting matches every side'
+              }
+            >
+              {upgrading4View ? 'Rendering 8-View…' : has8View ? '↻ Rebuild 4-View' : 'Upgrade to 8-View 2D'}
+            </button>
+          )}
+          {has3dCheck && onOpen3dCheck && (
+            <button
+              type="button"
+              className="btn sm"
+              onClick={onOpen3dCheck}
+              title="Compare against the 3D Model 8-View Check"
+            >
+              3D Check
+            </button>
+          )}
+          <button type="button" className="btn sm" onClick={fullScreen} title="Show the drawing full screen (Esc to come back; or double-click the drawing)">⛶ Full screen</button>
+          <button type="button" className="x" onClick={onClose} aria-label={pending ? 'Hide for now' : 'Close'} title={pending ? 'Hide for now (it stays in the AI panel)' : 'Close'}>×</button>
+        </div>
       </div>
       <div className="cbody" ref={bodyRef}>
         <div

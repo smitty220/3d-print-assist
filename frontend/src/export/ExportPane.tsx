@@ -1,8 +1,8 @@
 // Color & Export: the printer, the filament palette (one per printer slot), which filament each body prints in,
 // the variants table (sizes) and colorways (colour sets), the print checks, and the files: one now, or every
 // variant in every colorway in one zip.
-import { useEffect, useRef, useState } from 'react'
-import type { Checks, Colorway, DoctorAction, DoctorReport, Finding, Op, Printer, SlicerInfo, Tree, Variant } from '../api'
+import { useEffect, useId, useRef, useState } from 'react'
+import type { Checks, Colorway, DoctorAction, DoctorReport, Finding, FontInfo, Op, PartState, Printer, SculptPrintEstimate, SlicerInfo, Tree, Variant } from '../api'
 import { api } from '../api'
 import { Icon } from '../ui/icons'
 import { Spinner } from '../ui/Spinner'
@@ -34,10 +34,28 @@ interface Props {
   onFixCheck?: (finding: Finding) => void
   aiBusy?: boolean
   fixingCheckKey?: string | null
+  fonts?: FontInfo[]
+  partRev?: number
+  onSculptUpdated?: (part?: PartState) => void
 }
 
 const MARK = { ok: ['ok', 'var(--ok)'], warn: ['warn', 'var(--warn)'], fail: ['fail', 'var(--bad)'] } as const
+const CHANGER_LABEL: Record<SculptPrintEstimate['changer'], string> = {
+  single: 'Single extruder',
+  mmu: 'MMU3',
+  ams: 'AMS',
+  toolchanger: 'Toolchanger',
+}
+const DEFAULT_FONTS = ['Bebas Neue', 'Lato', 'Marcellus', 'Space Mono', 'Pacifico', 'Allerta Stencil']
 type Fmt = '3mf' | 'stl' | 'step'
+
+function formatDuration(sec: number): string {
+  const m = Math.max(1, Math.round(sec / 60))
+  if (m < 60) return `${m}m`
+  const h = Math.floor(m / 60)
+  const rem = m % 60
+  return rem ? `${h}h ${rem}m` : `${h}h`
+}
 
 /** A colour swatch that commits when the picker closes, not on every drag step. */
 function ColorInput({ value, label, onCommit }: { value: string; label: string; onCommit: (c: string) => void }) {
@@ -89,6 +107,9 @@ export function ExportPane({
   onFixCheck,
   aiBusy,
   fixingCheckKey,
+  fonts = [],
+  partRev = 0,
+  onSculptUpdated,
 }: Props) {
   const why = tree.stale ? 'Update the model first' : tree.failed ? 'A feature failed: fix it first' : null
   const prof = printers.find((p) => p.id === printer)
@@ -100,6 +121,101 @@ export function ExportPane({
   const [sending, setSending] = useState<string | null>(null)
   const activeSlicer = slicers.find((s) => s.id === slicer) ?? slicers.find((s) => s.installed) ?? slicers[0]
   const anySlicerInstalled = slicers.some((s) => s.installed)
+
+  // Character Mode sculpt estimator, palette & finishing state
+  const sculpts = tree.sculpts ?? []
+  const hasSculpts = sculpts.length > 0
+  const isSculptOnly = hasSculpts && tree.features.length === 0 && tree.sketches.length === 0 && tree.params.length === 0
+  const [selectedSculptId, setSelectedSculptId] = useState<string>(sculpts[0]?.id ?? '')
+  const activeSculpt = sculpts.find((s) => s.id === selectedSculptId) ?? sculpts[0] ?? null
+  const [infillPct, setInfillPct] = useState<number>(15)
+  const [pricePerKg, setPricePerKg] = useState<number>(25)
+  const [estimate, setEstimate] = useState<SculptPrintEstimate | null>(null)
+  const [estLoading, setEstLoading] = useState(false)
+  const [estNonce, setEstNonce] = useState(0)
+  const [sculptBusy, setSculptBusy] = useState(false)
+  const [sculptMsg, setSculptMsg] = useState<string | null>(null)
+  const [baseTextDraft, setBaseTextDraft] = useState<string>(activeSculpt?.prep.base_text ?? '')
+  const infillId = useId()
+  const priceId = useId()
+  const heightId = useId()
+  const nameplateId = useId()
+  const fontId = useId()
+  const textSlotId = useId()
+  const keychainId = useId()
+  const hollowId = useId()
+
+  useEffect(() => {
+    setBaseTextDraft(activeSculpt?.prep.base_text ?? '')
+  }, [activeSculpt?.id, activeSculpt?.prep.base_text])
+
+  useEffect(() => {
+    if (!activeSculpt) {
+      setEstimate(null)
+      return
+    }
+    let live = true
+    setEstLoading(true)
+    api
+      .sculptEstimate(activeSculpt.id, { infill_pct: infillPct, price_per_kg: pricePerKg })
+      .then((res) => { if (live) setEstimate(res) })
+      .catch(() => {})
+      .finally(() => { if (live) setEstLoading(false) })
+    return () => { live = false }
+  }, [activeSculpt?.id, tree.rev, partRev, printer, infillPct, pricePerKg, estNonce])
+
+  async function onSculptSlotColor(slot: number, nextHex: string) {
+    if (!activeSculpt || sculptBusy) return
+    setSculptBusy(true)
+    try {
+      const res = await api.sculptPaintPalette(activeSculpt.id, { [String(slot)]: nextHex })
+      setSculptMsg(`Updated Slot ${slot} colour to ${nextHex}`)
+      onSculptUpdated?.(res.part)
+      setEstNonce((n) => n + 1)
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setSculptBusy(false)
+    }
+  }
+
+  async function onMergeSculptSlot(fromSlot: number, toSlot: number) {
+    if (!activeSculpt || sculptBusy || fromSlot === toSlot) return
+    setSculptBusy(true)
+    try {
+      const res = await api.sculptPaintStroke(activeSculpt.id, {
+        mode: 'merge',
+        from_filament: fromSlot,
+        filament: toSlot,
+      })
+      const n = res.paint.painted_triangles ?? 0
+      setSculptMsg(`Merged Slot ${fromSlot} → Slot ${toSlot} (${n.toLocaleString()} faces · undoable in Paint)`)
+      onSculptUpdated?.(res.part)
+      setEstNonce((x) => x + 1)
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setSculptBusy(false)
+    }
+  }
+
+  async function patchSculptPrep(patch: Record<string, unknown>, message: string) {
+    if (!activeSculpt || sculptBusy) return
+    setSculptBusy(true)
+    try {
+      await api.updateSculptPrep(activeSculpt.id, patch)
+      setSculptMsg(message)
+      onSculptUpdated?.()
+      setEstNonce((x) => x + 1)
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setSculptBusy(false)
+    }
+  }
+
+  const fontNames = fonts.length > 0 ? fonts.map((f) => f.name) : DEFAULT_FONTS
+  const exportFmts = isSculptOnly ? (['3mf', 'stl'] as const) : (['3mf', 'stl', 'step'] as const)
 
   async function sendOrDownload(s: SlicerInfo) {
     if (!anySlicerInstalled) {
@@ -208,54 +324,368 @@ export function ExportPane({
         )}
       </div>
 
-      <h2>Filaments</h2>
-      <ul className="palette">
-        {tree.filaments.map((f) => (
-          <li key={f.slot}>
-            <span className="slot" title={`Slot ${f.slot}`}>{f.slot}</span>
-            <ColorInput value={f.color} label={`Slot ${f.slot} colour`} onCommit={(c) => onOps([{ op: 'set_filament', slot: f.slot, color: c }], `Slot ${f.slot} colour`)} />
-            <Field className="grow" value={f.name} label={`Slot ${f.slot} name`} placeholder="name (Matte Black)"
-              onCommit={(v) => onOps([{ op: 'set_filament', slot: f.slot, name: v }], `Name slot ${f.slot}`)} />
-            <Field className="mat" value={f.material} label={`Slot ${f.slot} material`}
-              onCommit={(v) => onOps([{ op: 'set_filament', slot: f.slot, material: v }], `Slot ${f.slot} material`)} />
-            {prof && prof.nozzles.length > 1 && (
-              <select aria-label={`Slot ${f.slot} nozzle`} value={f.nozzle} onChange={(e) => onOps([{ op: 'set_filament', slot: f.slot, nozzle: Number(e.target.value) }], `Slot ${f.slot} nozzle`)}>
-                {prof.nozzles.map((_, i) => <option key={i} value={i}>{i === 0 ? 'Left' : i === 1 ? 'Right' : `Nozzle ${i + 1}`}</option>)}
-              </select>
-            )}
-            <button className="x" aria-label={`Remove slot ${f.slot}`} onClick={() => onOps([{ op: 'delete_filament', slot: f.slot }], `Remove slot ${f.slot}`)}>×</button>
-          </li>
-        ))}
-      </ul>
-      {free != null
-        ? <button className="btn sm" onClick={() => onOps([{ op: 'set_filament', slot: free, color: free === 1 ? '#1a1a1a' : '#c9a227' }], `Add filament slot ${free}`)}>+ Filament (slot {free})</button>
-        : <p className="note">All {slots} slots of the {prof?.name ?? 'printer'} are used.</p>}
-
-      <h2>Bodies</h2>
-      <ul className="palette">
-        {tree.bodies.map((b) => (
-          <li key={b.id}>
-            <span className="sw" style={{ background: b.color ?? 'var(--body)' }} />
-            <Field className="grow" value={b.name} label={`${b.id} name`} onCommit={(v) => onOps([{ op: 'edit_body', id: b.id, name: v }], `Rename ${b.id}`)} />
-            <select aria-label={`${b.name} filament`} value={b.filament ?? ''}
-              onChange={(e) => onOps([{ op: 'edit_body', id: b.id, filament: e.target.value ? Number(e.target.value) : null }], `${b.name} filament`)}>
-              <option value="">no filament</option>
-              {tree.filaments.map((f) => <option key={f.slot} value={f.slot}>{f.slot} · {f.name || f.color}</option>)}
+      {activeSculpt && (
+        <section className="est-card" aria-label="Print Estimate and Sculpt Palette">
+          <div className="est-head">
+            <h2>Print Estimate &amp; Palette</h2>
+            {estimate && <span className="est-badge">{CHANGER_LABEL[estimate.changer]} · {slots} slots</span>}
+          </div>
+          {sculpts.length > 1 && (
+            <select
+              aria-label="Select sculpt"
+              value={activeSculpt.id}
+              onChange={(e) => setSelectedSculptId(e.target.value)}
+            >
+              {sculpts.map((s) => <option key={s.id} value={s.id}>{s.id} · {s.name}</option>)}
             </select>
-          </li>
-        ))}
-      </ul>
-      {tree.bodies.length === 1 && <p className="note">One body prints in one colour. Split it, inlay text, or add a body to print in more.</p>}
+          )}
+          <div className="est-controls">
+            <div className="est-ctrl">
+              <label htmlFor={infillId}>Infill</label>
+              <select id={infillId} value={infillPct} onChange={(e) => setInfillPct(Number(e.target.value))}>
+                {[10, 15, 20, 30, 100].map((p) => <option key={p} value={p}>{p}%</option>)}
+              </select>
+            </div>
+            <div className="est-ctrl">
+              <label htmlFor={priceId}>Spool $/kg</label>
+              <input
+                id={priceId}
+                type="number"
+                min={0}
+                max={300}
+                step={1}
+                value={pricePerKg}
+                onChange={(e) => setPricePerKg(Math.max(0, Number(e.target.value) || 0))}
+              />
+            </div>
+            {estLoading && <Spinner size={12} decorative />}
+          </div>
+          {estimate && (
+            <>
+              <div className="est-kpis">
+                <div className="est-kpi" title={`Model ${estimate.model_g} g + Purge ${estimate.purge_g} g (Solid: ${estimate.solid_g} g)`}>
+                  <span className="est-kpi-lbl">Filament</span>
+                  <b>{estimate.total_g.toFixed(0)} g</b>
+                  <span className="est-kpi-sub">{estimate.model_g.toFixed(0)}g + {estimate.purge_g.toFixed(0)}g purge</span>
+                </div>
+                <div className="est-kpi" title={`${estimate.swaps.toLocaleString()} filament changes across ${estimate.layers} layers`}>
+                  <span className="est-kpi-lbl">Swaps</span>
+                  <b>{estimate.swaps.toLocaleString()}</b>
+                  <span className="est-kpi-sub">{estimate.layers} layers</span>
+                </div>
+                <div className="est-kpi">
+                  <span className="est-kpi-lbl">Est. Time</span>
+                  <b>{formatDuration(estimate.time_s)}</b>
+                  <span className="est-kpi-sub">{estimate.multicolor_layers} multi-color</span>
+                </div>
+                <div className="est-kpi">
+                  <span className="est-kpi-lbl">Est. Cost</span>
+                  <b>${estimate.cost.toFixed(2)}</b>
+                  <span className="est-kpi-sub">${estimate.assumptions.price_per_kg}/kg</span>
+                </div>
+              </div>
 
-      <h2>Variants</h2>
-      {tree.variants.map((v) => <VariantCard key={v.id} v={v} tree={tree} onOps={onOps} />)}
-      <button className="btn sm" onClick={() => onOps([{ op: 'set_variant', name: `Variant ${tree.variants.length + 1}` }], 'Add variant')}
-        disabled={!tree.params.length} title={tree.params.length ? undefined : 'Add parameters first: a variant changes their values'}>+ Variant</button>
+              {estimate.slots.length > slots && (
+                <div className="dmsg warn est-warn" role="alert">
+                  <Icon name="warn" size={13} color="var(--warn)" width={2.2} />
+                  <span>
+                    Uses <b>{estimate.slots.length} colours</b>, but {prof?.name ?? 'this printer'} has <b>{slots}</b> slot{slots === 1 ? '' : 's'}. Merge an accent below to fit.
+                  </span>
+                </div>
+              )}
 
-      <h2>Colorways</h2>
-      {tree.colorways.map((c) => <ColorwayCard key={c.id} c={c} tree={tree} onOps={onOps} shown={preview === c.id} onPreview={onPreview} />)}
-      <button className="btn sm" disabled={!tree.filaments.length} title={tree.filaments.length ? undefined : 'Add filaments first'}
-        onClick={() => onOps([{ op: 'set_colorway', name: `Colorway ${tree.colorways.length + 1}` }], 'Add colorway')}>+ Colorway</button>
+              <ul className="est-slots" role="list" aria-label="Active sculpt colours">
+                {estimate.slots.map((sl) => (
+                  <li key={sl.slot} className="est-slot-row">
+                    <div className="est-slot-top">
+                      <span className="slot" title={`Slot ${sl.slot}`}>{sl.slot}</span>
+                      <ColorInput
+                        value={sl.color}
+                        label={`Sculpt slot ${sl.slot} colour`}
+                        onCommit={(c) => onSculptSlotColor(sl.slot, c)}
+                      />
+                      <b className="est-slot-pct">{sl.surface_pct.toFixed(1)}% · {(sl.grams + sl.purge_grams).toFixed(0)}g</b>
+                      {estimate.slots.length > 1 && (
+                        <select
+                          className="est-merge-sel"
+                          aria-label={`Merge slot ${sl.slot} into another colour`}
+                          disabled={sculptBusy}
+                          value=""
+                          title={
+                            sl.swaps_saved_if_removed > 0
+                              ? `Merging Slot ${sl.slot} saves ~${sl.swaps_saved_if_removed} swaps (~${sl.purge_g_saved_if_removed.toFixed(0)} g purge)`
+                              : `Merge all Slot ${sl.slot} triangles into another slot`
+                          }
+                          onChange={(e) => {
+                            const target = Number(e.target.value)
+                            if (target > 0 && target !== sl.slot) onMergeSculptSlot(sl.slot, target)
+                          }}
+                        >
+                          <option value="">
+                            {sl.purge_g_saved_if_removed >= 5 ? `Merge (−${sl.purge_g_saved_if_removed.toFixed(0)}g)` : 'Merge…'}
+                          </option>
+                          {estimate.slots
+                            .filter((other) => other.slot !== sl.slot)
+                            .map((other) => (
+                              <option key={other.slot} value={other.slot}>
+                                → Slot {other.slot} ({other.surface_pct.toFixed(0)}%)
+                              </option>
+                            ))}
+                        </select>
+                      )}
+                    </div>
+                    <div className="est-slot-sub nm">
+                      {sl.grams.toFixed(1)}g model{sl.purge_grams > 0 ? ` + ${sl.purge_grams.toFixed(1)}g purge` : ''} · {sl.layers} layers
+                    </div>
+                  </li>
+                ))}
+              </ul>
+
+              {estimate.tips.length > 0 && (
+                <ul className="est-tips" role="list">
+                  {estimate.tips.map((tip, i) => <li key={i}>{tip}</li>)}
+                </ul>
+              )}
+            </>
+          )}
+          <div className="est-live" role="status" aria-live="polite">
+            {sculptMsg && <span className="nm">{sculptMsg}</span>}
+          </div>
+        </section>
+      )}
+
+      {activeSculpt && (
+        <section className="finish-card" aria-label="Character Finishing and Display Base">
+          <div className="est-head">
+            <h2>Finishing &amp; Display Base</h2>
+            {sculptBusy && <Spinner size={12} decorative />}
+          </div>
+          <div className="finish-row">
+            <label htmlFor={heightId}>Height (mm)</label>
+            <div className="finish-presets" role="group" aria-label="Target height presets">
+              {[80, 120, 150, 180].map((h) => (
+                <button
+                  key={h}
+                  type="button"
+                  className="btn sm"
+                  aria-pressed={Math.round(activeSculpt.prep.target_height_mm) === h}
+                  disabled={sculptBusy}
+                  onClick={() => patchSculptPrep({ target_height_mm: h }, `Scaled ${activeSculpt.name} to ${h} mm tall`)}
+                >
+                  {h}
+                </button>
+              ))}
+              <input
+                id={heightId}
+                className="finish-num"
+                type="number"
+                min={20}
+                max={350}
+                step={5}
+                key={`${activeSculpt.id}-${activeSculpt.prep.target_height_mm}`}
+                defaultValue={Math.round(activeSculpt.prep.target_height_mm || 80)}
+                disabled={sculptBusy}
+                onBlur={(e) => {
+                  const v = Number(e.target.value)
+                  if (v >= 15 && Math.abs(v - activeSculpt.prep.target_height_mm) >= 0.5) {
+                    patchSculptPrep({ target_height_mm: v }, `Scaled ${activeSculpt.name} to ${v} mm tall`)
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) (e.target as HTMLInputElement).blur()
+                }}
+              />
+            </div>
+          </div>
+
+          <div className="finish-row">
+            <span>Display base</span>
+            <div className="finish-seg" role="group" aria-label="Display base style">
+              {(['none', 'round', 'oval', 'square'] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  className="btn sm"
+                  aria-pressed={activeSculpt.prep.base_style === st}
+                  disabled={sculptBusy}
+                  onClick={() =>
+                    patchSculptPrep(
+                      { base_style: st, ...(st !== 'none' && activeSculpt.prep.base_height_mm < 2 ? { base_height_mm: 3.0 } : {}) },
+                      st === 'none' ? 'Removed display base' : `Added ${st} display base`,
+                    )
+                  }
+                >
+                  {st === 'none' ? 'None' : st[0].toUpperCase() + st.slice(1)}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {activeSculpt.prep.base_style !== 'none' && (
+            <div className="nameplate-box">
+              <div className="finish-field">
+                <label htmlFor={nameplateId}>Nameplate text</label>
+                <div className="row" style={{ gap: 4 }}>
+                  <input
+                    id={nameplateId}
+                    type="text"
+                    maxLength={28}
+                    placeholder="e.g. GRINCH 2026"
+                    value={baseTextDraft}
+                    disabled={sculptBusy}
+                    onChange={(e) => setBaseTextDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                        e.preventDefault()
+                        patchSculptPrep(
+                          { base_text: baseTextDraft.trim() },
+                          baseTextDraft.trim() ? `Updated nameplate to "${baseTextDraft.trim()}"` : 'Cleared nameplate text',
+                        )
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn sm primary"
+                    disabled={sculptBusy || baseTextDraft.trim() === (activeSculpt.prep.base_text ?? '').trim()}
+                    onClick={() =>
+                      patchSculptPrep(
+                        { base_text: baseTextDraft.trim() },
+                        baseTextDraft.trim() ? `Updated nameplate to "${baseTextDraft.trim()}"` : 'Cleared nameplate text',
+                      )
+                    }
+                  >
+                    Apply
+                  </button>
+                </div>
+              </div>
+              <div className="finish-row">
+                <span>Lettering</span>
+                <div className="finish-seg" role="group" aria-label="Nameplate lettering style">
+                  {([
+                    ['emboss', 'Raised'],
+                    ['deboss', 'Engraved'],
+                    ['inlay', 'Color Inlay'],
+                  ] as const).map(([val, lbl]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      className="btn sm"
+                      aria-pressed={(activeSculpt.prep.base_text_style ?? 'emboss') === val}
+                      disabled={sculptBusy}
+                      onClick={() => patchSculptPrep({ base_text_style: val }, `Set nameplate style to ${lbl}`)}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="nameplate-grid">
+                <div className="finish-field">
+                  <label htmlFor={fontId}>Font</label>
+                  <select
+                    id={fontId}
+                    value={activeSculpt.prep.base_text_font || fontNames[0] || 'Bebas Neue'}
+                    disabled={sculptBusy}
+                    onChange={(e) => patchSculptPrep({ base_text_font: e.target.value }, `Set nameplate font to ${e.target.value}`)}
+                  >
+                    {fontNames.map((fn) => <option key={fn} value={fn}>{fn}</option>)}
+                  </select>
+                </div>
+                <div className="finish-field">
+                  <label htmlFor={textSlotId}>Text colour</label>
+                  <select
+                    id={textSlotId}
+                    value={activeSculpt.prep.base_text_slot ?? 2}
+                    disabled={sculptBusy}
+                    onChange={(e) => patchSculptPrep({ base_text_slot: Number(e.target.value) }, `Set nameplate text to Slot ${e.target.value}`)}
+                  >
+                    {Array.from({ length: Math.max(slots, estimate?.slots.length ?? 2, 2) }, (_, i) => i + 1).map((sl) => (
+                      <option key={sl} value={sl}>Slot {sl}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="finish-checks">
+            <label className="finish-chk" htmlFor={keychainId}>
+              <input
+                id={keychainId}
+                type="checkbox"
+                checked={Boolean(activeSculpt.prep.keychain_loop)}
+                disabled={sculptBusy}
+                onChange={(e) => patchSculptPrep({ keychain_loop: e.target.checked }, e.target.checked ? 'Added keychain loop' : 'Removed keychain loop')}
+              />
+              <span>Keychain loop</span>
+            </label>
+            <label className="finish-chk" htmlFor={hollowId}>
+              <input
+                id={hollowId}
+                type="checkbox"
+                checked={Boolean(activeSculpt.prep.hollow_cavity)}
+                disabled={sculptBusy}
+                onChange={(e) => patchSculptPrep({ hollow_cavity: e.target.checked }, e.target.checked ? 'Enabled hollow cavity' : 'Disabled hollow cavity')}
+              />
+              <span>Hollow cavity</span>
+            </label>
+          </div>
+        </section>
+      )}
+
+      {!isSculptOnly && (
+        <>
+          <h2>Filaments</h2>
+          <ul className="palette">
+            {tree.filaments.map((f) => (
+              <li key={f.slot}>
+                <span className="slot" title={`Slot ${f.slot}`}>{f.slot}</span>
+                <ColorInput value={f.color} label={`Slot ${f.slot} colour`} onCommit={(c) => onOps([{ op: 'set_filament', slot: f.slot, color: c }], `Slot ${f.slot} colour`)} />
+                <Field className="grow" value={f.name} label={`Slot ${f.slot} name`} placeholder="name (Matte Black)"
+                  onCommit={(v) => onOps([{ op: 'set_filament', slot: f.slot, name: v }], `Name slot ${f.slot}`)} />
+                <Field className="mat" value={f.material} label={`Slot ${f.slot} material`}
+                  onCommit={(v) => onOps([{ op: 'set_filament', slot: f.slot, material: v }], `Slot ${f.slot} material`)} />
+                {prof && prof.nozzles.length > 1 && (
+                  <select aria-label={`Slot ${f.slot} nozzle`} value={f.nozzle} onChange={(e) => onOps([{ op: 'set_filament', slot: f.slot, nozzle: Number(e.target.value) }], `Slot ${f.slot} nozzle`)}>
+                    {prof.nozzles.map((_, i) => <option key={i} value={i}>{i === 0 ? 'Left' : i === 1 ? 'Right' : `Nozzle ${i + 1}`}</option>)}
+                  </select>
+                )}
+                <button className="x" aria-label={`Remove slot ${f.slot}`} onClick={() => onOps([{ op: 'delete_filament', slot: f.slot }], `Remove slot ${f.slot}`)}>×</button>
+              </li>
+            ))}
+          </ul>
+          {free != null
+            ? <button className="btn sm" onClick={() => onOps([{ op: 'set_filament', slot: free, color: free === 1 ? '#1a1a1a' : '#c9a227' }], `Add filament slot ${free}`)}>+ Filament (slot {free})</button>
+            : <p className="note">All {slots} slots of the {prof?.name ?? 'printer'} are used.</p>}
+
+          <h2>Bodies</h2>
+          <ul className="palette">
+            {tree.bodies.map((b) => (
+              <li key={b.id}>
+                <span className="sw" style={{ background: b.color ?? 'var(--body)' }} />
+                <Field className="grow" value={b.name} label={`${b.id} name`} onCommit={(v) => onOps([{ op: 'edit_body', id: b.id, name: v }], `Rename ${b.id}`)} />
+                <select aria-label={`${b.name} filament`} value={b.filament ?? ''}
+                  onChange={(e) => onOps([{ op: 'edit_body', id: b.id, filament: e.target.value ? Number(e.target.value) : null }], `${b.name} filament`)}>
+                  <option value="">no filament</option>
+                  {tree.filaments.map((f) => <option key={f.slot} value={f.slot}>{f.slot} · {f.name || f.color}</option>)}
+                </select>
+              </li>
+            ))}
+          </ul>
+          {tree.bodies.length === 1 && <p className="note">One body prints in one colour. Split it, inlay text, or add a body to print in more.</p>}
+
+          <h2>Variants</h2>
+          {tree.variants.map((v) => <VariantCard key={v.id} v={v} tree={tree} onOps={onOps} />)}
+          <button className="btn sm" onClick={() => onOps([{ op: 'set_variant', name: `Variant ${tree.variants.length + 1}` }], 'Add variant')}
+            disabled={!tree.params.length} title={tree.params.length ? undefined : 'Add parameters first: a variant changes their values'}>+ Variant</button>
+
+          <h2>Colorways</h2>
+          {tree.colorways.map((c) => <ColorwayCard key={c.id} c={c} tree={tree} onOps={onOps} shown={preview === c.id} onPreview={onPreview} />)}
+          <button className="btn sm" disabled={!tree.filaments.length} title={tree.filaments.length ? undefined : 'Add filaments first'}
+            onClick={() => onOps([{ op: 'set_colorway', name: `Colorway ${tree.colorways.length + 1}` }], 'Add colorway')}>+ Colorway</button>
+        </>
+      )}
 
       <h2>Print checks</h2>
       {checks?.stale && <p className="note">These are for the last update.</p>}
@@ -318,7 +748,7 @@ export function ExportPane({
         <p className="note">3MF exports the {tree.print_layout.plates} print plates (see the Plates tab); STL and STEP stay assembled.</p>
       )}
       <div className="exports">
-        {(['3mf', 'stl', 'step'] as const).map((f) => (
+        {exportFmts.map((f) => (
           why ? <button key={f} className="btn" disabled>{f.toUpperCase()}</button>
             : <a key={f} className={`btn${f === '3mf' ? ' primary' : ''}`} href={api.exportUrl(f)} download>{f.toUpperCase()}</a>
         ))}
@@ -383,8 +813,8 @@ export function ExportPane({
           </button>
         </div>
       )}
-      <p className="note">3MF files are Bambu Studio projects for the printer: one object on the plate, each body a part in its
-        filament slot, the palette's colours loaded. Files are also saved in the design's <code>exports</code> folder.</p>
+      <p className="note">3MF files open directly in {activeSlicer?.name ?? 'PrusaSlicer, OrcaSlicer, or Bambu Studio'} with all painted
+        filament slots and colours preserved. Files are also saved in the design's <code>exports</code> folder.</p>
     </div>
   )
 }

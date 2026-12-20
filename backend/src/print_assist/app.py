@@ -17,7 +17,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, Header, HTTPException, Request, UploadFile
+from fastapi import FastAPI, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
@@ -1352,6 +1352,10 @@ class CharacterSculptIn(BaseModel):
     base_style: Literal["none", "round", "oval", "square"] = "none"
     base_height_mm: float = 3.0
     base_margin_mm: float = 4.0
+    base_text: str = ""
+    base_text_style: Literal["emboss", "deboss", "inlay"] = "emboss"
+    base_text_font: str = ""
+    base_text_slot: int = 2
     keychain_loop: bool = False
     keychain_hole_mm: float = 4.5
     flexi_segments: int = 0
@@ -1383,6 +1387,10 @@ class SculptPrepPatch(BaseModel):
     base_style: Literal["none", "round", "oval", "square"] | None = None
     base_height_mm: float | None = None
     base_margin_mm: float | None = None
+    base_text: str | None = None
+    base_text_style: Literal["emboss", "deboss", "inlay"] | None = None
+    base_text_font: str | None = None
+    base_text_slot: int | None = None
     keychain_loop: bool | None = None
     keychain_hole_mm: float | None = None
     flexi_segments: int | None = None
@@ -1806,6 +1814,10 @@ def create_character_sculpt(body: CharacterSculptIn, x_actor: str = Header(defau
         base_style=body.base_style,
         base_height_mm=body.base_height_mm,
         base_margin_mm=body.base_margin_mm,
+        base_text=body.base_text,
+        base_text_style=body.base_text_style,
+        base_text_font=body.base_text_font,
+        base_text_slot=max(1, min(8, int(body.base_text_slot))),
         keychain_loop=body.keychain_loop,
         keychain_hole_mm=body.keychain_hole_mm,
         flexi_segments=max(0, min(12, int(eff_flexi_segments))),
@@ -1939,6 +1951,10 @@ class CharacterBlenderIn(BaseModel):
     base_style: Literal["none", "round", "oval", "square"] = "none"
     base_height_mm: float = 3.0
     base_margin_mm: float = 4.0
+    base_text: str = ""
+    base_text_style: Literal["emboss", "deboss", "inlay"] = "emboss"
+    base_text_font: str = ""
+    base_text_slot: int = 2
     keychain_loop: bool = False
     keychain_hole_mm: float = 4.5
     flexi_segments: int = 0  # Leave 0 when script calls pa_flexi_articulate(...) directly
@@ -1984,6 +2000,10 @@ def create_blender_character(body: CharacterBlenderIn, x_actor: str = Header(def
         base_style=body.base_style,
         base_height_mm=body.base_height_mm,
         base_margin_mm=body.base_margin_mm,
+        base_text=body.base_text,
+        base_text_style=body.base_text_style,
+        base_text_font=body.base_text_font,
+        base_text_slot=max(1, min(8, int(body.base_text_slot))),
         keychain_loop=body.keychain_loop,
         keychain_hole_mm=body.keychain_hole_mm,
         flexi_segments=body.flexi_segments,
@@ -2091,10 +2111,11 @@ def get_sculpt_anatomy(sid: str) -> dict:
 
 
 class SculptPaintStrokeIn(BaseModel):
-    mode: Literal["smart_fill", "brush", "height_range", "bucket", "gap_fill", "pick"] = "smart_fill"
+    mode: Literal["smart_fill", "brush", "height_range", "bucket", "gap_fill", "pick", "merge"] = "smart_fill"
     hit_point: list[float] = []
     hit_points: list[list[float]] = []
     filament: int = Field(default=3, ge=1, le=8)
+    from_filament: int | None = Field(default=None, ge=1, le=8)  # "merge": recolour every triangle of this slot
     crease_deg: float = Field(default=26.0, ge=4.0, le=85.0)
     radius_mm: float = Field(default=4.0, ge=0.5, le=40.0)
     band_mm: float = Field(default=5.0, ge=0.4, le=80.0)
@@ -2103,6 +2124,20 @@ class SculptPaintStrokeIn(BaseModel):
 
 class SculptPaletteIn(BaseModel):
     palette: dict[str, str]
+
+
+@app.get("/api/sculpts/estimate")
+def sculpts_print_estimate(
+    sid: str | None = None,
+    infill_pct: float = Query(default=15.0, ge=0.0, le=100.0),
+    walls: int = Query(default=2, ge=1, le=8),
+    price_per_kg: float = Query(default=25.0, ge=0.0, le=500.0),
+) -> dict:
+    """Multicolor print estimate: grams per filament slot, colour swaps, purge waste, print time and cost."""
+    try:
+        return ws().sculpt_print_estimate(sid, infill_pct=infill_pct, walls=walls, price_per_kg=price_per_kg)
+    except ChangeRefused as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 @app.get("/api/sculpts/{sid}/paint")
@@ -2117,8 +2152,10 @@ def get_sculpt_paint(sid: str) -> dict:
 def paint_sculpt_stroke(sid: str, body: SculptPaintStrokeIn, x_actor: str = Header(default=USER)) -> dict:
     pts = [p for p in body.hit_points if len(p) == 3]
     hp = body.hit_point if len(body.hit_point) == 3 else (pts[0] if pts else [])
-    if body.mode != "gap_fill" and len(hp) != 3:
+    if body.mode not in ("gap_fill", "merge") and len(hp) != 3:
         raise HTTPException(422, "hit_point (or hit_points) must have 3 coordinates [x, y, z]")
+    if body.mode == "merge" and body.from_filament is None:
+        raise HTTPException(422, "merge needs from_filament (the slot to fold into `filament`)")
     try:
         state = ws().apply_sculpt_paint_stroke(
             x_actor, sid,
@@ -2126,6 +2163,7 @@ def paint_sculpt_stroke(sid: str, body: SculptPaintStrokeIn, x_actor: str = Head
             hit_point=hp or [0.0, 0.0, 0.0],
             hit_points=pts or None,
             filament=body.filament,
+            from_filament=body.from_filament,
             crease_deg=body.crease_deg,
             radius_mm=body.radius_mm,
             band_mm=body.band_mm,
@@ -2187,7 +2225,8 @@ def ai_paint_existing_sculpt(sid: str, wait_s: float = 0.0, x_actor: str = Heade
         raise HTTPException(422, f"No concept image linked to sculpt {sid} to auto-paint from")
 
     def _work() -> dict:
-        target_colors = max(5, min(8, w.project.printer.slots if w.project.printer.slots > 1 else 5))
+        slots = int(w.project.printer.slots)
+        target_colors = max(2, min(8, slots if slots > 1 else 4))
         if tex_painter_ready():
             uvtex_bytes = paint_mesh_from_image(raw_path, c_img, extra_views=ortho_views or None)
             uv_sidecar = raw_path.with_name(f"{raw_path.stem}.uvtex.glb")

@@ -757,6 +757,50 @@ class Workspace:
                 "has_custom_paint": saved is not None,
             }
 
+    def sculpt_print_estimate(
+        self,
+        sid: str | None = None,
+        *,
+        infill_pct: float = 15.0,
+        walls: int = 2,
+        price_per_kg: float = 25.0,
+    ) -> dict:
+        """Grams per filament slot, colour swaps, purge waste, print time and cost for one sculpt (or all of them)."""
+        from ..geometry.print_estimate import estimate_print
+
+        with self.lock:
+            sculpts = self._prepared_sculpts()
+            if sid is not None:
+                sculpts = [(sm, ps) for sm, ps in sculpts if sm.id == sid]
+                if not sculpts:
+                    raise ChangeRefused(f"sculpt {sid!r} is not built")
+            parts = [p for _, ps in sculpts for p in ps.parts]
+            palette: dict[int, str] = {}
+            for sm, ps in sculpts:
+                for p in ps.parts:
+                    if p.palette:
+                        for k, v in p.palette.items():
+                            palette.setdefault(int(k), v)
+                    elif p.color:
+                        palette.setdefault(int(p.filament or 1), p.color)
+            for f in self.design.filaments:
+                palette.setdefault(int(f.slot), f.color)
+            rules = self.project.data.rules
+            printer = self.project.printer
+            nozzle = float(printer.nozzles[0].dia) if printer.nozzles else float(rules.nozzle)
+            return estimate_print(
+                parts,
+                palette=palette,
+                printer_id=printer.id,
+                printer_slots=printer.slots,
+                layer_mm=float(rules.layer),
+                nozzle_mm=nozzle,
+                density_kg_m3=float(rules.density),
+                infill_pct=infill_pct,
+                walls=walls,
+                price_per_kg=price_per_kg,
+            )
+
     def _rekey_cached_sculpt(self, sm, prepared) -> None:
         """Update `_sculpt_cache[sm.id]` in-place after an interactive paint/palette/undo mutation
         so viewport strokes execute in ~25 ms without re-running `prepare_print_mesh` from scratch!"""
@@ -781,6 +825,7 @@ class Workspace:
         hit_point: list[float],
         hit_points: list[list[float]] | None = None,
         filament: int,
+        from_filament: int | None = None,
         crease_deg: float = 26.0,
         radius_mm: float = 4.0,
         band_mm: float = 5.0,
@@ -850,6 +895,11 @@ class Workspace:
                 )
             elif mode == "gap_fill":
                 new_fils, n_painted = gap_fill_triangles(old_pts, old_tris, cur_fils)
+            elif mode == "merge":
+                src = max(1, min(8, int(from_filament or 0)))
+                hit = cur_fils == src
+                n_painted = int(hit.sum()) if src != slot else 0
+                new_fils = np.where(hit, slot, cur_fils).astype(np.int32) if n_painted else cur_fils
             elif mode == "bucket":
                 new_fils, n_painted = bucket_fill_triangles(
                     old_pts, old_tris, cur_fils, hit_point, slot,
@@ -902,7 +952,10 @@ class Workspace:
                 self._rekey_cached_sculpt(sm, prepared)
                 self.rev += 1
                 self.built_rev = self.rev
-                self.log(actor, f"Painted {n_painted:,} tris on {sid} (Slot {slot}, {mode})")
+                if mode == "merge":
+                    self.log(actor, f"Merged Slot {from_filament} into Slot {slot} on {sid} ({n_painted:,} tris)")
+                else:
+                    self.log(actor, f"Painted {n_painted:,} tris on {sid} (Slot {slot}, {mode})")
 
             state = self.get_sculpt_paint(sid)
             state["painted_triangles"] = int(n_painted)
@@ -1265,14 +1318,40 @@ class Workspace:
                     all_ok = all(ps.watertight for _, ps in sculpts)
                     total_tris = sum(ps.triangles for _, ps in sculpts)
                     total_vol = sum(ps.volume_mm3 for _, ps in sculpts)
-                    mass_g = total_vol * 0.00124  # PLA ~1.24 g/cm3
+                    mass_g = total_vol * float(self.project.data.rules.density) * 1e-6  # solid, g
+                    try:
+                        from ..geometry.print_estimate import estimate_print
+
+                        _pr_nozzle = (
+                            float(self.project.printer.nozzles[0].dia) if self.project.printer.nozzles
+                            else float(self.project.data.rules.nozzle)
+                        )
+                        est = estimate_print(
+                            [p for _, ps in sculpts for p in ps.parts],
+                            printer_id=self.project.printer.id,
+                            printer_slots=self.project.printer.slots,
+                            layer_mm=float(self.project.data.rules.layer),
+                            nozzle_mm=_pr_nozzle,
+                            density_kg_m3=float(self.project.data.rules.density),
+                        )
+                    except Exception:  # noqa: BLE001
+                        est = None
                     bmin = [min(ps.bbox_min[i] for _, ps in sculpts) for i in range(3)]
                     bmax = [max(ps.bbox_max[i] for _, ps in sculpts) for i in range(3)]
                     dims = [bmax[i] - bmin[i] for i in range(3)]
                     fits = dims[0] <= bed[0] and dims[1] <= bed[1] and dims[2] <= bed[2]
 
                     all_sculpt_parts = [p for _, ps in sculpts for p in ps.parts]
+                    _pr_nozzle = (
+                        float(self.project.printer.nozzles[0].dia) if self.project.printer.nozzles
+                        else float(self.project.data.rules.nozzle)
+                    )
                     pr = analyze_sculpt_printability(all_sculpt_parts, max_overhang_deg=max_ov)
+                    try:
+                        from ..geometry.print_estimate import analyze_thin_features
+                        thin = analyze_thin_features(all_sculpt_parts, nozzle_mm=_pr_nozzle)
+                    except Exception:  # noqa: BLE001
+                        thin = None
                     n_comp = pr["component_count"]
                     n_seat = pr["seated_count"]
                     n_float = pr["floating_count"]
@@ -1300,11 +1379,12 @@ class Workspace:
 
                     ov_area = pr["overhang_area_mm2"]
                     ov_pct = float(pr.get("overhang_pct") or 0.0)
+                    ov_deg = float(pr.get("overhang_deg") or max_ov)
                     ov_status = "warn" if (ov_area > 180.0 and ov_pct >= 2.0) or ov_area > 400.0 else "ok"
                     ov_detail = (
-                        f"{ov_area:.0f} mm² ({ov_pct:.1f}% of surface) steeper than {max_ov:.0f}° — enable Organic/Tree supports in slicer, or click Fix It to clean spikes / adjust pose"
+                        f"{ov_area:.0f} mm² ({ov_pct:.1f}% of surface) steeper than {ov_deg:.0f}° — enable Organic/Tree supports in slicer, or click Fix It to clean spikes / adjust pose"
                         if ov_status == "warn"
-                        else f"Self-supporting (< {max_ov:.0f}° overhang budget)"
+                        else f"Self-supporting (< {ov_deg:.0f}° overhang budget)"
                     )
 
                     sculpt_findings = [
@@ -1326,6 +1406,36 @@ class Workspace:
                             "detail": ov_detail,
                             "value": ov_area, "quantity": "area", "refs": [sm.id for sm, _ in sculpts], "points": [],
                         },
+                        *(
+                            [{
+                                "stage": "part", "code": "thin_walls", "title": "Thin features",
+                                "status": "warn" if (thin["thin_pct"] >= 1.5 or (thin["thin_pct"] >= 0.8 and thin["thin_area_mm2"] >= 60.0)) else "ok",
+                                "detail": (
+                                    f"{thin['thin_pct']:.1f}% of surface ({thin['thin_area_mm2']:.0f} mm²) thinner than {thin['min_wall_mm']:.1f} mm "
+                                    f"(2× {thin['nozzle_mm']:.2g} mm nozzle; min ~{thin['min_thickness_mm']:.2f} mm) — scale up or thicken fragile tips"
+                                    if (thin["thin_pct"] >= 1.5 or (thin["thin_pct"] >= 0.8 and thin["thin_area_mm2"] >= 60.0))
+                                    else f"Wall thickness clears {thin['min_wall_mm']:.1f} mm minimum (2× {thin['nozzle_mm']:.2g} mm nozzle)"
+                                ),
+                                "value": thin["min_thickness_mm"] if thin["min_thickness_mm"] is not None else thin["min_wall_mm"],
+                                "quantity": "length", "refs": [sm.id for sm, _ in sculpts], "points": [],
+                            }]
+                            if thin is not None else []
+                        ),
+                        *(
+                            [{
+                                "stage": "part", "code": "filament_slots", "title": "Filament slots",
+                                "status": "warn",
+                                "detail": (
+                                    f"Uses {len(est['slots'])} painted colours, but {self.project.printer.name} has "
+                                    f"{self.project.printer.slots} slot{'s' if self.project.printer.slots != 1 else ''} — "
+                                    "merge an accent slot in Color & Export"
+                                ),
+                                "value": len(est["slots"]), "quantity": "count",
+                                "refs": [sm.id for sm, _ in sculpts], "points": [],
+                            }]
+                            if (est is not None and len(est.get("slots") or []) > int(self.project.printer.slots))
+                            else []
+                        ),
                         {
                             "stage": "part", "code": "bed", "title": "Fits the bed",
                             "status": "ok" if fits else "fail",
@@ -1333,10 +1443,14 @@ class Workspace:
                             "value": None, "quantity": None, "refs": [], "points": [],
                         },
                         {
-                            "stage": "part", "code": "mass", "title": "Mass",
+                            "stage": "part", "code": "mass", "title": "Filament",
                             "status": "ok",
-                            "detail": f"~{mass_g:.0f} g ({total_vol / 1000:.1f} cm³)",
-                            "value": round(mass_g, 1), "quantity": "mass", "refs": [], "points": [],
+                            "detail": (
+                                f"~{est['model_g']:.0f} g printed at {est['assumptions']['infill_pct']:.0f}% infill"
+                                + (f" + ~{est['purge_g']:.0f} g purge ({est['swaps']:,} colour swaps)" if est["purge_g"] > 0 else "")
+                                + f" · {mass_g:.0f} g if solid ({total_vol / 1000:.1f} cm³)"
+                            ) if est else f"~{mass_g:.0f} g if solid ({total_vol / 1000:.1f} cm³)",
+                            "value": round(est["total_g"] if est else mass_g, 1), "quantity": "mass", "refs": [], "points": [],
                         },
                     ]
                     if not (good and good.parts):

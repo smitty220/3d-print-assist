@@ -132,6 +132,10 @@ class SculptPrep(BaseModel):
     base_style: Literal["none", "round", "oval", "square"] = "none"
     base_height_mm: float = Field(default=3.0, ge=1.0, le=20.0)
     base_margin_mm: float = Field(default=4.0, ge=0.0, le=30.0)
+    base_text: str = ""
+    base_text_style: Literal["emboss", "deboss", "inlay"] = "emboss"
+    base_text_font: str = ""
+    base_text_slot: int = Field(default=2, ge=1, le=8)
     keychain_loop: bool = False
     keychain_hole_mm: float = Field(default=4.5, ge=2.0, le=15.0)
     # Print-in-Place Flexi Articulation (precision CAD hinge cuts through the sculpted character)

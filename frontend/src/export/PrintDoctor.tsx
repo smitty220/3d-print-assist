@@ -32,12 +32,6 @@ const CAT_LABEL: Record<string, string> = {
   workflow: 'Workflow',
 }
 
-function formatParams(params: Record<string, unknown>): string {
-  const entries = Object.entries(params).filter(([, v]) => v !== undefined && v !== null)
-  if (!entries.length) return ''
-  return entries.map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`).join(' · ')
-}
-
 export function PrintDoctor({
   doctor,
   rev,
@@ -271,7 +265,6 @@ export function PrintDoctor({
               const key = `${act.id}:${act.target_id}`
               const isRunning = busyActionId === key
               const disabled = act.kind === 'ai' ? Boolean(aiBusy || anyBusy) : anyBusy
-              const paramHint = formatParams(act.params)
               return (
                 <li key={rec.id} className="doctor-rec">
                   <div className="doctor-rec-body">
@@ -280,7 +273,7 @@ export function PrintDoctor({
                       <span className={`doctor-cat ${rec.category}`}>{CAT_LABEL[rec.category] ?? rec.category}</span>
                     </div>
                     <p className="nm">{rec.reason}</p>
-                    {paramHint && <code className="doctor-params">{act.tool}({paramHint})</code>}
+                    {act.summary && act.summary !== rec.reason && <p className="doctor-action-hint">{act.summary}</p>}
                   </div>
                   <button
                     type="button"

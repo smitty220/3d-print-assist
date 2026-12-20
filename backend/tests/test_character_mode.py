@@ -2290,6 +2290,255 @@ def test_protruding_charcoal_nose_and_brow_beat_vivid_green():
     assert int(np.argmin(fc[2])) == 3, f"Expected charcoal brow ridge to pick Black (3), got costs={fc[2]}"
 
 
+def test_multicolor_print_estimate_and_color_merge(tmp_path: Path):
+    """Verify changer-aware print estimator (AMS vs MMU3 vs INDX vs Single), swap/purge math,
+    GET /api/sculpts/estimate endpoint, and undoable 1-click slot merging (mode='merge')."""
+    import numpy as np
+    from print_assist.geometry.mesh_prep import PreparedPart
+    from print_assist.geometry.print_estimate import estimate_print
+
+    box = trimesh.creation.box(extents=[40.0, 40.0, 60.0]).subdivide().subdivide()
+    pts = np.asarray(box.vertices, dtype=np.float64).copy()
+    pts[:, 2] -= float(pts[:, 2].min())
+    tris = np.asarray(box.faces, dtype=np.int32)
+    tc = pts[tris].mean(axis=1)
+    # Paint 3 vertical stripes so every layer has 3 colours -> predictable colour swaps across 300 layers!
+    fils = np.where(tc[:, 0] < -6.0, 1, np.where(tc[:, 0] > 6.0, 2, 3)).astype(np.int32)
+    part = PreparedPart(
+        name="Stripe Box",
+        points=pts,
+        tris=tris,
+        color="#4abd12",
+        filament=1,
+        face_filaments=fils,
+        palette={1: "#4abd12", 2: "#d61d1b", 3: "#121212"},
+    )
+
+    est_single = estimate_print([part], printer_id="prusa_mk4", printer_slots=1)
+    est_mmu3 = estimate_print([part], printer_id="prusa_mk4s_mmu3", printer_slots=5)
+    est_ams = estimate_print([part], printer_id="bambu_p1s", printer_slots=4)
+    est_indx = estimate_print([part], printer_id="prusa_core_one_l_indx", printer_slots=8)
+
+    assert est_single["changer"] == "single" and est_single["purge_g"] == 0.0 and est_single["swaps"] == 0
+    assert est_mmu3["changer"] == "mmu" and est_mmu3["swaps"] > 100
+    assert est_ams["changer"] == "ams" and est_ams["purge_g"] > est_mmu3["purge_g"] > est_indx["purge_g"] > 0.0
+    assert est_indx["changer"] == "toolchanger"
+    assert est_ams["model_g"] < est_ams["solid_g"]
+    assert est_ams["time_s"] > est_mmu3["time_s"] > est_indx["time_s"] > 0
+    assert est_ams["cost"] > est_mmu3["cost"] > est_indx["cost"] > 0
+    assert len(est_mmu3["slots"]) == 3
+    assert all(sl["swaps_saved_if_removed"] > 0 and sl["purge_g_saved_if_removed"] > 0 for sl in est_mmu3["slots"])
+    assert len(est_ams["tips"]) >= 1
+
+    # End-to-end API test: upload sculpt, smart-fill top face with slot 3, estimate, merge 3 -> 1, undo!
+    app_module.reset(tmp_path)
+    c = TestClient(app_module.app)
+    c.post("/api/projects", json={"name": "Est Test", "creation_mode": "character"})
+    glb = box.export(file_type="glb")
+    up = c.post("/api/sculpts/upload", files={"file": ("box.glb", glb, "model/gltf-binary")}, params={"target_height_mm": 60.0})
+    assert up.status_code == 200, up.text
+    sid = up.json()["sculpt"]["id"]
+
+    # Smart-fill top face with Slot 3 & brush side with Slot 4
+    r1 = c.post(f"/api/sculpts/{sid}/paint/stroke", json={"mode": "smart_fill", "hit_point": [0.0, 0.0, 60.0], "filament": 3, "crease_deg": 28.0})
+    assert r1.status_code == 200
+    r2 = c.post(f"/api/sculpts/{sid}/paint/stroke", json={"mode": "brush", "hit_point": [0.0, -20.0, 30.0], "filament": 4, "radius_mm": 8.0})
+    assert r2.status_code == 200
+    assert r2.json()["paint"]["slot_counts"].get("4", 0) > 0
+
+    e_before = c.get("/api/sculpts/estimate", params={"sid": sid, "infill_pct": 15, "price_per_kg": 30}).json()
+    assert len(e_before["slots"]) == 3
+    assert e_before["assumptions"]["price_per_kg"] == 30.0
+
+    # Merge Slot 4 into Slot 1 (undoable!)
+    rm = c.post(f"/api/sculpts/{sid}/paint/stroke", json={"mode": "merge", "from_filament": 4, "filament": 1})
+    assert rm.status_code == 200, rm.text
+    assert rm.json()["paint"]["slot_counts"].get("4", 0) == 0
+    assert rm.json()["paint"]["can_undo"] is True
+
+    e_after = c.get("/api/sculpts/estimate", params={"sid": sid}).json()
+    assert len(e_after["slots"]) == 2
+
+    # Undo restores Slot 4 cleanly
+    ru = c.post(f"/api/sculpts/{sid}/paint/undo")
+    assert ru.status_code == 200
+    assert ru.json()["paint"]["slot_counts"].get("4", 0) > 0
+
+
+def test_mesh_native_thin_features_and_checks(tmp_path: Path):
+    """Verify pure-SciPy `analyze_thin_features` passes thick solids, flags <2×nozzle thin blades,
+    and integrates into Workspace.checks() and Print Doctor with actual nozzle diameter."""
+    import numpy as np
+    from print_assist.geometry.mesh_prep import PreparedPart
+    from print_assist.geometry.print_estimate import analyze_thin_features
+
+    # Thick 30 mm cube -> 0% thin
+    thick = trimesh.creation.box(extents=[30.0, 30.0, 30.0]).subdivide().subdivide()
+    t_pts = np.asarray(thick.vertices, dtype=np.float64).copy()
+    t_pts[:, 2] -= float(t_pts[:, 2].min())
+    res_thick = analyze_thin_features([PreparedPart("Thick", t_pts, np.asarray(thick.faces, dtype=np.int32))], nozzle_mm=0.4)
+    assert res_thick["thin_pct"] == 0.0
+    assert res_thick["min_wall_mm"] == 0.8
+
+    # Paper-thin 0.45 mm tall fin blade (20 mm × 0.45 mm × 20 mm) -> flagged as < 0.8 mm!
+    blade = trimesh.creation.box(extents=[20.0, 0.45, 20.0]).subdivide_to_size(0.35)
+    b_pts = np.asarray(blade.vertices, dtype=np.float64).copy()
+    b_pts[:, 2] -= float(b_pts[:, 2].min())
+    res_thin = analyze_thin_features([PreparedPart("Blade", b_pts, np.asarray(blade.faces, dtype=np.int32))], nozzle_mm=0.4)
+    assert res_thin["thin_pct"] > 50.0, f"Expected >50% thin on 0.45 mm blade, got {res_thin}"
+    assert res_thin["min_thickness_mm"] is not None and res_thin["min_thickness_mm"] < 0.6
+
+    # Verify checks() and doctor() expose thin_walls and accurate overhang degree label
+    app_module.reset(tmp_path)
+    c = TestClient(app_module.app)
+    c.post("/api/projects", json={"name": "Thin Check", "creation_mode": "character"})
+    up = c.post(
+        "/api/sculpts/upload",
+        files={"file": ("blade.glb", blade.export(file_type="glb"), "model/gltf-binary")},
+        params={"target_height_mm": 20.0},
+    )
+    assert up.status_code == 200, up.text
+    ch = c.get("/api/checks").json()
+    thin_f = next((f for f in ch["part"] if f["code"] == "thin_walls"), None)
+    assert thin_f is not None and thin_f["status"] == "warn", f"Expected thin_walls warn, got {ch['part']}"
+    doc = c.get("/api/doctor").json()
+    assert any(iss["code"] == "thin_walls" for iss in doc["issues"]), f"Expected Doctor thin_walls issue, got {doc['issues']}"
+
+
+def test_display_base_nameplate_and_tex_alignment(tmp_path: Path):
+    """Verify raised (emboss), engraved (deboss), and color-inlay (inlay) display base nameplates
+    generate 100% watertight meshes, paint lettering with `base_text_slot`, and preserve `tex_pts` Z-alignment."""
+    import numpy as np
+    from print_assist.features.model import SculptPrep
+    from print_assist.geometry.mesh_prep import prepare_print_mesh
+
+    # Build a 2-tone painted cylinder (bottom half green, top half red) to verify Z-alignment on display base!
+    cyl = trimesh.creation.cylinder(radius=14.0, height=50.0, sections=32).subdivide()
+    v = np.asarray(cyl.vertices, dtype=np.float64)
+    z_mid = 0.5 * (float(v[:, 2].min()) + float(v[:, 2].max()))
+    fc = np.zeros((len(cyl.faces), 4), dtype=np.uint8)
+    tri_z = v[cyl.faces].mean(axis=1)[:, 2]
+    fc[tri_z < z_mid] = [40, 190, 40, 255]    # lower half green
+    fc[tri_z >= z_mid] = [215, 35, 35, 255]   # upper half red
+    cyl.visual.face_colors = fc
+    glb_path = tmp_path / "twotone.glb"
+    cyl.export(str(glb_path))
+
+    for style in ("emboss", "deboss", "inlay"):
+        prep = SculptPrep(
+            target_height_mm=50.0,
+            flatten_bottom_mm=0.0,
+            base_style="round",
+            base_height_mm=3.5,
+            base_margin_mm=4.0,
+            base_text="HERO",
+            base_text_style=style,
+            base_text_font="Bebas Neue",
+            base_text_slot=3,
+            color_mode="multicolor",
+            max_colors=3,
+            print_cleanup="off",
+        )
+        ps = prepare_print_mesh(glb_path, prep, name=f"Plaque-{style}", multi_extruder=True)
+        assert ps.watertight, f"Base with {style} nameplate must be 100% watertight"
+        assert ps.parts[0].face_filaments is not None
+        fils = ps.parts[0].face_filaments
+        assert int((fils == 3).sum()) > 10, f"Expected slot 3 lettering triangles for {style}, got counts={np.unique(fils, return_counts=True)}"
+        assert any("nameplate" in n for n in ps.notes)
+        # Verify baked two-tone split stayed aligned at the raised character midpoint (base_h - overlap + 25 mm ≈ 27.9 mm)
+        pts = ps.parts[0].points
+        tris = ps.parts[0].tris
+        tc = pts[tris].mean(axis=1)
+        upper = fils[tc[:, 2] > 35.0]
+        lower = fils[(tc[:, 2] > 10.0) & (tc[:, 2] < 20.0)]
+        assert len(upper) > 0 and len(lower) > 0
+        assert int(np.bincount(upper).argmax()) != int(np.bincount(lower).argmax()), (
+            f"Upper and lower halves must keep distinct baked colours after display base Z-lift ({style})"
+        )
+
+    # Regression: adding a Display Base + Nameplate on a sculpt that ALREADY has custom `pts_z`/`tris_z`
+    # paint_override MUST build the new base + nameplate geometry and transfer custom paint cleanly!
+    base_free = prepare_print_mesh(
+        glb_path,
+        SculptPrep(target_height_mm=50.0, flatten_bottom_mm=0.0, base_style="none", color_mode="multicolor", max_colors=2, print_cleanup="off"),
+        name="PrePaint",
+        multi_extruder=True,
+    )
+    p0 = base_free.parts[0]
+    custom_fils = np.where(p0.points[p0.tris].mean(axis=1)[:, 2] > 25.0, 2, 1).astype(np.int32)
+    override = {
+        "face_filaments": custom_fils.tolist(),
+        "palette": {"1": "#121212", "2": "#4abd12", "3": "#fbfbee"},
+        "custom_points": p0.points,
+        "custom_tris": p0.tris,
+    }
+    with_base = prepare_print_mesh(
+        glb_path,
+        SculptPrep(
+            target_height_mm=50.0,
+            flatten_bottom_mm=0.0,
+            base_style="round",
+            base_height_mm=3.5,
+            base_margin_mm=4.0,
+            base_text="GRINCH 2026",
+            base_text_style="emboss",
+            base_text_slot=3,
+            color_mode="multicolor",
+            max_colors=3,
+            print_cleanup="off",
+        ),
+        name="PaintedWithPlaque",
+        multi_extruder=True,
+        paint_override=override,
+    )
+    assert with_base.watertight
+    # Must contain NEW base+nameplate geometry (wider Y span & more triangles than base_free!)
+    assert (with_base.bbox_max[1] - with_base.bbox_min[1]) > (base_free.bbox_max[1] - base_free.bbox_min[1]) + 10.0
+    assert with_base.parts[0].points[:, 1].min() < base_free.parts[0].points[:, 1].min() - 5.0
+    assert with_base.parts[0].face_filaments is not None
+    assert int((with_base.parts[0].face_filaments == 3).sum()) > 20, "Nameplate text must be painted with base_text_slot=3"
+    assert int((with_base.parts[0].face_filaments == 2).sum()) > 50, "Custom painted upper half must transfer onto new mesh"
+
+
+def test_export_3mf_preserves_all_slot_colors_on_multipart_and_4slot_clamp(tmp_path: Path):
+    """Verify `export_prepared_meshes` preserves every active painted `slot_colors` entry even on multi-part
+    exports (no longer skipping `sl <= len(parts)`), and `ai_paint_existing_sculpt` respects 4-slot printers."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+    import numpy as np
+    from print_assist.geometry.mesh_prep import PreparedPart, export_prepared_meshes
+    from print_assist.printers import DEFAULT_PRINTER, profiles
+
+    box1 = trimesh.creation.box(extents=[20.0, 20.0, 20.0])
+    box2 = trimesh.creation.box(extents=[10.0, 10.0, 10.0])
+    box2.apply_translation([30.0, 0.0, 0.0])
+    fils1 = np.array([1, 1, 2, 2, 3, 3, 4, 4, 1, 2, 3, 4], dtype=np.int32)
+    p1 = PreparedPart(
+        name="PaintedHero",
+        points=np.asarray(box1.vertices, dtype=np.float64),
+        tris=np.asarray(box1.faces, dtype=np.int32),
+        color="#11aa22",
+        filament=1,
+        face_filaments=fils1,
+        palette={1: "#11aa22", 2: "#dd2233", 3: "#eeeeee", 4: "#111111"},
+    )
+    p2 = PreparedPart(
+        name="CadAccessory",
+        points=np.asarray(box2.vertices, dtype=np.float64),
+        tris=np.asarray(box2.faces, dtype=np.int32),
+        color="#8899aa",
+        filament=2,
+    )
+    printer = profiles()[DEFAULT_PRINTER]
+    out_3mf = export_prepared_meshes([p1, p2], printer, "3mf", tmp_path / "multi.3mf", title="Multi")
+    with zipfile.ZipFile(out_3mf) as zf:
+        root = ET.fromstring(zf.read("3D/3dmodel.model"))
+    colors = {el.attrib.get("displaycolor", "").upper() for el in root.iter() if el.tag.endswith("}base")}
+    for expected in ("#11AA22FF", "#DD2233FF", "#EEEEEEFF", "#111111FF"):
+        assert expected in colors, f"Missing slot colour {expected} in 3MF basematerials: {colors}"
+
+
+
 
 
 

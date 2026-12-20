@@ -58,6 +58,7 @@ export default function App() {
   const [photoOpen, setPhotoOpen] = useState<string | null>(null) // reference photo shown in Photos tab
   const [upgrading4View, setUpgrading4View] = useState(false)
   const [aiPainting, setAiPainting] = useState(false)
+  const [paintRev, setPaintRev] = useState(0)
   const [openingSlug, setOpeningSlug] = useState<string | null>(null)
   const [mlStatus, setMlStatus] = useState<MlStatus | null>(null)
   const [ai, setAi] = useState<AiStatus | null>(null)
@@ -617,7 +618,13 @@ export default function App() {
     if (hasSculpts || creationMode === 'character') {
       const sculptIds = tree?.sculpts?.map((s) => s.id).join(', ') || 'M1'
       if (f.code === 'overhang') {
-        return `Fix print check "${f.title}" (${statusLabel}): ${f.detail}. Inspect all 8 views (Front, Back, Left, Right + ISO/Top/Bottom) of the current 3D model (${sculptIds}) with render_preview(view="sheet") and inspect_sculpt_anatomy, keep crisp sculpted texture intact (use texture-preserving print_cleanup="auto" rather than over-smoothing!), and reduce steep >45° overhangs (adjust orientation/base with update_mesh_prep, or revise into a compact tucked collectible pose if limbs/props overhang heavily), then verify with render_preview(view="sheet") and run_checks.`
+        return `Fix print check "${f.title}" (${statusLabel}): ${f.detail}. Inspect all 8 views (Front, Back, Left, Right + ISO/Top/Bottom) of the current 3D model (${sculptIds}) with render_preview(view="sheet") and inspect_sculpt_anatomy, keep crisp sculpted texture intact (use texture-preserving print_cleanup="auto" rather than over-smoothing!), and reduce steep overhangs (adjust orientation/base with update_mesh_prep, or revise into a compact tucked collectible pose if limbs/props overhang heavily), then verify with render_preview(view="sheet") and run_checks.`
+      }
+      if (f.code === 'thin_walls') {
+        return `Fix print check "${f.title}" (${statusLabel}): ${f.detail}. Inspect ${sculptIds} with render_preview(view="sheet") and either scale up via update_mesh_prep or thicken fragile tips so every feature clears 2× the nozzle diameter, then verify with run_checks.`
+      }
+      if (f.code === 'filament_slots') {
+        return `Fix print check "${f.title}" (${statusLabel}): ${f.detail}. Review the active filament colours on ${sculptIds} and advise which minor accent slot to merge so the sculpt fits the selected printer's slot count cleanly.`
       }
       if (f.code === 'bed_contact') {
         return `Fix print check "${f.title}" (${statusLabel}): ${f.detail}. Inspect the current 3D model (${sculptIds}) with render_preview(view="sheet"), seat every part/segment flat on the Z=0 build plate with solid first-layer contact (e.g. increase flatten_bottom_mm or add a flat base via update_mesh_prep, or re-seat floating segments at Z=0 in build_blender_character), then verify with render_preview(view="sheet") and run_checks so bed_contact is ok.`
@@ -787,7 +794,7 @@ export default function App() {
     else if (kind === 'param') setDialog({ type: 'param', name: id })
     else if (kind === 'ref') setDialog({ type: 'ref', id })
     else if (kind === 'sketch') { setSketchId(id); setMode('sketch') }
-    else if (kind === 'body') setMode('export')
+    else if (kind === 'body' || kind === 'sculpt') setMode('export')
   }
 
   // The Plates tab lays the parts out only while it is open: the shown plate is fetched when the tab opens, another
@@ -890,6 +897,17 @@ export default function App() {
     </>
   )
 
+  const handleSculptUpdated = useCallback((nextPart?: PartState) => {
+    if (nextPart) setPart(nextPart)
+    setPaintRev((n) => n + 1)
+    Promise.all([
+      api.tree().then(setTree),
+      ...(nextPart ? [] : [api.part().then(setPart)]),
+      api.checks().then(setChecks),
+      api.doctor().then(setDoctor),
+    ]).catch(() => {})
+  }, [])
+
   if (file && !file.open) {
     return (
       <div className="start">
@@ -927,6 +945,20 @@ export default function App() {
     run(() => api.settings({ slicer: id })).then(() => api.project().then(setProject))
   }
 
+  const sculptList = tree.sculpts ?? []
+  const activeSculptId = (() => {
+    if (!sculptList.length) return null
+    if (selected?.startsWith('sculpt:')) {
+      const want = selected.slice(7)
+      if (sculptList.some((s) => s.id === want)) return want
+    }
+    return sculptList[0].id
+  })()
+
+  const showPartRibbon =
+    mode === 'part' &&
+    !(creationMode === 'character' && tree.features.length === 0 && tree.sketches.length === 0)
+
   return (
     <div className={`app mode-${mode}`}>
       {modals}
@@ -935,7 +967,7 @@ export default function App() {
         printers={printers} printer={activePrinter} onPrinter={onPrinter}
         slicers={slicers} slicer={activeSlicer} onSlicer={onSlicer} />
 
-      {mode === 'sketch' ? <div ref={setToolbarHost} className="toolbar-host" /> : mode === 'plates' ? <div className="toolbar-wrap" /> : (
+      {mode === 'sketch' ? <div ref={setToolbarHost} className="toolbar-host" /> : !showPartRibbon ? <div className="toolbar-wrap" /> : (
         <div className="toolbar-wrap">
           <PartToolbar onTool={onTool} active={sketchMenu ? 'sketch' : null} />
           {sketchMenu && (
@@ -1011,7 +1043,8 @@ export default function App() {
                 await Promise.all([api.printers().then(setPrinters), api.project().then(setProject), api.checks().then(setChecks), api.doctor().then(setDoctor), api.tree().then(setTree)])
               }}
               onOps={onOps} preview={preview} onPreview={setPreview} onError={setError}
-              onFixCheck={fixCheck} aiBusy={Boolean(ai?.chat.running || fixingCheckKey)} fixingCheckKey={fixingCheckKey} />}
+              onFixCheck={fixCheck} aiBusy={Boolean(ai?.chat.running || fixingCheckKey)} fixingCheckKey={fixingCheckKey}
+              fonts={fonts} partRev={(part?.rev ?? 0) + paintRev} onSculptUpdated={handleSculptUpdated} />}
             {mode === 'part' && (
               <div className="legend">
                 <span><Icon name="bolt" size={12} color="var(--stale)" fill="var(--stale)" /> needs update</span>
@@ -1045,9 +1078,9 @@ export default function App() {
             hasSheet={(tree.sculpts?.length ?? 0) > 0}
             hasPhotos={uploadedPhotos.length > 0}
             canvasView={shownConcept ? 'design' : sheetOpen ? 'sheet' : shownPhoto ? 'photos' : 'model'}
-            activeSculptId={tree.sculpts?.[0]?.id ?? null}
+            activeSculptId={activeSculptId}
             aiPainting={aiPainting}
-            onPartUpdated={setPart}
+            onPartUpdated={handleSculptUpdated}
             onAiPaint={autoPaintSculpt}
             onCanvasView={(v) => {
               if (v === 'design' && concepts[0]) {

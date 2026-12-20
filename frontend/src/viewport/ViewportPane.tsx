@@ -191,13 +191,24 @@ export function ViewportPane({
     v.syncPaintCursor()
   }, [paintActive, paintTool, radiusMm, bandMm, activeHex])
 
-  // Fetch current sculpt paint palette when Paint toolbar opens or sculpt changes
+  // Pre-fetch current sculpt paint palette whenever active sculpt or mesh revision changes (and when Paint opens),
+  // clearing stale state immediately on sculpt switch and retrying once so swatches ALWAYS show the model's real colors!
   useEffect(() => {
-    if (!paintActive || !activeSculptId) return
+    setPaintState((prev) => (prev && prev.id !== activeSculptId ? null : prev))
+    if (!activeSculptId) return
     let live = true
-    api.sculptPaint(activeSculptId).then((st) => { if (live) setPaintState(st) }).catch(() => {})
+    const load = (attempt = 0) => {
+      api.sculptPaint(activeSculptId)
+        .then((st) => {
+          if (live) setPaintState(st)
+        })
+        .catch(() => {
+          if (live && attempt === 0) setTimeout(() => { if (live) load(1) }, 350)
+        })
+    }
+    load(0)
     return () => { live = false }
-  }, [paintActive, activeSculptId, part?.rev])
+  }, [activeSculptId, part?.rev, paintActive])
 
   // Roving-tabindex keyboard fallback for the Paint toolbar ONLY when native `focusgroup` is unsupported
   useEffect(() => {
@@ -461,11 +472,16 @@ export function ViewportPane({
             <div className="paint-grp swatches" role="group" aria-label="Filament slots">
               {slotNumbers.map((s) => {
                 const col = palette[String(s)] ?? DEFAULT_PALETTE[String(s)]
+                const h = col.replace('#', '')
+                const lum = h.length === 6
+                  ? 0.299 * parseInt(h.slice(0, 2), 16) + 0.587 * parseInt(h.slice(2, 4), 16) + 0.114 * parseInt(h.slice(4, 6), 16)
+                  : 100
+                const lightSwatch = lum > 175
                 return (
                   <button
                     key={s}
                     type="button"
-                    className="swatch"
+                    className={`swatch${lightSwatch ? ' light' : ''}`}
                     aria-pressed={paintSlot === s}
                     aria-label={`Extruder ${s} (${col})`}
                     title={`Extruder ${s} (${col})`}
@@ -588,14 +604,24 @@ export function ViewportPane({
               )}
             </div>
           </div>
-          <p className="sr-only" role="status">{paintStatus}</p>
+          <p className={paintStatus ? 'paint-status-pill' : 'sr-only'} role="status">{paintStatus}</p>
         </>
       )}
       {!plateMode && part && !part.bodies.length && !references.length && <div className="empty">Nothing built yet: start with a sketch, then extrude it — or ask the AI.</div>}
       {children}
       <div className="vinfo">{plateMode
         ? (plate ? `Plate ${plate.plate} · ${plate.objects.length} object${plate.objects.length === 1 ? '' : 's'}` : <span className="spin-row"><Spinner size={12} decorative /> Laying out…</span>)
-        : part ? `${(part.volume / 1000).toFixed(1)} cm³ · ${(part.mass * 1000).toFixed(0)} g` : ''}</div>
+        : (() => {
+            if (!part) return ''
+            const bbs = part.bodies.map((b) => b.mesh).filter((m) => m?.bbox_min && m?.bbox_max)
+            let dims = ''
+            if (bbs.length) {
+              const mn = [0, 1, 2].map((i) => Math.min(...bbs.map((m) => m.bbox_min[i])))
+              const mx = [0, 1, 2].map((i) => Math.max(...bbs.map((m) => m.bbox_max[i])))
+              dims = `${(mx[0] - mn[0]).toFixed(0)} × ${(mx[1] - mn[1]).toFixed(0)} × ${(mx[2] - mn[2]).toFixed(0)} mm · `
+            }
+            return `${dims}${(part.volume / 1000).toFixed(1)} cm³ · ${(part.mass * 1000).toFixed(0)} g solid`
+          })()}</div>
     </section>
   )
 }

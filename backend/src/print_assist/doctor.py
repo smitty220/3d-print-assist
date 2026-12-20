@@ -247,8 +247,16 @@ def diagnose_workspace(w: Any) -> dict[str, Any]:
     if sculpts_prepared:
         all_parts = [p for _, ps in sculpts_prepared for p in ps.parts]
         max_ov = float(rules.max_overhang)
+        nozzle_dia = float(printer.nozzles[0].dia) if printer.nozzles else float(rules.nozzle)
         pr = analyze_sculpt_printability(all_parts, max_overhang_deg=max_ov)
         rough = _measure_mesh_roughness(all_parts)
+        try:
+            from .geometry.print_estimate import analyze_thin_features, estimate_print
+            thin_all = analyze_thin_features(all_parts, nozzle_mm=nozzle_dia)
+        except Exception:  # noqa: BLE001
+            analyze_thin_features = None  # type: ignore[assignment]
+            estimate_print = None  # type: ignore[assignment]
+            thin_all = None
 
         bmin = [min(ps.bbox_min[i] for _, ps in sculpts_prepared) for i in range(3)]
         bmax = [max(ps.bbox_max[i] for _, ps in sculpts_prepared) for i in range(3)]
@@ -263,6 +271,14 @@ def diagnose_workspace(w: Any) -> dict[str, Any]:
             "overhang_pct": float(pr.get("overhang_pct") or 0.0),
             "jagged_pct": float(rough["jagged_pct"]),
             "needle_vertices": int(rough["needle_vertices"]),
+            **(
+                {
+                    "thin_pct": float(thin_all["thin_pct"]),
+                    "thin_area_mm2": float(thin_all["thin_area_mm2"]),
+                    "nozzle_mm": round(nozzle_dia, 2),
+                }
+                if thin_all is not None else {"nozzle_mm": round(nozzle_dia, 2)}
+            ),
         })
 
         # If this sculpt came from a single-view 2D concept (pre-4-view upgrade), recommend upgrading to a 4-view 2D
@@ -486,9 +502,10 @@ def diagnose_workspace(w: Any) -> dict[str, Any]:
                     )
                 )
 
-            # 4. Steep >45° overhangs
+            # 4. Steep overhangs (report the exact effective angle evaluated by mesh_prep)
             ov_area = float(s_pr["overhang_area_mm2"])
             ov_pct = float(s_pr.get("overhang_pct") or 0.0)
+            ov_deg = float(s_pr.get("overhang_deg") or max_ov)
             if (ov_area > 180.0 and ov_pct >= 2.0) or ov_area > 400.0:
                 ov_acts: list[DoctorAction] = []
                 best_ori = (
@@ -506,7 +523,7 @@ def diagnose_workspace(w: Any) -> dict[str, Any]:
                             id="optimize_orientation",
                             label=f"{best_ori['label']} (-{best_ori['reduction_pct']:.0f}%)",
                             summary=(
-                                f"Re-orient {sm.name} to cut >{max_ov:.0f}° overhangs from "
+                                f"Re-orient {sm.name} to cut >{ov_deg:.0f}° overhangs from "
                                 f"{best_ori['overhang_before_mm2']:.0f} to {best_ori['overhang_after_mm2']:.0f} mm²."
                             ),
                             kind="instant",
@@ -543,7 +560,7 @@ def diagnose_workspace(w: Any) -> dict[str, Any]:
                         target_id=sid,
                         ai_prompt=(
                             f'Inspect all 8 views of {sid} ("{sm.name}") with render_preview(view="sheet") and '
-                            f"reduce its {ov_area:.0f} mm² ({ov_pct:.1f}%) steep >{max_ov:.0f}° overhangs while "
+                            f"reduce its {ov_area:.0f} mm² ({ov_pct:.1f}%) steep >{ov_deg:.0f}° overhangs while "
                             "preserving all crisp sculpted texture (keep print_cleanup='auto')."
                         ),
                     )
@@ -553,13 +570,112 @@ def diagnose_workspace(w: Any) -> dict[str, Any]:
                         id=f"overhang:{sid}",
                         code="overhang",
                         severity="warn",
-                        title="Steep overhangs (>45°)",
-                        detail=f"{ov_area:.0f} mm² ({ov_pct:.1f}% of surface) steeper than {max_ov:.0f}°.",
+                        title=f"Steep overhangs (>{ov_deg:.0f}°)",
+                        detail=f"{ov_area:.0f} mm² ({ov_pct:.1f}% of surface) steeper than {ov_deg:.0f}°.",
                         target_id=sid,
-                        slicer_tip="Enable Organic / Tree supports (auto, on build plate only) in Bambu/PrusaSlicer for clean removal.",
+                        slicer_tip="Enable Organic / Tree supports (auto, on build plate only) in your slicer for clean removal.",
                         actions=ov_acts,
                     )
                 )
+
+            # 4b. Mesh-native thin walls / fragile tips (< 2× nozzle diameter)
+            if analyze_thin_features is not None:
+                s_thin = analyze_thin_features(ps.parts, nozzle_mm=nozzle_dia)
+                if float(s_thin["thin_pct"]) >= 1.5 or (float(s_thin["thin_pct"]) >= 0.8 and float(s_thin["thin_area_mm2"]) >= 60.0):
+                    scaled_h = round(min(float(bed[2]) * 0.92, max(sdz * 1.25, sdz + 15.0)), 1)
+                    thin_acts: list[DoctorAction] = []
+                    if scaled_h > sdz + 1.0:
+                        thin_acts.append(
+                            DoctorAction(
+                                id="scale_up_thin_features",
+                                label=f"Scale Up to {scaled_h:g} mm",
+                                summary=f"Uniformly scale {sm.name} by +25% so thin tips clear {s_thin['min_wall_mm']:.1f} mm.",
+                                kind="instant",
+                                tool="update_mesh_prep",
+                                target_id=sid,
+                                params={"target_height_mm": scaled_h},
+                                safe_auto=False,
+                            )
+                        )
+                    issues.append(
+                        DoctorIssue(
+                            id=f"thin_walls:{sid}",
+                            code="thin_walls",
+                            severity="warn",
+                            title=f"Thin walls (<{s_thin['min_wall_mm']:.1f} mm)",
+                            detail=(
+                                f"{s_thin['thin_pct']:.1f}% of surface ({s_thin['thin_area_mm2']:.0f} mm²) is thinner than "
+                                f"2× your {nozzle_dia:.2g} mm nozzle (min ~{s_thin['min_thickness_mm']:.2f} mm)."
+                            ),
+                            target_id=sid,
+                            slicer_tip="Enable Arachne perimeter generator / 'Detect thin walls' in your slicer, or scale up.",
+                            actions=thin_acts,
+                        )
+                    )
+
+            # 4c. Multicolor printer-slot overflow & purge waste advisory
+            n_painted_slots = 1
+            if estimate_print is not None:
+                try:
+                    s_est = estimate_print(
+                        ps.parts,
+                        printer_id=printer.id,
+                        printer_slots=int(printer.slots),
+                        layer_mm=float(rules.layer),
+                        nozzle_mm=nozzle_dia,
+                        density_kg_m3=float(rules.density),
+                    )
+                    n_used = len(s_est.get("slots") or [])
+                    n_painted_slots = max(1, n_used)
+                    if n_used > int(printer.slots):
+                        issues.append(
+                            DoctorIssue(
+                                id=f"filament_slots:{sid}",
+                                code="filament_slots",
+                                severity="warn",
+                                title=f"Uses {n_used} colours ({printer.slots}-slot printer)",
+                                detail=(
+                                    f"{sm.name} is painted with {n_used} filament slots, exceeding {printer.name}'s "
+                                    f"{printer.slots}-slot capacity. Merge an accent colour in Color & Export."
+                                ),
+                                target_id=sid,
+                                slicer_tip="Open Color & Export → Sculpt Palette to merge a minor accent slot in 1 click.",
+                                actions=[],
+                            )
+                        )
+                    elif float(s_est["purge_g"]) > 0.6 * max(1.0, float(s_est["model_g"])) and n_used >= 3:
+                        # Recommend merging the minor slot with highest swap savings if one exists
+                        best_merge = max(
+                            (sl for sl in s_est["slots"] if sl["slot"] != 1),
+                            key=lambda sl: sl["swaps_saved_if_removed"],
+                            default=None,
+                        )
+                        if best_merge and best_merge["swaps_saved_if_removed"] > 0:
+                            advisor.append(
+                                ToolRecommendation(
+                                    id=f"adv_purge_tip:{sid}",
+                                    title=f"Cut ~{best_merge['purge_g_saved_if_removed']:.0f} g Purge Waste",
+                                    reason=(
+                                        f"Multicolor purging adds ~{s_est['purge_g']:.0f} g ({s_est['swaps']:,} swaps). "
+                                        f"Merging Slot {best_merge['slot']} in Color & Export saves ~{best_merge['swaps_saved_if_removed']:,} swaps."
+                                    ),
+                                    category="finish",
+                                    action=DoctorAction(
+                                        id="ai_optimize_palette",
+                                        label="Ask AI to Simplify",
+                                        summary="Ask AI to inspect the palette or merge minor accent colours cleanly.",
+                                        kind="ai",
+                                        tool="chat",
+                                        target_id=sid,
+                                        ai_prompt=(
+                                            f"Review the multicolor palette of {sid} ({n_used} slots, ~{s_est['purge_g']:.0f} g purge waste) "
+                                            "and suggest which accent colour could be merged without hurting the look."
+                                        ),
+                                    ),
+                                )
+                            )
+                except Exception:  # noqa: BLE001
+                    pass
 
             # 5. Exceeds printer bed
             if sdx > bed[0] + 0.1 or sdy > bed[1] + 0.1 or sdz > bed[2] + 0.1:
@@ -594,13 +710,13 @@ def diagnose_workspace(w: Any) -> dict[str, Any]:
                         code="scale",
                         severity="warn",
                         title="Very small print height",
-                        detail=f"{sm.name} is only {sdz:.1f} mm tall — fine sculpted features may be smaller than a 0.4 mm nozzle.",
+                        detail=f"{sm.name} is only {sdz:.1f} mm tall — fine sculpted features may be smaller than a {nozzle_dia:.2g} mm nozzle.",
                         target_id=sid,
                         actions=[
                             DoctorAction(
                                 id="scale_recommended_height",
                                 label="Scale to 65 mm",
-                                summary="Scale uniformly to 65 mm tall so carved features resolve cleanly on a 0.4 mm nozzle.",
+                                summary=f"Scale uniformly to 65 mm tall so carved features resolve cleanly on a {nozzle_dia:.2g} mm nozzle.",
                                 kind="instant",
                                 tool="update_mesh_prep",
                                 target_id=sid,
@@ -686,7 +802,7 @@ def diagnose_workspace(w: Any) -> dict[str, Any]:
                     )
                 )
 
-            if printer.slots > 1 and prep.color_mode == "single":
+            if printer.slots > 1 and prep.color_mode == "single" and n_painted_slots <= 1:
                 advisor.append(
                     ToolRecommendation(
                         id=f"adv_multicolor:{sid}",

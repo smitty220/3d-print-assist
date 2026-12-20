@@ -54,7 +54,7 @@ export function PlatesPane({ tree, plate, onPlate, slicers, slicer, onError, onF
     return (
       <div className="plates-pane">
         <h2>Print plates</h2>
-        <p className="note">No plate layout yet. Ask Claude to lay the parts out on plates for your printer.</p>
+        <p className="note">No plate layout yet. Ask the AI assistant to lay the parts out on plates for your printer.</p>
       </div>
     )
   }

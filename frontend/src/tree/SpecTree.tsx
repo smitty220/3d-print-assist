@@ -5,7 +5,7 @@ import { Fragment, useState } from 'react'
 import type { ParamNode, Tree } from '../api'
 import { Icon, StatusIcon } from '../ui/icons'
 
-export type NodeKey = string // "param:h" | "sketch:S1" | "feature:F1" | "body:B1" | "ref:R1"
+export type NodeKey = string // "param:h" | "sketch:S1" | "feature:F1" | "body:B1" | "sculpt:M1" | "ref:R1"
 
 export function fmtValue(p: Pick<ParamNode, 'quantity' | 'value'>): string {
   if (p.value == null) return '—'
@@ -26,7 +26,7 @@ interface Props {
 }
 
 export function SpecTree({ tree, selected, onSelect, onEdit, onRollback, onToggleRef }: Props) {
-  const [open, setOpen] = useState<Record<string, boolean>>({ params: true, sketches: true, bodies: true, refs: true, history: true })
+  const [open, setOpen] = useState<Record<string, boolean>>({ sculpts: true, params: true, sketches: true, bodies: true, refs: true, history: true })
   const [dragging, setDragging] = useState(false)
   const sel = selected ?? ''
   // What lights up: a parameter's users, or the parameters a sketch / feature reads.
@@ -70,22 +70,38 @@ export function SpecTree({ tree, selected, onSelect, onEdit, onRollback, onToggl
     {p.status !== 'ok' && <StatusIcon status={p.status} />}
   </>)
 
+  const sculpts = tree.sculpts ?? []
+  const isSculptOnly = sculpts.length > 0 && tree.features.length === 0 && tree.sketches.length === 0 && tree.params.length === 0
+
   return (
     <ul className="tree" role="tree" aria-label={tree.name}>
       <li><div className="node root"><Icon name="part" size={16} color="var(--accent)" /><span className="lb">{tree.name}</span></div></li>
-      {folder('params', 'Parameters', tree.params.length)}
+      {sculpts.length > 0 && folder('sculpts', 'Sculpts', sculpts.length)}
+      {open.sculpts && sculpts.map((s) => row(`sculpt:${s.id}`, 1, <>
+        <span className="sw" style={{ background: s.color ?? 'var(--accent)' }} />
+        <span className="lb">
+          {s.id}
+          <span className="nm">
+            {' '}· {s.name}
+            {s.prep.target_height_mm > 0 ? ` (${Math.round(s.prep.target_height_mm)} mm)` : ''}
+            {s.prep.base_style !== 'none' ? ` · ${s.prep.base_style} base` : ''}
+          </span>
+        </span>
+        <StatusIcon status={s.watertight ? 'ok' : 'fail'} />
+      </>))}
+      {(!isSculptOnly || tree.params.length > 0) && folder('params', 'Parameters', tree.params.length)}
       {open.params && plain.map(paramRow)}
       {open.params && rel.length > 0 && <li><div className="node sub" style={{ paddingLeft: 22 }}>Relations</div></li>}
       {open.params && rel.map(paramRow)}
-      {folder('sketches', 'Sketches', tree.sketches.length)}
+      {(!isSculptOnly || tree.sketches.length > 0) && folder('sketches', 'Sketches', tree.sketches.length)}
       {open.sketches && tree.sketches.map((s) => row(`sketch:${s.id}`, 1, <>
         <Icon name="sketch" size={15} color="var(--sketch)" />
         <span className="lb">{s.id}<span className="nm"> · {s.name}{s.placement.kind === 'face' ? ' (on a face)' : ` (${s.placement.plane})`}</span></span>
         {s.dof != null && <span className="nm">{s.dof === 0 ? 'fixed' : `${s.dof} dof`}</span>}
         <StatusIcon status={s.status} />
       </>))}
-      {folder('bodies', 'Bodies', tree.bodies.length)}
-      {open.bodies && tree.bodies.map((b) => row(`body:${b.id}`, 1, <>
+      {!isSculptOnly && folder('bodies', 'Bodies', tree.bodies.length)}
+      {!isSculptOnly && open.bodies && tree.bodies.map((b) => row(`body:${b.id}`, 1, <>
         <span className="sw" style={{ background: b.color ?? 'var(--body)' }} />
         <span className="lb">{b.name}<span className="nm"> · {b.features.length + b.fed_by.length} features{b.fed_by.length ? ` (from ${b.fed_by.join(', ')})` : ''}</span></span>
         {b.filament != null && <span className="chip slotchip" title={`Prints in filament slot ${b.filament}`}>{b.filament}</span>}
@@ -102,8 +118,8 @@ export function SpecTree({ tree, selected, onSelect, onEdit, onRollback, onToggl
           <Icon name="eye" size={14} />
         </span>
       </>))}
-      {folder('history', 'History', tree.features.length)}
-      {open.history && tree.features.map((f, i) => (
+      {!isSculptOnly && folder('history', 'History', tree.features.length)}
+      {!isSculptOnly && open.history && tree.features.map((f, i) => (
         <Fragment key={f.id}>
           {i === bar && <Bar onDouble={() => onRollback(null)} setDragging={setDragging} />}
           {row(`feature:${f.id}`, 1, <>
@@ -114,7 +130,7 @@ export function SpecTree({ tree, selected, onSelect, onEdit, onRollback, onToggl
           </>, { dim: i >= bar || f.suppressed, drop: dragging ? () => onRollback(i + 1) : undefined })}
         </Fragment>
       ))}
-      {open.history && bar >= tree.features.length && <Bar onDouble={() => onRollback(null)} setDragging={setDragging} />}
+      {!isSculptOnly && open.history && bar >= tree.features.length && <Bar onDouble={() => onRollback(null)} setDragging={setDragging} />}
     </ul>
   )
 }

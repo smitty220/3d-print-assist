@@ -811,6 +811,231 @@ def repair_to_manifold(mesh: trimesh.Trimesh, max_voxel_res: int = 128) -> tuple
     return mf, notes
 
 
+def _text_to_cross_section(
+    text: str,
+    font_name: str,
+    max_width: float,
+    max_height: float,
+) -> tuple[m3d.CrossSection, float, float] | None:
+    """Convert a short nameplate string into a centered, watertight 2D `manifold3d.CrossSection` (mm)."""
+    clean = " ".join(str(text or "").strip().split())
+    if not clean:
+        return None
+    try:
+        from fontTools.pens.basePen import BasePen
+        from fontTools.ttLib import TTFont
+        from ..fonts import DEFAULT_FONT, families
+    except Exception:  # noqa: BLE001
+        return None
+
+    fams = families()
+    if not fams:
+        return None
+    fam = None
+    if font_name:
+        want = font_name.strip().lower()
+        for k, v in fams.items():
+            if k.lower() == want:
+                fam = v
+                break
+    if fam is None:
+        fam = fams.get(DEFAULT_FONT) or next(iter(fams.values()))
+    font_path = fam.file(bold=True) if "Bold" in fam.files else fam.file()
+    tt = TTFont(str(font_path))
+    cmap = tt.getBestCmap() or {}
+    glyph_set = tt.getGlyphSet()
+    hmtx = tt["hmtx"]
+    upm = float(tt["head"].unitsPerEm or 1000.0)
+
+    class _PolyPen(BasePen):
+        def __init__(self, gs, x_off: float):
+            super().__init__(gs)
+            self.x_off = x_off
+            self.contours: list[list[tuple[float, float]]] = []
+            self._cur: list[tuple[float, float]] = []
+
+        def _moveTo(self, pt):
+            if len(self._cur) >= 3:
+                self.contours.append(self._cur)
+            self._cur = [(pt[0] + self.x_off, pt[1])]
+
+        def _lineTo(self, pt):
+            self._cur.append((pt[0] + self.x_off, pt[1]))
+
+        def _qCurveToOne(self, pt1, pt2):
+            p0 = self._cur[-1] if self._cur else (self.x_off, 0.0)
+            p1 = (pt1[0] + self.x_off, pt1[1])
+            p2 = (pt2[0] + self.x_off, pt2[1])
+            for k in range(1, 7):
+                t = k / 6.0
+                mt = 1.0 - t
+                x = mt * mt * p0[0] + 2.0 * mt * t * p1[0] + t * t * p2[0]
+                y = mt * mt * p0[1] + 2.0 * mt * t * p1[1] + t * t * p2[1]
+                self._cur.append((x, y))
+
+        def _curveToOne(self, pt1, pt2, pt3):
+            p0 = self._cur[-1] if self._cur else (self.x_off, 0.0)
+            p1 = (pt1[0] + self.x_off, pt1[1])
+            p2 = (pt2[0] + self.x_off, pt2[1])
+            p3 = (pt3[0] + self.x_off, pt3[1])
+            for k in range(1, 9):
+                t = k / 8.0
+                mt = 1.0 - t
+                x = mt**3 * p0[0] + 3 * mt**2 * t * p1[0] + 3 * mt * t**2 * p2[0] + t**3 * p3[0]
+                y = mt**3 * p0[1] + 3 * mt**2 * t * p1[1] + 3 * mt * t**2 * p2[1] + t**3 * p3[1]
+                self._cur.append((x, y))
+
+        def _closePath(self):
+            if len(self._cur) >= 3:
+                self.contours.append(self._cur)
+            self._cur = []
+
+        def _endPath(self):
+            self._closePath()
+
+    raw_contours: list[list[tuple[float, float]]] = []
+    cursor_x = 0.0
+    tracking = upm * 0.035  # subtle letter spacing for crisp FDM nozzle clearance
+    for ch in clean:
+        gname = cmap.get(ord(ch)) or cmap.get(ord(ch.upper()))
+        if not gname or gname not in glyph_set:
+            cursor_x += upm * 0.30
+            continue
+        pen = _PolyPen(glyph_set, cursor_x)
+        glyph_set[gname].draw(pen)
+        pen._closePath()
+        raw_contours.extend(pen.contours)
+        adv, _ = hmtx[gname]
+        cursor_x += float(adv) + tracking
+
+    if not raw_contours:
+        return None
+
+    all_xy = np.array([pt for c in raw_contours for pt in c], dtype=np.float64)
+    min_x, min_y = float(all_xy[:, 0].min()), float(all_xy[:, 1].min())
+    max_x, max_y = float(all_xy[:, 0].max()), float(all_xy[:, 1].max())
+    raw_w = max(1e-3, max_x - min_x)
+    raw_h = max(1e-3, max_y - min_y)
+    scale = min(float(max_width) / raw_w, float(max_height) / raw_h)
+    cx = 0.5 * (min_x + max_x)
+    cy = 0.5 * (min_y + max_y)
+
+    scaled_polys: list[list[tuple[float, float]]] = []
+    for c in raw_contours:
+        pts = [((x - cx) * scale, (y - cy) * scale) for x, y in c]
+        # Drop consecutive near-duplicate points for clean manifold triangulation
+        dedup: list[tuple[float, float]] = []
+        for p in pts:
+            if not dedup or math.hypot(p[0] - dedup[-1][0], p[1] - dedup[-1][1]) > 1e-3:
+                dedup.append(p)
+        if len(dedup) >= 3 and math.hypot(dedup[0][0] - dedup[-1][0], dedup[0][1] - dedup[-1][1]) <= 1e-3:
+            dedup.pop()
+        if len(dedup) >= 3:
+            scaled_polys.append(dedup)
+
+    if not scaled_polys:
+        return None
+    cs = m3d.CrossSection(scaled_polys, m3d.FillRule.EvenOdd)
+    if cs.is_empty():
+        return None
+    return cs, raw_w * scale, raw_h * scale
+
+
+def _build_base_with_nameplate(
+    style: BaseStyle,
+    sx: float,
+    sy: float,
+    height: float,
+    margin: float,
+    text: str = "",
+    text_style: Literal["emboss", "deboss", "inlay"] = "emboss",
+    text_font: str = "",
+) -> tuple[m3d.Manifold, dict | None]:
+    """Build display base plinth, optionally integrating a beveled front (-Y) nameplate plaque with 3D text."""
+    base = _build_base(style, sx, sy, height, margin)
+    clean = " ".join(str(text or "").strip().split())
+    if not clean:
+        return base, None
+
+    h = max(1.5, float(height))
+    rx = max(6.0, sx / 2.0 + float(margin))
+    ry = max(6.0, sy / 2.0 + float(margin))
+    front_r = max(rx, ry) if style == "round" else ry
+
+    # Size plaque shelf in front of the base rim (-Y) so feet never cover letters
+    max_text_w = max(26.0, min(max(rx * 2.0, 44.0) - 6.0, 120.0))
+    max_text_h = max(5.5, min(9.5, max(rx, ry) * 0.24))
+    res = _text_to_cross_section(clean, text_font, max_width=max_text_w, max_height=max_text_h)
+    if res is None:
+        return base, None
+    cs, tw, th = res
+
+    pad_x = 4.0
+    pad_y = 2.6
+    plaque_w = max(tw + 2.0 * pad_x, min(rx * 1.4, 34.0))
+    plaque_protrusion = th + 2.0 * pad_y
+    overlap_y = min(4.0, front_r * 0.45)
+    plaque_d = plaque_protrusion + overlap_y
+    y_front = -(front_r + plaque_protrusion)
+    y_center_plaque = y_front + plaque_d / 2.0
+    y_text = -(front_r + plaque_protrusion * 0.5)
+
+    # Rounded-front plaque tab extruded to exact base height `h` (CCW winding for positive CrossSection area)
+    cr = min(3.2, plaque_protrusion * 0.35, plaque_w * 0.2)
+    half_w = plaque_w / 2.0
+    half_d = plaque_d / 2.0
+    pts_2d: list[tuple[float, float]] = [
+        (half_w, half_d),
+        (-half_w, half_d),
+    ]
+    # Rounded front-left corner (CCW: pi -> 3*pi/2)
+    for k in range(7):
+        ang = math.pi + math.pi * 0.5 * (k / 6.0)
+        pts_2d.append((-half_w + cr + cr * math.cos(ang), -half_d + cr + cr * math.sin(ang)))
+    # Rounded front-right corner (CCW: 3*pi/2 -> 2*pi)
+    for k in range(7):
+        ang = 1.5 * math.pi + math.pi * 0.5 * (k / 6.0)
+        pts_2d.append((half_w - cr + cr * math.cos(ang), -half_d + cr + cr * math.sin(ang)))
+    plaque_cs = m3d.CrossSection([pts_2d], m3d.FillRule.Positive)
+    plaque = m3d.Manifold.extrude(plaque_cs, h).translate((0.0, y_center_plaque, 0.0))
+    base_with_plaque = base + plaque
+    if base_with_plaque.is_empty() or base_with_plaque.status() != m3d.Error.NoError:
+        return base, None
+
+    if text_style == "deboss":
+        carve = min(0.75, h * 0.45)
+        txt_mf = m3d.Manifold.extrude(cs, carve + 0.35).translate((0.0, y_text, h - carve))
+        out = base_with_plaque - txt_mf
+        z_lo, z_hi = h - carve - 0.15, h - 0.06
+    elif text_style == "inlay":
+        # 0.12 mm micro-relief (< 1 print layer) creates crisp topological letter boundaries for flush multicolor inlay
+        relief = 0.12
+        txt_mf = m3d.Manifold.extrude(cs, relief + 0.30).translate((0.0, y_text, h - 0.30))
+        out = base_with_plaque + txt_mf
+        z_lo, z_hi = h + 0.03, h + relief + 0.15
+    else:
+        # Raised emboss
+        relief = 0.85
+        txt_mf = m3d.Manifold.extrude(cs, relief + 0.30).translate((0.0, y_text, h - 0.30))
+        out = base_with_plaque + txt_mf
+        z_lo, z_hi = h + 0.08, h + relief + 0.20
+
+    if out.is_empty() or out.status() != m3d.Error.NoError:
+        return base_with_plaque, None
+
+    meta = {
+        "x0": -tw * 0.5 - 0.35,
+        "x1": tw * 0.5 + 0.35,
+        "y0": y_text - th * 0.5 - 0.35,
+        "y1": y_text + th * 0.5 + 0.35,
+        "z0": z_lo,
+        "z1": z_hi,
+        "style": text_style,
+        "text": clean,
+    }
+    return out, meta
+
+
 def _build_base(style: BaseStyle, sx: float, sy: float, height: float, margin: float) -> m3d.Manifold:
     h = max(1.0, float(height))
     rx = max(6.0, sx / 2.0 + float(margin))
@@ -2809,15 +3034,45 @@ def prepare_print_mesh(
                 notes.append(f"flattened bottom by {cut:.2f} mm")
 
     # Optional display base / plinth (skip if flexi articulation is enabled so joints remain free on bed)
+    base_added = False
+    base_shift = (0.0, 0.0, 0.0)
+    base_top_z = 0.0
+    nameplate_meta: dict | None = None
     if prep.base_style != "none" and not has_flexi:
         bb = mf.bounding_box()
         sx = float(bb[3] - bb[0])
         sy = float(bb[4] - bb[1])
         bh = max(1.5, float(prep.base_height_mm))
         overlap = min(0.6, bh * 0.3)
-        base = _build_base(prep.base_style, sx, sy, bh, prep.base_margin_mm)
-        mf = _place_on_bed(base + mf.translate((0.0, 0.0, bh - overlap)))
-        notes.append(f"added {prep.base_style} display base ({bh:.1f} mm)")
+        base, nameplate_meta = _build_base_with_nameplate(
+            prep.base_style,
+            sx,
+            sy,
+            bh,
+            prep.base_margin_mm,
+            text=prep.base_text,
+            text_style=prep.base_text_style,
+            text_font=prep.base_text_font,
+        )
+        combined_base = base + mf.translate((0.0, 0.0, bh - overlap))
+        cbb = combined_base.bounding_box()
+        bdx = -0.5 * (float(cbb[0]) + float(cbb[3]))
+        bdy = -0.5 * (float(cbb[1]) + float(cbb[4]))
+        bdz = -float(cbb[2])
+        mf = combined_base.translate((bdx, bdy, bdz))
+        base_added = True
+        base_shift = (bdx, bdy, (bh - overlap) + bdz)
+        base_top_z = bh + bdz
+        if nameplate_meta is not None:
+            nameplate_meta["x0"] += bdx
+            nameplate_meta["x1"] += bdx
+            nameplate_meta["y0"] += bdy
+            nameplate_meta["y1"] += bdy
+            nameplate_meta["z0"] += bdz
+            nameplate_meta["z1"] += bdz
+            notes.append(f"added {prep.base_style} display base ({bh:.1f} mm) with {prep.base_text_style} nameplate \"{nameplate_meta['text']}\"")
+        else:
+            notes.append(f"added {prep.base_style} display base ({bh:.1f} mm)")
 
     # Optional keychain loop at top peak (applied before flexi cuts so it stays anchored to head/body)
     if prep.keychain_loop:
@@ -2867,12 +3122,17 @@ def prepare_print_mesh(
     final_tris = np.asarray(final_tm.faces, dtype=np.int32)
     is_organic_sculpt = len(raw.faces) >= 4000
 
-    # Align `tex_pts` final frame (accounts for bottom cut & bed recentering)
+    # Align `tex_pts` final frame (accounts for bottom cut, display-base Z lift / plaque shift & bed recentering)
     if tex_pts is not None:
         if applied_bottom_cut > 0:
             tex_pts[:, 2] -= float(applied_bottom_cut)
-        tex_pts[:, 0] += 0.5 * (float(bb[0] + bb[3]) - float(tex_pts[:, 0].min() + tex_pts[:, 0].max()))
-        tex_pts[:, 1] += 0.5 * (float(bb[1] + bb[4]) - float(tex_pts[:, 1].min() + tex_pts[:, 1].max()))
+        if base_added:
+            tex_pts[:, 0] += float(base_shift[0])
+            tex_pts[:, 1] += float(base_shift[1])
+            tex_pts[:, 2] += float(base_shift[2])
+        else:
+            tex_pts[:, 0] += 0.5 * (float(bb[0] + bb[3]) - float(tex_pts[:, 0].min() + tex_pts[:, 0].max()))
+            tex_pts[:, 1] += 0.5 * (float(bb[1] + bb[4]) - float(tex_pts[:, 1].min() + tex_pts[:, 1].max()))
 
     # Build per-triangle internal hinge-keepout mask (strictly inside each mechanical pin/tongue/pocket volume
     # — never overwriting the outer lateral cream belly flanks on narrow rear tail links!)
@@ -2931,18 +3191,68 @@ def prepare_print_mesh(
                     ov_pts_arr = cp_a
                     ov_tris_arr = ct_a
 
-    # Fast short-circuit when persisted custom paint already carries its exact matching mesh topology!
+    # Fast short-circuit ONLY when persisted custom paint matches the CURRENT prepared geometry!
+    # If geometry changed (e.g. Display Base, Nameplate, Height scale, Keychain Loop, Hollow), keep the NEW
+    # watertight `final_pts`/`final_tris` and seamlessly transfer the user's painted slots via cKDTree!
+    ov_matches_geom = False
     if ov_fils_arr is not None and ov_pal_clean:
         if ov_pts_arr is not None and ov_tris_arr is not None:
-            final_pts = ov_pts_arr
-            final_tris = ov_tris_arr
-            final_tm = trimesh.Trimesh(vertices=final_pts, faces=final_tris, process=False)
+            ov_min = ov_pts_arr.min(axis=0)
+            ov_max = ov_pts_arr.max(axis=0)
+            cur_min = np.array([bb[0], bb[1], bb[2]], dtype=np.float64)
+            cur_max = np.array([bb[3], bb[4], bb[5]], dtype=np.float64)
+            ov_matches_geom = (
+                float(np.max(np.abs(ov_min - cur_min))) < 0.45
+                and float(np.max(np.abs(ov_max - cur_max))) < 0.45
+                and not base_added
+            )
+            if ov_matches_geom:
+                final_pts = ov_pts_arr
+                final_tris = ov_tris_arr
+                final_tm = trimesh.Trimesh(vertices=final_pts, faces=final_tris, process=False)
+                face_filaments = ov_fils_arr
+                palette = dict(ov_pal_clean)
+                notes.append(f"applied custom {len(set(face_filaments.tolist()))}-color MMU3 paint")
+            else:
+                from scipy.spatial import cKDTree
+
+                ov_span_z = max(1e-3, float(ov_max[2] - ov_min[2]))
+                cur_char_z0 = float(base_shift[2]) if base_added else float(bb[2])
+                cur_char_h = max(1e-3, float(bb[5]) - cur_char_z0)
+                s_ratio = cur_char_h / ov_span_z
+                ov_cx = 0.5 * float(ov_min[0] + ov_max[0])
+                ov_cy = 0.5 * float(ov_min[1] + ov_max[1])
+                ov_a = ov_pts_arr.copy()
+                ov_a[:, 0] = (ov_a[:, 0] - ov_cx) * s_ratio + (float(base_shift[0]) if base_added else 0.5 * float(bb[0] + bb[3]))
+                ov_a[:, 1] = (ov_a[:, 1] - ov_cy) * s_ratio + (float(base_shift[1]) if base_added else 0.5 * float(bb[1] + bb[4]))
+                ov_a[:, 2] = (ov_a[:, 2] - float(ov_min[2])) * s_ratio + cur_char_z0
+
+                ov_tc = ov_a[ov_tris_arr].mean(axis=1)
+                fin_tc = final_pts[final_tris].mean(axis=1)
+                nn_dist, nn_idx = cKDTree(ov_tc).query(fin_tc, k=1)
+                face_filaments = ov_fils_arr[nn_idx].astype(np.int32)
+                palette = dict(ov_pal_clean)
+                if base_added:
+                    # Paint the display plinth cleanly in one uniform collector-stand colour (darkest active slot, else slot 1)
+                    def _hex_lum(hx: str) -> float:
+                        s_h = str(hx or "#808080").lstrip("#")
+                        if len(s_h) != 6:
+                            return 128.0
+                        return 0.299 * int(s_h[0:2], 16) + 0.587 * int(s_h[2:4], 16) + 0.114 * int(s_h[4:6], 16)
+
+                    active_slots = sorted({int(x) for x in face_filaments.tolist()})
+                    darkest = min(active_slots, key=lambda sl: _hex_lum(palette.get(sl, "#808080")), default=1)
+                    plinth_slot = darkest if _hex_lum(palette.get(darkest, "#808080")) < 85.0 else active_slots[0]
+                    on_plinth = (fin_tc[:, 2] <= base_top_z + 0.08) & (
+                        (nn_dist > 0.75) | (fin_tc[:, 2] <= base_top_z - 0.12)
+                    )
+                    if np.any(on_plinth):
+                        face_filaments[on_plinth] = int(plinth_slot)
+                notes.append(f"transferred custom {len(set(face_filaments.tolist()))}-color paint onto updated geometry")
+        elif len(ov_fils_arr) == pre_refine_tris_count and not base_added:
+            ov_matches_geom = True
             face_filaments = ov_fils_arr
-            palette = ov_pal_clean
-            notes.append(f"applied custom {len(set(face_filaments.tolist()))}-color MMU3 paint")
-        elif len(ov_fils_arr) == pre_refine_tris_count:
-            face_filaments = ov_fils_arr
-            palette = ov_pal_clean
+            palette = dict(ov_pal_clean)
             notes.append(f"applied custom {len(set(face_filaments.tolist()))}-color MMU3 paint")
 
     # 1a. Real Geometry-Conditioned 3D Baked UV Texture (`Hunyuan3D-Paint` / UV `.glb`) ->
@@ -3110,20 +3420,49 @@ def prepare_print_mesh(
             final_pts, final_tris, face_filaments, final_tm = r_pts, r_tris, r_fils, r_tm
         notes.append(f"painted clean 2-color sweeping belly with smooth isoline border ({palette[1]} body + {palette[2]} belly)")
 
-    # 3. Apply persisted interactive viewport Paint Override (matches refined mesh triangle count!)
-    if ov_fils_arr is not None and ov_pal_clean:
-        if len(ov_fils_arr) == len(final_tris):
+    # 2b. Assign high-contrast nameplate filament slot on raised / engraved / inlaid base lettering
+    if nameplate_meta is not None and len(final_tris) > 0:
+        want_color_text = (face_filaments is not None) or (
+            prep.color_mode != "single" and (multi_extruder or prep.base_text_style == "inlay")
+        )
+        if want_color_text:
+            text_slot = max(1, min(8, int(prep.base_text_slot)))
+            if face_filaments is None:
+                face_filaments = np.ones(len(final_tris), dtype=np.int32)
+            if not palette:
+                palette = {1: color or "#b8c2cc"}
+            if text_slot not in palette:
+                base_hx = str(palette.get(1) or color or "#b8c2cc").lstrip("#")
+                try:
+                    r_b, g_b, b_b = int(base_hx[0:2], 16), int(base_hx[2:4], 16), int(base_hx[4:6], 16)
+                    lum = 0.299 * r_b + 0.587 * g_b + 0.114 * b_b
+                except Exception:  # noqa: BLE001
+                    lum = 140.0
+                palette[text_slot] = "#f5f3ec" if lum < 130.0 else "#1e242c"
+            tc = final_pts[final_tris].mean(axis=1)
+            np_mask = (
+                (tc[:, 0] >= nameplate_meta["x0"]) & (tc[:, 0] <= nameplate_meta["x1"])
+                & (tc[:, 1] >= nameplate_meta["y0"]) & (tc[:, 1] <= nameplate_meta["y1"])
+                & (tc[:, 2] >= nameplate_meta["z0"]) & (tc[:, 2] <= nameplate_meta["z1"])
+            )
+            if np.any(np_mask):
+                face_filaments = np.asarray(face_filaments, dtype=np.int32).copy()
+                face_filaments[np_mask] = text_slot
+
+    # 3. Apply persisted interactive viewport Paint Override ONLY when geometry still matches
+    if ov_fils_arr is not None and ov_pal_clean and (ov_matches_geom or not base_added):
+        if ov_pts_arr is None and len(ov_fils_arr) == len(final_tris):
             face_filaments = ov_fils_arr
-            palette = ov_pal_clean
+            palette = dict(ov_pal_clean)
             notes.append(f"applied custom {len(set(face_filaments.tolist()))}-color MMU3 paint")
-        elif len(ov_fils_arr) == pre_refine_tris_count and len(final_tris) != pre_refine_tris_count:
+        elif ov_pts_arr is None and len(ov_fils_arr) == pre_refine_tris_count and len(final_tris) != pre_refine_tris_count:
             # Legacy pre-refinement override: re-use exact unrefined topology so every painted face matches 1:1
             unr_tm = _manifold_to_trimesh(mf)
             final_pts = np.asarray(unr_tm.vertices, dtype=np.float64)
             final_tris = np.asarray(unr_tm.faces, dtype=np.int32)
             final_tm = unr_tm
             face_filaments = ov_fils_arr
-            palette = ov_pal_clean
+            palette = dict(ov_pal_clean)
             notes.append(f"applied custom {len(set(face_filaments.tolist()))}-color MMU3 paint")
 
     primary_color = (palette.get(1) if palette else None) or color or "#b8c2cc"
@@ -3411,23 +3750,33 @@ def export_prepared_meshes(parts: list[PreparedPart], printer: PrinterProfile, f
     res = ET.SubElement(model, f"{{{ns}}}resources")
     basemats = ET.SubElement(res, f"{{{mat_ns}}}basematerials", {"id": "1"})
 
-    # Collect palette entries (if painted) or per-part material colors
+    # Collect palette entries (respecting design.filaments defaults/names) and per-part material colors
     slot_colors: dict[int, str] = {}
+    slot_names: dict[int, str] = {}
+    if design is not None and getattr(design, "filaments", None):
+        for f in design.filaments:
+            if getattr(f, "slot", None) and getattr(f, "color", None):
+                slot_colors[int(f.slot)] = str(f.color)
+                if getattr(f, "name", None):
+                    slot_names[int(f.slot)] = str(f.name)
     for i, p in enumerate(parts):
         if p.palette:
             for sl, hx in p.palette.items():
                 slot_colors[int(sl)] = hx
-        col = (p.color or "#b8c2cc").upper()
-        if len(col) == 7:
-            col = col + "FF"
-        ET.SubElement(basemats, f"{{{mat_ns}}}base", {"name": p.name or f"Part {i + 1}", "displaycolor": col})
+        base_col = (p.color or slot_colors.get(p.filament or (i + 1)) or "#b8c2cc").upper()
+        if len(base_col) == 7:
+            base_col = base_col + "FF"
+        ET.SubElement(basemats, f"{{{mat_ns}}}base", {"name": p.name or f"Part {i + 1}", "displaycolor": base_col})
     if has_mmu_paint:
         for sl in sorted(slot_colors):
-            if sl > len(parts):
-                col = slot_colors[sl].upper()
-                if len(col) == 7:
-                    col = col + "FF"
-                ET.SubElement(basemats, f"{{{mat_ns}}}base", {"name": f"Extruder {sl}", "displaycolor": col})
+            # For single-part painted sculpts, slot 1 is already represented by Part 1's material entry;
+            # for multi-part exports, include every active slot so no painted extruder color is dropped!
+            if len(parts) == 1 and sl == 1:
+                continue
+            col = slot_colors[sl].upper()
+            if len(col) == 7:
+                col = col + "FF"
+            ET.SubElement(basemats, f"{{{mat_ns}}}base", {"name": slot_names.get(sl) or f"Extruder {sl}", "displaycolor": col})
 
     part_ids: list[int] = []
     for i, p in enumerate(parts):
@@ -3524,6 +3873,7 @@ def analyze_sculpt_printability(parts: list[PreparedPart], max_overhang_deg: flo
             "overhang_area_mm2": 0.0,
             "total_surface_area_mm2": 0.0,
             "overhang_pct": 0.0,
+            "overhang_deg": float(max_overhang_deg),
             "components": [],
         }
 
@@ -3605,6 +3955,7 @@ def analyze_sculpt_printability(parts: list[PreparedPart], max_overhang_deg: flo
         "overhang_area_mm2": round(overhang_area, 1),
         "total_surface_area_mm2": round(total_surface_area, 1),
         "overhang_pct": ov_pct,
+        "overhang_deg": eff_ov_deg,
         "components": comp_rows,
     }
 
