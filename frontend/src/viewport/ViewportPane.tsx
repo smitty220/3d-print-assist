@@ -13,10 +13,10 @@ const DEFAULT_PALETTE: Record<string, string> = {
   '2': '#ece6d6',
   '3': '#f5f7fa',
   '4': '#1d2128',
-  '5': '#cc3b3b',
-  '6': '#e8c15a',
-  '7': '#3b82f6',
-  '8': '#9333ea',
+  '5': '#e8c15a',
+  '6': '#3b82f6',
+  '7': '#9333ea',
+  '8': '#14b8a6',
 }
 const hex = (c: string | null, i: number) => (c && /^#[0-9a-f]{6}$/i.test(c) ? parseInt(c.slice(1), 16) : BODY_COLORS[i % BODY_COLORS.length])
 
@@ -61,8 +61,8 @@ export function ViewportPane({
   // Character Mode 3D Smart-Fill / Brush / Height-Range / Gap-Fill Paint state
   const [paintOpen, setPaintOpen] = useState(false)
   const [paintTool, setPaintTool] = useState<'smart_fill' | 'brush' | 'height_range' | 'bucket' | 'pick'>('smart_fill')
-  const [paintSlot, setPaintSlot] = useState<number>(3)
-  const [visibleSlots, setVisibleSlots] = useState<number>(5)
+  const [paintSlot, setPaintSlot] = useState<number>(1)
+  const [extraSlots, setExtraSlots] = useState<number>(0)
   const [creaseDeg, setCreaseDeg] = useState<number>(26)
   const [radiusMm, setRadiusMm] = useState<number>(3.5)
   const [bandMm, setBandMm] = useState<number>(5.0)
@@ -119,7 +119,7 @@ export function ViewportPane({
         if (mode === 'pick') {
           const picked = res.paint.picked_filament ?? 1
           setPaintSlot(picked)
-          setVisibleSlots((prev) => Math.max(prev, picked))
+          setExtraSlots((prev) => Math.max(prev, picked))
           if (curTool === 'pick') setPaintTool('smart_fill')
           setPaintStatus(`Picked Extruder Slot ${picked}`)
         } else {
@@ -171,13 +171,18 @@ export function ViewportPane({
     return () => { v.dispose(); viewer.current = null }
   }, [])
 
-  const palette = { ...DEFAULT_PALETTE, ...(paintState?.palette ?? {}) }
-  const maxUsedSlot = Math.max(
-    5,
-    visibleSlots,
-    ...Object.keys(paintState?.slot_counts ?? {}).map((k) => (Number(k) > 0 && (paintState?.slot_counts?.[k] ?? 0) > 0 ? Number(k) : 0)),
-  )
-  const slotNumbers = Array.from({ length: Math.min(8, maxUsedSlot) }, (_, i) => i + 1)
+  const realPalette = paintState?.palette ?? {}
+  const activeSlotKeys = Object.keys(realPalette)
+    .map(Number)
+    .filter((n) => n >= 1 && n <= 8)
+    .sort((a, b) => a - b)
+  const countSlotKeys = Object.keys(paintState?.slot_counts ?? {})
+    .filter((k) => Number(k) >= 1 && (paintState?.slot_counts?.[k] ?? 0) > 0)
+    .map(Number)
+  const baseMaxSlot = Math.max(1, ...activeSlotKeys, ...countSlotKeys)
+  const totalShownSlots = Math.min(8, Math.max(baseMaxSlot, extraSlots))
+  const palette = { ...DEFAULT_PALETTE, ...realPalette }
+  const slotNumbers = Array.from({ length: totalShownSlots }, (_, i) => i + 1)
   const activeHex = palette[String(paintSlot)] ?? DEFAULT_PALETTE[String(paintSlot)] ?? '#527292'
 
   useEffect(() => {
@@ -195,12 +200,18 @@ export function ViewportPane({
   // clearing stale state immediately on sculpt switch and retrying once so swatches ALWAYS show the model's real colors!
   useEffect(() => {
     setPaintState((prev) => (prev && prev.id !== activeSculptId ? null : prev))
+    setExtraSlots(0)
     if (!activeSculptId) return
     let live = true
     const load = (attempt = 0) => {
       api.sculptPaint(activeSculptId)
         .then((st) => {
-          if (live) setPaintState(st)
+          if (live) {
+            setPaintState(st)
+            const keys = Object.keys(st.palette ?? {}).map(Number).filter((n) => n >= 1 && n <= 8)
+            const mx = Math.max(1, ...keys)
+            setPaintSlot((cur) => (cur > mx ? mx : cur))
+          }
         })
         .catch(() => {
           if (live && attempt === 0) setTimeout(() => { if (live) load(1) }, 350)
@@ -343,6 +354,22 @@ export function ViewportPane({
       if (res.part) onPartUpdated?.(res.part)
       const n = res.paint.painted_triangles ?? 0
       setPaintStatus(n > 0 ? `Gap Fill cleaned ${n.toLocaleString()} stray triangles` : 'No stray gaps or speckles found')
+    } finally {
+      setPaintingBusy(false)
+    }
+  }
+
+  async function onPaintSmoothSeams() {
+    if (!activeSculptId || paintingBusy || aiPainting) return
+    setPaintingBusy(true)
+    try {
+      const res = await api.sculptPaintStroke(activeSculptId, {
+        mode: 'smooth_seams',
+        filament: paintSlot,
+      })
+      setPaintState(res.paint)
+      if (res.part) onPartUpdated?.(res.part)
+      setPaintStatus('Smoothed color seams with exact isocontour cutting')
     } finally {
       setPaintingBusy(false)
     }
@@ -499,7 +526,7 @@ export function ViewportPane({
                   title="Unlock next AMS/MMU filament slot (up to 8)"
                   onClick={() => {
                     const next = Math.min(8, slotNumbers.length + 1)
-                    setVisibleSlots(next)
+                    setExtraSlots(next)
                     setPaintSlot(next)
                   }}
                 >
@@ -575,6 +602,14 @@ export function ViewportPane({
                 title="Gap Fill: absorb tiny isolated color speckles & micro-slivers across the sculpt to eliminate wasteful filament swaps"
               >
                 Gap Fill
+              </button>
+              <button
+                type="button"
+                aria-disabled={paintingBusy || aiPainting}
+                onClick={() => { if (!paintingBusy && !aiPainting) onPaintSmoothSeams() }}
+                title="Smooth Seams: cut exact watertight vector contours along all color borders to eliminate staircase sawtooths"
+              >
+                Smooth Seams
               </button>
               <button
                 type="button"

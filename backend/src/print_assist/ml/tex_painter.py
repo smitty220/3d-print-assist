@@ -778,7 +778,18 @@ def _strip_gray_bg_rim(view_pil, pos_pil):
     if v_arr.shape[:2] != p_arr.shape[:2]:
         p_arr = np.asarray(pos_pil.convert("RGB").resize((v_arr.shape[1], v_arr.shape[0]), Image.Resampling.NEAREST), dtype=np.int16)
     fg_v = np.any(np.abs(p_arr - p_arr[0, 0]) > 3, axis=-1)
-    fg_core = _ndi.binary_erosion(fg_v, iterations=2)
+    # Reject 3-px silhouette halo AND 2-px internal 3D position discontinuities (stops foreground sleeves/cuffs
+    # from bleeding onto background hands/cheeks and stops white background rims from baking onto fur spikes!)
+    fg_core = _ndi.binary_erosion(fg_v, iterations=3)
+    p_f = p_arr.astype(np.float32)
+    gx = np.linalg.norm(np.diff(p_f, axis=1, prepend=p_f[:, :1, :]), axis=-1)
+    gy = np.linalg.norm(np.diff(p_f, axis=0, prepend=p_f[:1, :, :]), axis=-1)
+    jump = (gx > 18.0) | (gy > 18.0)
+    if np.any(jump):
+        jump_band = _ndi.binary_dilation(jump, iterations=1)
+        fg_clean = fg_core & (~jump_band)
+        if int(fg_clean.sum()) >= 64:
+            fg_core = fg_clean
     if int(fg_core.sum()) < 32:
         fg_core = fg_v
     if np.any(fg_core) and not np.all(fg_core):

@@ -2909,6 +2909,7 @@ def prepare_print_mesh(
         auto_paint_sculpt_from_baked_uv,
         auto_paint_sculpt_multiview,
         compute_clean_sweeping_belly_paint,
+        cut_color_contours_watertight,
         extract_mesh_uv_texture,
         normalize_hex,
         quantize_face_colors_to_filaments,
@@ -3230,25 +3231,46 @@ def prepare_print_mesh(
                 ov_tc = ov_a[ov_tris_arr].mean(axis=1)
                 fin_tc = final_pts[final_tris].mean(axis=1)
                 nn_dist, nn_idx = cKDTree(ov_tc).query(fin_tc, k=1)
-                face_filaments = ov_fils_arr[nn_idx].astype(np.int32)
-                palette = dict(ov_pal_clean)
-                if base_added:
-                    # Paint the display plinth cleanly in one uniform collector-stand colour (darkest active slot, else slot 1)
-                    def _hex_lum(hx: str) -> float:
-                        s_h = str(hx or "#808080").lstrip("#")
-                        if len(s_h) != 6:
-                            return 128.0
-                        return 0.299 * int(s_h[0:2], 16) + 0.587 * int(s_h[2:4], 16) + 0.114 * int(s_h[4:6], 16)
+                # Guard against stale legacy paint files from a DIFFERENT sculpt shape (e.g. Gift Box vs Arms Crossed!):
+                # verify 90th-percentile surface match on body faces above the display base before transferring!
+                body_mask = fin_tc[:, 2] > (base_top_z + 1.5) if base_added else np.ones(len(fin_tc), dtype=bool)
+                p90_body = float(np.percentile(nn_dist[body_mask], 90)) if np.any(body_mask) else 0.0
+                if p90_body <= max(2.5, cur_char_h * 0.025):
+                    transferred = ov_fils_arr[nn_idx].astype(np.int32)
+                    palette = dict(ov_pal_clean)
+                    if base_added:
+                        # Paint the display plinth cleanly in one uniform collector-stand colour (darkest active slot, else slot 1)
+                        def _hex_lum(hx: str) -> float:
+                            s_h = str(hx or "#808080").lstrip("#")
+                            if len(s_h) != 6:
+                                return 128.0
+                            return 0.299 * int(s_h[0:2], 16) + 0.587 * int(s_h[2:4], 16) + 0.114 * int(s_h[4:6], 16)
 
-                    active_slots = sorted({int(x) for x in face_filaments.tolist()})
-                    darkest = min(active_slots, key=lambda sl: _hex_lum(palette.get(sl, "#808080")), default=1)
-                    plinth_slot = darkest if _hex_lum(palette.get(darkest, "#808080")) < 85.0 else active_slots[0]
-                    on_plinth = (fin_tc[:, 2] <= base_top_z + 0.08) & (
-                        (nn_dist > 0.75) | (fin_tc[:, 2] <= base_top_z - 0.12)
+                        active_slots = sorted({int(x) for x in transferred.tolist()})
+                        darkest = min(active_slots, key=lambda sl: _hex_lum(palette.get(sl, "#808080")), default=1)
+                        plinth_slot = darkest if _hex_lum(palette.get(darkest, "#808080")) < 85.0 else active_slots[0]
+                        on_plinth = (fin_tc[:, 2] <= base_top_z + 0.08) & (
+                            (nn_dist > 0.75) | (fin_tc[:, 2] <= base_top_z - 0.12)
+                        )
+                        if np.any(on_plinth):
+                            transferred[on_plinth] = int(plinth_slot)
+                    # Cut crisp marching-triangles contours along transferred seams so coarse meshes never stair-step!
+                    from .mesh_paint import cut_color_contours_watertight
+
+                    ct_pts, ct_tris, ct_fils = cut_color_contours_watertight(
+                        final_pts, final_tris, transferred, smooth_iters=2, edge_fair_iters=8,
                     )
-                    if np.any(on_plinth):
-                        face_filaments[on_plinth] = int(plinth_slot)
-                notes.append(f"transferred custom {len(set(face_filaments.tolist()))}-color paint onto updated geometry")
+                    ct_tm = trimesh.Trimesh(vertices=ct_pts, faces=ct_tris, process=False)
+                    if ct_tm.is_watertight:
+                        final_pts, final_tris, face_filaments, final_tm = ct_pts, ct_tris, ct_fils, ct_tm
+                    else:
+                        face_filaments = transferred
+                    notes.append(f"transferred custom {len(set(face_filaments.tolist()))}-color paint onto updated geometry")
+                else:
+                    # Mismatched sculpt shape: discard stale override and let fresh auto-paint run cleanly!
+                    ov_fils_arr = None
+                    ov_pts_arr = None
+                    ov_tris_arr = None
         elif len(ov_fils_arr) == pre_refine_tris_count and not base_added:
             ov_matches_geom = True
             face_filaments = ov_fils_arr
@@ -3367,15 +3389,13 @@ def prepare_print_mesh(
         )
         if len(mv_pal) >= 2:
             face_filaments, palette = mv_fils, mv_pal
-            r_pts, r_tris, r_fils = refine_color_boundaries_watertight(
+            r_pts, r_tris, r_fils = cut_color_contours_watertight(
                 final_pts,
                 final_tris,
                 face_filaments,
-                palette=palette,
                 protected_mask=prot_mv,
-                subdivide_passes=1,
-                fair_iters=9,
-                crease_deg=34.0,
+                smooth_iters=3,
+                edge_fair_iters=10,
             )
             r_tm = trimesh.Trimesh(vertices=r_pts, faces=r_tris, process=False)
             if r_tm.is_watertight:
@@ -3406,14 +3426,13 @@ def prepare_print_mesh(
             flexi_axis=prep.flexi_axis,
             protected_mask=prot_belly,
         )
-        r_pts, r_tris, r_fils = refine_color_boundaries_watertight(
+        r_pts, r_tris, r_fils = cut_color_contours_watertight(
             final_pts,
             final_tris,
             face_filaments,
             protected_mask=prot_belly,
-            subdivide_passes=1,
-            fair_iters=9,
-            crease_deg=34.0,
+            smooth_iters=3,
+            edge_fair_iters=10,
         )
         r_tm = trimesh.Trimesh(vertices=r_pts, faces=r_tris, process=False)
         if r_tm.is_watertight:

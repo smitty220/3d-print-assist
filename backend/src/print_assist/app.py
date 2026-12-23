@@ -2111,7 +2111,7 @@ def get_sculpt_anatomy(sid: str) -> dict:
 
 
 class SculptPaintStrokeIn(BaseModel):
-    mode: Literal["smart_fill", "brush", "height_range", "bucket", "gap_fill", "pick", "merge"] = "smart_fill"
+    mode: Literal["smart_fill", "brush", "height_range", "bucket", "gap_fill", "smooth_seams", "pick", "merge"] = "smart_fill"
     hit_point: list[float] = []
     hit_points: list[list[float]] = []
     filament: int = Field(default=3, ge=1, le=8)
@@ -2152,7 +2152,7 @@ def get_sculpt_paint(sid: str) -> dict:
 def paint_sculpt_stroke(sid: str, body: SculptPaintStrokeIn, x_actor: str = Header(default=USER)) -> dict:
     pts = [p for p in body.hit_points if len(p) == 3]
     hp = body.hit_point if len(body.hit_point) == 3 else (pts[0] if pts else [])
-    if body.mode not in ("gap_fill", "merge") and len(hp) != 3:
+    if body.mode not in ("gap_fill", "smooth_seams", "merge") and len(hp) != 3:
         raise HTTPException(422, "hit_point (or hit_points) must have 3 coordinates [x, y, z]")
     if body.mode == "merge" and body.from_filament is None:
         raise HTTPException(422, "merge needs from_filament (the slot to fold into `filament`)")

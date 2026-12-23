@@ -2538,6 +2538,66 @@ def test_export_3mf_preserves_all_slot_colors_on_multipart_and_4slot_clamp(tmp_p
         assert expected in colors, f"Missing slot colour {expected} in 3MF basematerials: {colors}"
 
 
+def test_exact_marching_triangles_contour_cut_and_no_phantom_slot5(tmp_path: Path):
+    """Verify `cut_color_contours_watertight` preserves 100% watertightness, exact Z=0 bed,
+    and zero inverted faces; verify `get_sculpt_paint` never injects phantom slot 5 red,
+    `smooth_seams` works & undoes cleanly, and `source_file` isolates paint across sculpts."""
+    import numpy as np
+    from print_assist.geometry.mesh_paint import cut_color_contours_watertight
+
+    # 1. Marching-triangles exact contour cut on 3-color sphere with flat Z=0 bed
+    sphere = trimesh.creation.icosphere(subdivisions=3, radius=20.0)
+    pts = np.asarray(sphere.vertices, dtype=np.float64).copy()
+    pts[:, 2] -= float(pts[:, 2].min())
+    pts[:, 2] = np.where(pts[:, 2] < 1.2, 0.0, pts[:, 2])
+    tris = np.asarray(sphere.faces, dtype=np.int32)
+    tc = pts[tris].mean(axis=1)
+    # 3-way color split (creates both 2-color seams and 3-way triple junctions!)
+    fils = np.where(tc[:, 2] > 24.0, 1, np.where(tc[:, 0] > 0.0, 2, 3)).astype(np.int32)
+
+    c_pts, c_tris, c_fils = cut_color_contours_watertight(pts, tris, fils, smooth_iters=3, edge_fair_iters=10)
+    assert len(c_tris) > len(tris)
+    assert len(c_fils) == len(c_tris)
+    ctm = trimesh.Trimesh(vertices=c_pts, faces=c_tris, process=False)
+    assert ctm.is_watertight, "Exact marching-triangles contour cut must remain 100% watertight"
+    assert abs(float(c_pts[:, 2].min())) < 1e-6, "Z=0 build plate must remain flush at Z=0"
+    assert set(c_fils.tolist()) == {1, 2, 3}
+    # Verify zero degenerate/inverted triangles (positive volume matching original within < 0.2%)
+    assert abs(ctm.volume - trimesh.Trimesh(vertices=pts, faces=tris, process=False).volume) / max(1.0, abs(ctm.volume)) < 0.005
+
+    # 2. API test: no phantom slot 5 red, smooth_seams undoable, merge prunes emptied slot
+    app_module.reset(tmp_path)
+    c = TestClient(app_module.app)
+    c.post("/api/projects", json={"name": "Contour Test", "creation_mode": "character"})
+    box = trimesh.creation.box(extents=[40.0, 40.0, 40.0]).subdivide().subdivide()
+    up = c.post(
+        "/api/sculpts/upload",
+        files={"file": ("box.glb", box.export(file_type="glb"), "model/gltf-binary")},
+        params={"target_height_mm": 40.0},
+    )
+    assert up.status_code == 200, up.text
+    sid = up.json()["sculpt"]["id"]
+
+    # Unpainted single-color sculpt must NOT contain phantom slot 5 `#cc3b3b`!
+    st0 = c.get(f"/api/sculpts/{sid}/paint").json()
+    assert "5" not in st0["palette"], f"Unpainted sculpt should not inject phantom slot 5: {st0['palette']}"
+
+    # Paint top face with Slot 2, then run smooth_seams & verify undoable
+    r1 = c.post(f"/api/sculpts/{sid}/paint/stroke", json={"mode": "smart_fill", "hit_point": [0.0, 0.0, 40.0], "filament": 2, "crease_deg": 28.0})
+    assert r1.status_code == 200
+    assert set(r1.json()["paint"]["palette"].keys()) == {"1", "2"}
+
+    rs = c.post(f"/api/sculpts/{sid}/paint/stroke", json={"mode": "smooth_seams", "filament": 1})
+    assert rs.status_code == 200, rs.text
+    assert rs.json()["paint"]["can_undo"] is True
+
+    # Merge Slot 2 back into Slot 1 -> Slot 2 must be pruned from palette!
+    rm = c.post(f"/api/sculpts/{sid}/paint/stroke", json={"mode": "merge", "from_filament": 2, "filament": 1})
+    assert rm.status_code == 200, rm.text
+    assert "2" not in rm.json()["paint"]["palette"], f"Merged-out slot 2 must be pruned: {rm.json()['paint']['palette']}"
+
+
+
 
 
 

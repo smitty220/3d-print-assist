@@ -588,13 +588,16 @@ class Workspace:
     def _sculpt_paint_path(self, sid: str) -> Path:
         return self.sculpts_dir / f"{sid}_paint.json"
 
-    def _load_sculpt_paint(self, sid: str) -> dict | None:
+    def _load_sculpt_paint(self, sid: str, expected_source_file: str | None = None) -> dict | None:
         pp = self._sculpt_paint_path(sid)
         if not pp.is_file():
             return None
         try:
             data = json.loads(pp.read_text(encoding="utf-8"))
             if isinstance(data, dict):
+                saved_src = data.get("source_file")
+                if expected_source_file and saved_src and str(saved_src) != str(expected_source_file):
+                    return None
                 if "rle" in data and "face_filaments" not in data:
                     data["face_filaments"] = self._decode_rle(data["rle"])
                 if "pts_z" in data and "tris_z" in data and "custom_points" not in data:
@@ -697,7 +700,7 @@ class Workspace:
             cached = self._sculpt_cache.get(sm.id)
             if cached is None or cached[0] != key:
                 cuts, unions = self._cad_tool_meshes(sm.prep)
-                paint_ov = self._load_sculpt_paint(sm.id) if paint_mtime > 0.0 else None
+                paint_ov = self._load_sculpt_paint(sm.id, expected_source_file=sm.source_file) if paint_mtime > 0.0 else None
                 try:
                     prepared = prepare_print_mesh(
                         p, sm.prep, name=sm.name, color=color, filament=sm.filament,
@@ -717,18 +720,10 @@ class Workspace:
     def _ensure_paint_palette(self, base_pal: dict[int, str] | None, primary_color: str | None) -> dict[int, str]:
         from ..geometry.mesh_paint import normalize_hex
 
-        defaults = {
-            1: normalize_hex(primary_color, "#527292"),
-            2: "#ece6d6",
-            3: "#f5f7fa",
-            4: "#1d2128",
-            5: "#cc3b3b",
-        }
-        pal = dict(defaults)
+        # Never inject phantom unused slots (like a duplicate red slot 5) when the sculpt already has a real palette!
         if base_pal:
-            for k, v in base_pal.items():
-                pal[int(k)] = normalize_hex(v)
-        return pal
+            return {int(k): normalize_hex(v) for k, v in sorted(base_pal.items(), key=lambda kv: int(kv[0]))}
+        return {1: normalize_hex(primary_color, "#527292")}
 
     def get_sculpt_paint(self, sid: str) -> dict:
         with self.lock:
@@ -739,7 +734,7 @@ class Workspace:
             if prepared is None or not prepared.parts:
                 raise ChangeRefused(f"sculpt {sid!r} is not built")
             part0 = prepared.parts[0]
-            saved = self._load_sculpt_paint(sid)
+            saved = self._load_sculpt_paint(sid, expected_source_file=sm.source_file)
             pal = self._ensure_paint_palette(part0.palette, part0.color or sm.color)
             counts: dict[str, int] = {}
             if part0.face_filaments is not None and len(part0.face_filaments) == len(part0.tris):
@@ -834,6 +829,7 @@ class Workspace:
         from ..geometry.mesh_paint import (
             brush_paint_triangles,
             bucket_fill_triangles,
+            cut_color_contours_watertight,
             gap_fill_triangles,
             height_range_paint_triangles,
             pick_triangle_filament,
@@ -861,12 +857,15 @@ class Workspace:
                 state["painted_triangles"] = 0
                 return state
 
-            saved = self._load_sculpt_paint(sid) or {}
+            saved = self._load_sculpt_paint(sid, expected_source_file=sm.source_file) or {}
             undo_list = list(saved.get("undo") or [])
             pal = self._ensure_paint_palette(part0.palette, part0.color or sm.color)
             slot = max(1, min(8, int(filament)))
-            if slot not in pal:
-                extra_defaults = {6: "#e8c15a", 7: "#3b82f6", 8: "#9333ea"}
+            if mode not in ("gap_fill", "smooth_seams") and slot not in pal:
+                extra_defaults = {
+                    1: "#527292", 2: "#ece6d6", 3: "#e0b341", 4: "#1d2128",
+                    5: "#3b82f6", 6: "#e8c15a", 7: "#9333ea", 8: "#14b8a6",
+                }
                 pal[slot] = extra_defaults.get(slot, "#8b95a5")
 
             old_pts = part0.points
@@ -895,11 +894,24 @@ class Workspace:
                 )
             elif mode == "gap_fill":
                 new_fils, n_painted = gap_fill_triangles(old_pts, old_tris, cur_fils)
+            elif mode == "smooth_seams":
+                import trimesh
+
+                c_pts, c_tris, c_fils = cut_color_contours_watertight(
+                    old_pts, old_tris, cur_fils, smooth_iters=2, edge_fair_iters=10,
+                )
+                if trimesh.Trimesh(vertices=c_pts, faces=c_tris, process=False).is_watertight:
+                    new_pts, new_tris, new_fils = c_pts, c_tris, c_fils
+                    n_painted = max(1, abs(len(new_tris) - len(old_tris)))
+                else:
+                    new_fils, n_painted = cur_fils, 0
             elif mode == "merge":
                 src = max(1, min(8, int(from_filament or 0)))
                 hit = cur_fils == src
                 n_painted = int(hit.sum()) if src != slot else 0
                 new_fils = np.where(hit, slot, cur_fils).astype(np.int32) if n_painted else cur_fils
+                if n_painted > 0 and src in pal:
+                    pal.pop(src, None)
             elif mode == "bucket":
                 new_fils, n_painted = bucket_fill_triangles(
                     old_pts, old_tris, cur_fils, hit_point, slot,
@@ -930,6 +942,7 @@ class Workspace:
                 del undo_list[:-20]
 
                 payload: dict = {
+                    "source_file": sm.source_file,
                     "palette": {str(k): v for k, v in sorted(pal.items())},
                     "rle": self._encode_rle(new_fils.tolist()),
                     "undo": undo_list,
@@ -972,7 +985,7 @@ class Workspace:
             if prepared is None or not prepared.parts:
                 raise ChangeRefused(f"sculpt {sid!r} is not built")
             part0 = prepared.parts[0]
-            saved = self._load_sculpt_paint(sid) or {}
+            saved = self._load_sculpt_paint(sid, expected_source_file=sm.source_file) or {}
             pal = self._ensure_paint_palette(part0.palette, part0.color or sm.color)
             for k, v in palette_patch.items():
                 if str(k).isdigit():
@@ -984,6 +997,7 @@ class Workspace:
                 else np.ones(len(part0.tris), dtype=np.int32)
             )
             payload: dict = {
+                "source_file": sm.source_file,
                 "palette": {str(k): v for k, v in sorted(pal.items())},
                 "rle": self._encode_rle(cur_fils_arr.tolist()),
                 "undo": list(saved.get("undo") or []),
@@ -1008,7 +1022,7 @@ class Workspace:
             sm = self.design.sculpt(sid)
             if sm is None:
                 raise ChangeRefused(f"no sculpt {sid!r}")
-            saved = self._load_sculpt_paint(sid)
+            saved = self._load_sculpt_paint(sid, expected_source_file=sm.source_file)
             if saved and saved.get("undo"):
                 undo_list = list(saved["undo"])
                 prev_entry = undo_list.pop()
@@ -1021,6 +1035,7 @@ class Workspace:
                     prev_pz = None
                     prev_tz = None
                 payload: dict = {
+                    "source_file": sm.source_file,
                     "palette": saved.get("palette") or {},
                     "rle": prev_rle,
                     "undo": undo_list,

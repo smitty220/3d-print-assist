@@ -683,7 +683,7 @@ export const api = {
   sculptPaintStroke: (
     id: string,
     body: {
-      mode: 'smart_fill' | 'brush' | 'height_range' | 'bucket' | 'gap_fill' | 'pick' | 'merge'
+      mode: 'smart_fill' | 'brush' | 'height_range' | 'bucket' | 'gap_fill' | 'smooth_seams' | 'pick' | 'merge'
       hit_point?: Vec3
       hit_points?: Vec3[]
       filament: number
